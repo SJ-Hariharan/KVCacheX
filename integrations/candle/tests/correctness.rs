@@ -218,3 +218,59 @@ fn kv_byte_accounting() {
         k.cache().storage().layout().total_bytes().unwrap()
     );
 }
+
+/// Regression (audit L1): an empty prompt used to underflow `prompt.len() - 1` in
+/// `KvxEngine::prefill` (panic in debug, wrap-around in release).
+#[test]
+fn empty_prompt_is_an_error_and_holds_no_blocks() {
+    let mut k = kvx(4, 16, true);
+    let err = k.prefill(0, &[]).unwrap_err().to_string();
+    assert!(err.contains("empty prompt"), "{err}");
+    assert_eq!(k.stats().used_blocks, 0);
+    assert_eq!(k.cache().manager().num_sequences(), 0);
+    k.cache().manager().check_invariants().unwrap();
+    assert!(native().prefill(0, &[]).is_err());
+    // The engine is still usable.
+    generate(&mut k, 1, &prompt(3, 5), 2);
+}
+
+/// A forward pass that fails after the cache reserved its slots must not leave the sequence
+/// behind: a failed prefill releases it, and a failed decode ends the request (its reserved
+/// slot holds no valid K/V). Failure is provoked by running past the model's RoPE table.
+#[test]
+fn failed_forward_passes_release_their_sequence() {
+    let cfg = test_config();
+    let mut k = kvx(4, 256, true);
+    // Prefill longer than the context: create_sequence succeeds, the forward pass fails.
+    let too_long = prompt(4, cfg.seq_len + 1);
+    assert!(k.prefill(0, &too_long).is_err());
+    assert_eq!(
+        k.cache().manager().num_sequences(),
+        0,
+        "failed prefill leaked its sequence"
+    );
+    assert_eq!(k.stats().used_blocks, 0);
+    k.cache().manager().check_invariants().unwrap();
+    // Nothing from the failed prefill was published to the prefix cache.
+    assert_eq!(k.cache().manager().cached_prefix_len(0, &too_long), 0);
+
+    // Decode until the context is full; the next step fails and ends the request.
+    let p = prompt(5, cfg.seq_len - 2);
+    let (mut logits, _) = k.prefill(1, &p).unwrap();
+    for _ in 0..2 {
+        logits = k.decode(1, argmax(&logits)).unwrap();
+    }
+    assert!(k.decode(1, argmax(&logits)).is_err());
+    assert_eq!(
+        k.cache().manager().num_sequences(),
+        0,
+        "failed decode leaked its sequence"
+    );
+    assert!(k.decode(1, 0).is_err(), "the failed request is gone");
+    k.cache().manager().check_invariants().unwrap();
+    // Later requests still work and match the native engine.
+    let q = prompt(6, 9);
+    let (nt, _, _) = generate(&mut native(), 0, &q, 5);
+    let (kt, _, _) = generate(&mut k, 2, &q, 5);
+    assert_eq!(nt, kt);
+}

@@ -51,6 +51,10 @@ fn last_logits(logits: &Tensor) -> Result<Vec<f32>> {
     logits.i((0, n - 1))?.to_vec1::<f32>()
 }
 
+fn empty_prompt() -> candle_core::Error {
+    candle_core::Error::Msg("empty prompt: prefill needs at least one token".into())
+}
+
 fn missing(id: usize) -> candle_core::Error {
     candle_core::Error::Msg(format!("unknown request {id}"))
 }
@@ -88,6 +92,9 @@ impl Engine for NativeEngine {
     }
 
     fn prefill(&mut self, id: usize, prompt: &[u32]) -> Result<(Vec<f32>, Prefill)> {
+        if prompt.is_empty() {
+            return Err(empty_prompt());
+        }
         let mut cache = self.template.clone();
         let x = Tensor::new(prompt, &self.device)?.unsqueeze(0)?;
         let logits = self.model.forward(&x, 0, &mut cache)?;
@@ -216,17 +223,36 @@ where
     }
 
     fn prefill(&mut self, id: usize, prompt: &[u32]) -> Result<(Vec<f32>, Prefill)> {
+        // Regression (audit L1): `prompt.len() - 1` below underflowed for an empty prompt.
+        if prompt.is_empty() {
+            return Err(empty_prompt());
+        }
+        if self.seqs.contains_key(&id) {
+            return Err(candle_core::Error::Msg(format!("request {id} already exists")));
+        }
         let adm = self.kv.cache.create_sequence(0, prompt).map_err(kvx)?;
         // A fully cached prompt still needs logits for its last position: run that token
         // again; its K/V are read from the cache, not rewritten.
         let start = adm.cached_tokens.min(prompt.len() - 1);
-        let (logits, _) = self
+        let done = self
             .model
-            .forward(&prompt[start..], start, adm.seq, &mut self.kv)?;
-        self.kv.cache.mark_computed(adm.seq, prompt.len()).map_err(kvx)?;
+            .forward(&prompt[start..], start, adm.seq, &mut self.kv)
+            .and_then(|(logits, _)| {
+                self.kv.cache.mark_computed(adm.seq, prompt.len()).map_err(kvx)?;
+                last_logits(&logits)
+            });
+        let logits = match done {
+            Ok(l) => l,
+            Err(e) => {
+                // Never leave a half-computed sequence behind: its blocks would stay pinned, and
+                // nothing was published (publication happens only in `mark_computed`).
+                let _ = self.kv.cache.release(adm.seq);
+                return Err(e);
+            }
+        };
         self.seqs.insert(id, adm.seq);
         Ok((
-            last_logits(&logits)?,
+            logits,
             Prefill {
                 computed_tokens: prompt.len() - start,
                 cached_tokens: adm.cached_tokens,
@@ -234,13 +260,25 @@ where
         ))
     }
 
+    /// A failed step ends the request: its sequence is released, because the reserved slot of
+    /// `token` holds no valid K/V and a retry would attend over it.
     fn decode(&mut self, id: usize, token: u32) -> Result<Vec<f32>> {
         let seq = *self.seqs.get(&id).ok_or_else(|| missing(id))?;
         let pos = self.kv.cache.manager().len(seq).map_err(kvx)?;
+        // `OutOfBlocks` changes nothing, so the request stays usable after it.
         self.kv.cache.append_tokens(seq, &[token]).map_err(kvx)?;
-        let (logits, _) = self.model.forward(&[token], pos, seq, &mut self.kv)?;
-        self.kv.cache.mark_computed(seq, pos + 1).map_err(kvx)?;
-        last_logits(&logits)
+        let done = self
+            .model
+            .forward(&[token], pos, seq, &mut self.kv)
+            .and_then(|(logits, _)| {
+                self.kv.cache.mark_computed(seq, pos + 1).map_err(kvx)?;
+                last_logits(&logits)
+            });
+        if done.is_err() {
+            self.seqs.remove(&id);
+            let _ = self.kv.cache.release(seq);
+        }
+        done
     }
 
     fn fork(&mut self, parent: usize, child: usize) -> Result<()> {
