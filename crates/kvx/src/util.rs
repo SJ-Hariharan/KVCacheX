@@ -203,8 +203,14 @@ impl Args {
         let mut map = HashMap::new();
         let mut i = 0;
         while i < raw.len() {
+            if raw[i] == "-h" {
+                map.insert("help".to_string(), "true".to_string());
+                i += 1;
+                continue;
+            }
             let k = raw[i]
                 .strip_prefix("--")
+                .filter(|k| !k.is_empty())
                 .ok_or_else(|| format!("unexpected argument '{}'", raw[i]))?;
             if i + 1 < raw.len() && !raw[i + 1].starts_with("--") {
                 map.insert(k.to_string(), raw[i + 1].clone());
@@ -216,6 +222,30 @@ impl Args {
         }
         Ok(Args { map })
     }
+    /// `--help` / `-h` was given.
+    pub fn help(&self) -> bool {
+        self.map.contains_key("help")
+    }
+
+    /// Fails on any flag not in `known` (typos must not silently fall back to defaults).
+    pub fn reject_unknown(&self, cmd: &str, known: &[&str]) -> Result<(), String> {
+        let mut unknown: Vec<&str> = self
+            .map
+            .keys()
+            .map(String::as_str)
+            .filter(|k| *k != "help" && !known.contains(k))
+            .collect();
+        if unknown.is_empty() {
+            return Ok(());
+        }
+        unknown.sort_unstable();
+        let list: Vec<String> = unknown.iter().map(|k| format!("--{k}")).collect();
+        Err(format!(
+            "unknown option(s) for `kvx {cmd}`: {} (see `kvx {cmd} --help`)",
+            list.join(", ")
+        ))
+    }
+
     pub fn str(&self, k: &str, default: &str) -> String {
         self.map.get(k).cloned().unwrap_or_else(|| default.to_string())
     }
@@ -252,6 +282,30 @@ mod tests {
             (0..5).map(|_| r.next_u64()).collect()
         };
         assert_eq!(a, b);
+    }
+
+    fn argv(xs: &[&str]) -> Vec<String> {
+        xs.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// Regression (audit L5): `--help` was parsed as an ordinary flag and the command ran.
+    #[test]
+    fn help_is_recognised_in_both_spellings() {
+        assert!(Args::parse(&argv(&["--help"])).unwrap().help());
+        assert!(Args::parse(&argv(&["--seed", "3", "-h"])).unwrap().help());
+        assert!(!Args::parse(&argv(&["--seed", "3"])).unwrap().help());
+    }
+
+    /// Regression (audit L5): a typo such as `--seeds` for `simulate` silently used defaults.
+    #[test]
+    fn unknown_flags_are_rejected() {
+        let a = Args::parse(&argv(&["--seed", "3", "--reqests", "10"])).unwrap();
+        let e = a.reject_unknown("simulate", &["seed", "requests"]).unwrap_err();
+        assert!(e.contains("--reqests"), "{e}");
+        let ok = Args::parse(&argv(&["--seed", "3", "--help"])).unwrap();
+        ok.reject_unknown("simulate", &["seed"]).unwrap();
+        assert!(Args::parse(&argv(&["stray"])).is_err());
+        assert!(Args::parse(&argv(&["--"])).is_err());
     }
 
     #[test]

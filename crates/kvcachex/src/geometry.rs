@@ -18,14 +18,20 @@
 
 use std::fmt;
 
-/// Element type of stored K/V values.
+/// Element type of K/V values **for memory estimates**.
+///
+/// This only sizes estimates (`kvx estimate`, the simulator's byte budget). The storage backends
+/// ([`crate::CpuKvStorage`], `CudaKvStorage`) always store `f32`, whatever this says: a real
+/// f16/bf16/fp8/int8 store does not exist yet. Use [`DType::F32`] to size a real pool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DType {
     F32,
     F16,
     BF16,
-    /// 8-bit float (e.g. E4M3) or int8 KV quantization; scales are not counted.
+    /// 8-bit float KV (e.g. E4M3); quantization scales are not counted.
     Fp8,
+    /// 8-bit integer KV quantization; quantization scales are not counted.
+    Int8,
 }
 
 impl DType {
@@ -33,7 +39,7 @@ impl DType {
         match self {
             DType::F32 => 4,
             DType::F16 | DType::BF16 => 2,
-            DType::Fp8 => 1,
+            DType::Fp8 | DType::Int8 => 1,
         }
     }
 
@@ -42,7 +48,8 @@ impl DType {
             "f32" | "fp32" | "float32" => Some(DType::F32),
             "f16" | "fp16" | "float16" | "half" => Some(DType::F16),
             "bf16" | "bfloat16" => Some(DType::BF16),
-            "fp8" | "f8" | "int8" | "i8" => Some(DType::Fp8),
+            "fp8" | "f8" | "e4m3" => Some(DType::Fp8),
+            "int8" | "i8" => Some(DType::Int8),
             _ => None,
         }
     }
@@ -55,6 +62,7 @@ impl fmt::Display for DType {
             DType::F16 => "f16",
             DType::BF16 => "bf16",
             DType::Fp8 => "fp8",
+            DType::Int8 => "int8",
         };
         f.write_str(s)
     }
@@ -275,9 +283,13 @@ mod tests {
 
     #[test]
     fn dtype_parse_roundtrip() {
-        for d in [DType::F32, DType::F16, DType::BF16, DType::Fp8] {
+        for d in [DType::F32, DType::F16, DType::BF16, DType::Fp8, DType::Int8] {
             assert_eq!(DType::parse(&d.to_string()), Some(d));
         }
         assert_eq!(DType::parse("nope"), None);
+        // Regression (audit L7): "int8" used to parse as Fp8.
+        assert_eq!(DType::parse("int8"), Some(DType::Int8));
+        assert_eq!(DType::parse("i8"), Some(DType::Int8));
+        assert_eq!(DType::Int8.bytes(), 1);
     }
 }

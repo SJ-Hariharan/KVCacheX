@@ -30,7 +30,7 @@ USAGE:
   kvx report    [--out results] [--requests 400] [--seeds 3]   (all workloads + bench → REPORT.md)
   kvx models
   kvx gpu-info  [--device 0]                                   (build with --features cuda)
-  kvx gpu-bench [--model llama-3-8b] [--block-size 16] [--blocks 64] [--reps 200] [--warmup 20]
+  kvx gpu-bench [--model llama-3-8b] [--block-size 16] [--blocks 64] [--reps 200] [--warmup 20] [--rounds 5]
                 [--device 0] [--json out.json]                 (storage transfers only; not inference)
 
 Simulation time is in scheduler steps; no model runs (see docs/benchmarking.md).
@@ -46,6 +46,15 @@ fn main() {
         Ok(a) => a,
         Err(e) => fail(&e),
     };
+    if let Some(known) = known_flags(cmd) {
+        if args.help() {
+            print!("{USAGE}");
+            return;
+        }
+        if let Err(e) = args.reject_unknown(cmd, known) {
+            fail(&e);
+        }
+    }
     let r = match cmd.as_str() {
         "estimate" => cmd_estimate(&args),
         "simulate" => cmd_simulate(&args),
@@ -83,6 +92,58 @@ fn main() {
     }
 }
 
+/// Flags each subcommand accepts (`None` for an unknown command).
+fn known_flags(cmd: &str) -> Option<&'static [&'static str]> {
+    Some(match cmd {
+        "estimate" => &[
+            "model",
+            "dtype",
+            "block-size",
+            "seq-len",
+            "batch",
+            "reserve-len",
+            "budget-gib",
+        ],
+        "simulate" => &[
+            "workload",
+            "requests",
+            "rate",
+            "seed",
+            "model",
+            "dtype",
+            "kv-gib",
+            "block-size",
+            "max-batch-tokens",
+            "max-seqs",
+            "check-every",
+            "json",
+        ],
+        "bench" => &["reps", "warmup", "block-size", "json"],
+        "report" => &[
+            "out",
+            "requests",
+            "seeds",
+            "kv-gib",
+            "reps",
+            "warmup",
+            "block-size",
+        ],
+        "models" => &[],
+        "gpu-info" => &["device"],
+        "gpu-bench" => &[
+            "model",
+            "block-size",
+            "blocks",
+            "reps",
+            "warmup",
+            "rounds",
+            "device",
+            "json",
+        ],
+        _ => return None,
+    })
+}
+
 fn fail(msg: &str) -> ! {
     eprintln!("error: {msg}");
     std::process::exit(2)
@@ -115,6 +176,14 @@ fn cmd_estimate(args: &Args) -> Result<(), String> {
         g.attention_kind(),
         g.dtype
     );
+    if g.dtype != DType::F32 {
+        println!(
+            "note             sized for {} elements; KVCacheX storage backends currently store f32 \
+             ({}x these KV bytes)",
+            g.dtype,
+            4 / g.dtype.bytes()
+        );
+    }
     println!(
         "bytes/token      {} ({:.1} KiB)",
         g.bytes_per_token(),

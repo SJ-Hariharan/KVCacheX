@@ -222,7 +222,7 @@ proptest! {
         num_layers in 1u32..=128,
         num_kv_heads in 1u32..=4096,
         head_dim in prop::sample::select(vec![32u32, 64, 80, 96, 128, 256]),
-        dtype in prop::sample::select(vec![DType::F32, DType::F16, DType::BF16, DType::Fp8]),
+        dtype in prop::sample::select(vec![DType::F32, DType::F16, DType::BF16, DType::Fp8, DType::Int8]),
     ) {
         // Query heads are a multiple of KV heads in both geometries, so both are valid.
         // Query heads do not affect the cache size.
