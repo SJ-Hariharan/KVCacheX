@@ -191,9 +191,14 @@ Commits on `kvx/gpu-validation-release` (on top of `3ad9f1e`), in order:
 
 ## 11. Feature branch and push status
 
-Branch `kvx/gpu-validation-release`, pushed to `origin` (`SJ-Hariharan/KVCacheX`) without force. A pull
-request against `main` is opened for review and is **not merged**. The push result, PR link and CI results
-are recorded in the follow-up commit that updates this section, and in the final session summary.
+* Branch `kvx/gpu-validation-release` pushed to `origin` (`https://github.com/SJ-Hariharan/KVCacheX.git`) without
+  force. GitHub confirmed `refs/heads/kvx/gpu-validation-release` at `6511eb3` (the docs commit; this status
+  update is the commit after it). The local pre-push gate passed: fmt, clippy `-D warnings` with all features,
+  workspace tests, degenerate-hash tests, and the Candle fmt/clippy/tests.
+* Pull request: https://github.com/SJ-Hariharan/KVCacheX/pull/1 (base `main`). It is **not merged**.
+* CI (`ci`, `cuda-compile`) was still running when this was written; see the PR checks. The `cuda-compile` job
+  is the first compile of the Candle `--features cuda` code from this release. A failure there would be a
+  compile problem, never a GPU result.
 
 ## 12. Exact instructions for the friend
 
