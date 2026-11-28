@@ -1,0 +1,487 @@
+//! Paged-attention kernel correctness on a real GPU, against the independent CPU reference in
+//! `kvx_paged_attention::reference` (dense attention over logical K/V; see that module).
+//!
+//! Build/run: `cargo test --release -p kvx-paged-attention --features gpu-tests -- --test-threads=1`
+//! from `integrations/candle`. These tests FAIL when no CUDA device is usable; they never skip.
+//! Select a device with `KVX_CUDA_DEVICE`. If `KVX_RESULTS_DIR` is set, per-case error
+//! statistics are appended to `$KVX_RESULTS_DIR/kernel-accuracy.jsonl`.
+//!
+//! Every pool element the kernel must not read is NaN, so an out-of-sequence read (wrong block,
+//! slot past the causal boundary, wrong layer) shows up as a non-finite output.
+#![cfg(feature = "gpu-tests")]
+
+use std::io::Write as _;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::Arc;
+
+use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
+use kvx_paged_attention::reference::suite::{
+    atol_for, full_prefill_cases, head_config_sweep, inputs, long_context_cases, Case, Inputs, LAYER, LAYERS,
+};
+use kvx_paged_attention::reference::{
+    compare, dense_attention, pool_elems, pseudo, scatter_into_pool, ErrorStats, Shape, ATOL, RTOL,
+};
+use kvx_paged_attention::{Error, PagedAttention, PoolLayout, Query, MAX_CONTEXT};
+
+fn ordinal() -> usize {
+    std::env::var("KVX_CUDA_DEVICE")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0)
+}
+
+/// A stream on the selected device, or a panic with an explicit message (tests fail, not skip).
+fn gpu() -> Arc<CudaStream> {
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        CudaContext::new(ordinal()).map(|ctx| ctx.default_stream())
+    }));
+    match r {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => panic!(
+            "GPU tests were requested (--features gpu-tests) but CUDA device {} is unusable: {e}",
+            ordinal()
+        ),
+        Err(_) => panic!(
+            "GPU tests were requested (--features gpu-tests) but the CUDA driver library could not be loaded"
+        ),
+    }
+}
+
+fn kernel(stream: &Arc<CudaStream>) -> PagedAttention {
+    PagedAttention::new(stream.clone())
+        .unwrap_or_else(|e| panic!("compiling/loading the kernel (NVRTC): {e}"))
+}
+
+fn record(test: &str, label: &str, positions: usize, e: &ErrorStats) {
+    let Some(dir) = std::env::var_os("KVX_RESULTS_DIR") else {
+        return;
+    };
+    let path = std::path::Path::new(&dir).join("kernel-accuracy.jsonl");
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .expect("open kernel-accuracy.jsonl");
+    writeln!(
+        f,
+        "{{\"test\":\"{test}\",\"case\":\"{label}\",\"positions\":{positions},\"max_abs\":{:e},\"max_rel\":{:e},\"non_finite\":{},\"violations\":{},\"elems\":{},\"pass\":{}}}",
+        e.max_abs, e.max_rel, e.non_finite, e.violations, e.elems, e.ok()
+    )
+    .expect("write kernel-accuracy.jsonl");
+}
+
+fn launch(
+    kernel: &mut PagedAttention,
+    stream: &Arc<CudaStream>,
+    pool: &CudaSlice<f32>,
+    x: &Inputs,
+    table: &[u32],
+    scale: f32,
+) -> Result<Vec<f32>, Error> {
+    let q = stream.clone_htod(&x.q).unwrap();
+    let mut out = stream.alloc_zeros::<f32>(x.q.len()).unwrap();
+    let query = Query {
+        layer: LAYER,
+        n_heads: x.shape.n_heads,
+        index_pos: x.shape.index_pos,
+        block_table: table,
+        scale,
+    };
+    kernel.forward(pool, &x.layout, &query, &q.as_view(), &mut out.as_view_mut())?;
+    Ok(stream.clone_dtoh(&out).unwrap())
+}
+
+fn check(kernel: &mut PagedAttention, stream: &Arc<CudaStream>, test: &str, c: &Case) -> ErrorStats {
+    let x = inputs(c);
+    let pool = stream.clone_htod(&x.host_pool).unwrap();
+    let scale = 1.0 / (c.head_dim as f32).sqrt();
+    let got =
+        launch(kernel, stream, &pool, &x, &x.table, scale).unwrap_or_else(|e| panic!("{}: {e}", c.label()));
+    let want = dense_attention(&x.shape, &x.q, &x.k, &x.v, scale);
+    let e = compare(&got, &want, atol_for(x.shape.positions()), RTOL);
+    record(test, &c.label(), x.shape.positions(), &e);
+    e
+}
+
+fn assert_all(kernel: &mut PagedAttention, stream: &Arc<CudaStream>, test: &str, cases: &[Case]) {
+    let mut worst = (0f64, String::new());
+    let mut failures = Vec::new();
+    for c in cases {
+        let e = check(kernel, stream, test, c);
+        if e.max_abs > worst.0 {
+            worst = (e.max_abs, c.label());
+        }
+        if !e.ok() {
+            failures.push(format!("{}: {e:?}", c.label()));
+        }
+    }
+    println!(
+        "{test}: {} cases, {} failed; worst max |diff| {:e} ({})",
+        cases.len(),
+        failures.len(),
+        worst.0,
+        worst.1
+    );
+    assert!(
+        failures.is_empty(),
+        "{test}: {} failing cases:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+#[test]
+fn device_and_kernel_architecture_are_reported() {
+    let stream = gpu();
+    let ctx = stream.context();
+    let (ma, mi) = ctx.compute_capability().unwrap();
+    let k = kernel(&stream);
+    println!(
+        "device {}: {} (cc {ma}.{mi}); kernel compiled for {}",
+        ordinal(),
+        ctx.name().unwrap(),
+        k.ptx_arch()
+    );
+    assert!(k.ptx_arch().starts_with("compute_"));
+}
+
+#[test]
+fn mha_gqa_mqa_across_head_dims_block_sizes_and_boundaries() {
+    let stream = gpu();
+    let mut k = kernel(&stream);
+    assert_all(&mut k, &stream, "mha_gqa_mqa", &head_config_sweep());
+}
+
+#[test]
+fn full_prefill_from_position_zero() {
+    let stream = gpu();
+    let mut k = kernel(&stream);
+    assert_all(&mut k, &stream, "full_prefill", &full_prefill_cases());
+}
+
+#[test]
+fn long_contexts_up_to_the_supported_maximum() {
+    let stream = gpu();
+    let mut k = kernel(&stream);
+    assert_all(&mut k, &stream, "long_context", &long_context_cases());
+}
+
+#[test]
+fn context_beyond_the_maximum_is_rejected_before_launch() {
+    let stream = gpu();
+    let mut k = kernel(&stream);
+    for (index_pos, n) in [(MAX_CONTEXT, 1usize), (MAX_CONTEXT - 1, 2)] {
+        let c = Case {
+            n_heads: 2,
+            kv_heads: 1,
+            head_dim: 8,
+            block_size: 16,
+            index_pos,
+            n,
+            q_scale: 1.0,
+            seed: 300,
+        };
+        let x = inputs(&c);
+        let pool = stream.clone_htod(&x.host_pool).unwrap();
+        let r = launch(&mut k, &stream, &pool, &x, &x.table, 0.3);
+        assert!(
+            matches!(r, Err(Error::Invalid(ref m)) if m.contains("exceed")),
+            "{} positions must be rejected, got {r:?}",
+            index_pos + n
+        );
+    }
+    // The stream and kernel remain usable.
+    let ok = Case {
+        n_heads: 2,
+        kv_heads: 1,
+        head_dim: 8,
+        block_size: 16,
+        index_pos: 9,
+        n: 1,
+        q_scale: 1.0,
+        seed: 301,
+    };
+    assert!(check(&mut k, &stream, "beyond_max", &ok).ok());
+    stream.synchronize().unwrap();
+}
+
+#[test]
+fn shared_prefix_blocks_and_divergent_tails() {
+    // Two sequences share their first three blocks (as after a prefix-cache hit or a fork) and
+    // have different tail blocks. Each output must match the reference over its own K/V.
+    let stream = gpu();
+    let mut k = kernel(&stream);
+    let (n_heads, kv_heads, hd, bs) = (8usize, 2usize, 32usize, 8usize);
+    let (shared, len) = (3 * bs, 3 * bs + 5);
+    let layout = PoolLayout {
+        num_blocks: 12,
+        layers: LAYERS,
+        block_size: bs,
+        kv_heads,
+        head_dim: hd,
+    };
+    let shape = Shape {
+        n_heads,
+        kv_heads,
+        head_dim: hd,
+        index_pos: len - 2,
+        n: 2,
+    };
+    let base_k = pseudo(400, len * kv_heads * hd);
+    let base_v = pseudo(401, len * kv_heads * hd);
+    let tail = |seed| {
+        let mut x = base_k[..shared * kv_heads * hd].to_vec();
+        x.extend(pseudo(seed, (len - shared) * kv_heads * hd));
+        x
+    };
+    let (ka, kb) = (base_k.clone(), tail(402));
+    let (va, vb) = (base_v.clone(), {
+        let mut x = base_v[..shared * kv_heads * hd].to_vec();
+        x.extend(pseudo(403, (len - shared) * kv_heads * hd));
+        x
+    });
+    let (ta, tb) = (vec![9u32, 2, 6, 4], vec![9u32, 2, 6, 11]);
+    let mut host = vec![f32::NAN; pool_elems(&layout)];
+    scatter_into_pool(&mut host, &layout, &ta, LAYER, len, &ka, &va);
+    scatter_into_pool(&mut host, &layout, &tb, LAYER, len, &kb, &vb);
+    let pool = stream.clone_htod(&host).unwrap();
+    let q = pseudo(404, shape.q_elems());
+    let scale = 1.0 / (hd as f32).sqrt();
+    for (name, table, kk, vv) in [
+        ("a", &ta, &ka, &va),
+        ("b", &tb, &kb, &vb),
+        ("a again", &ta, &ka, &va),
+    ] {
+        let x = Inputs {
+            layout,
+            shape,
+            table: table.clone(),
+            host_pool: Vec::new(),
+            q: q.clone(),
+            k: kk.clone(),
+            v: vv.clone(),
+        };
+        let got = launch(&mut k, &stream, &pool, &x, table, scale).unwrap();
+        let want = dense_attention(&shape, &q, kk, vv, scale);
+        let e = compare(&got, &want, ATOL, RTOL);
+        record("shared_prefix", name, len, &e);
+        assert!(e.ok(), "sequence {name}: {e:?}");
+    }
+}
+
+#[test]
+fn alternating_block_tables_are_never_served_from_a_stale_cache() {
+    // The wrapper skips re-uploading an unchanged table. Alternating tables of equal length
+    // (and a shorter table that is a prefix of a longer one) must still give correct results.
+    let stream = gpu();
+    let mut k = kernel(&stream);
+    let c = Case {
+        n_heads: 4,
+        kv_heads: 2,
+        head_dim: 16,
+        block_size: 4,
+        index_pos: 13,
+        n: 1,
+        q_scale: 2.0,
+        seed: 500,
+    };
+    let x = inputs(&c);
+    // A second copy of the same logical data under a different table in a larger pool.
+    let layout2 = PoolLayout {
+        num_blocks: 2 * x.layout.num_blocks,
+        ..x.layout
+    };
+    let blocks = x.shape.positions().div_ceil(c.block_size);
+    let t2: Vec<u32> = (0..blocks as u32)
+        .map(|b| layout2.num_blocks as u32 - 1 - b)
+        .collect();
+    let mut host2 = vec![f32::NAN; pool_elems(&layout2)];
+    scatter_into_pool(
+        &mut host2,
+        &layout2,
+        &x.table,
+        LAYER,
+        x.shape.positions(),
+        &x.k,
+        &x.v,
+    );
+    scatter_into_pool(&mut host2, &layout2, &t2, LAYER, x.shape.positions(), &x.k, &x.v);
+    let pool = stream.clone_htod(&host2).unwrap();
+    let x2 = Inputs { layout: layout2, ..x };
+    let scale = 0.4;
+    let want = dense_attention(&x2.shape, &x2.q, &x2.k, &x2.v, scale);
+    for round in 0..6 {
+        let table = if round % 2 == 0 { &x2.table } else { &t2 };
+        let got = launch(&mut k, &stream, &pool, &x2, table, scale).unwrap();
+        let e = compare(&got, &want, ATOL, RTOL);
+        assert!(e.ok(), "round {round}: {e:?}");
+    }
+    // Shorter query over a prefix of the table, then the full one again.
+    let short = Inputs {
+        shape: Shape {
+            index_pos: 5,
+            ..x2.shape
+        },
+        ..Inputs {
+            host_pool: Vec::new(),
+            table: x2.table.clone(),
+            q: x2.q.clone(),
+            k: x2.k.clone(),
+            v: x2.v.clone(),
+            ..x2
+        }
+    };
+    let got = launch(&mut k, &stream, &pool, &short, &t2, scale).unwrap();
+    let e = compare(
+        &got,
+        &dense_attention(&short.shape, &short.q, &short.k, &short.v, scale),
+        ATOL,
+        RTOL,
+    );
+    assert!(e.ok(), "short prefix: {e:?}");
+    let got = launch(&mut k, &stream, &pool, &x2, &x2.table, scale).unwrap();
+    assert!(compare(&got, &want, ATOL, RTOL).ok(), "full table after short");
+}
+
+#[test]
+fn numerical_edge_cases() {
+    let stream = gpu();
+    let mut k = kernel(&stream);
+    let base = Case {
+        n_heads: 4,
+        kv_heads: 2,
+        head_dim: 64,
+        block_size: 16,
+        index_pos: 40,
+        n: 2,
+        q_scale: 1.0,
+        seed: 600,
+    };
+    // Zero queries: uniform weights, the output is the mean of V.
+    let e = check(&mut k, &stream, "edge", &Case { q_scale: 0.0, ..base });
+    assert!(e.ok(), "q = 0: {e:?}");
+    // Very large logits (|score| up to ~1e3): softmax must stay finite (max subtraction).
+    let x = inputs(&Case {
+        q_scale: 120.0,
+        ..base
+    });
+    let pool = stream.clone_htod(&x.host_pool).unwrap();
+    let got = launch(&mut k, &stream, &pool, &x, &x.table, 1.0 / 8.0).unwrap();
+    let want = dense_attention(&x.shape, &x.q, &x.k, &x.v, 1.0 / 8.0);
+    let e = compare(&got, &want, 1e-4, 1e-3);
+    record("edge", "large logits", x.shape.positions(), &e);
+    assert_eq!(e.non_finite, 0, "large logits produced non-finite output");
+    assert!(e.ok(), "large logits: {e:?}");
+    // Scale 0: uniform weights regardless of q.
+    let got = launch(&mut k, &stream, &pool, &x, &x.table, 0.0).unwrap();
+    let e = compare(
+        &got,
+        &dense_attention(&x.shape, &x.q, &x.k, &x.v, 0.0),
+        ATOL,
+        RTOL,
+    );
+    assert!(e.ok(), "scale 0: {e:?}");
+    // Large-magnitude V (1e20): averaging must not overflow.
+    let mut big = inputs(&base);
+    for x in big.k.iter_mut().chain(big.v.iter_mut()) {
+        *x *= 1e20;
+    }
+    big.q.iter_mut().for_each(|x| *x *= 1e-20);
+    let mut host = vec![f32::NAN; pool_elems(&big.layout)];
+    scatter_into_pool(
+        &mut host,
+        &big.layout,
+        &big.table,
+        LAYER,
+        big.shape.positions(),
+        &big.k,
+        &big.v,
+    );
+    let pool = stream.clone_htod(&host).unwrap();
+    let got = launch(&mut k, &stream, &pool, &big, &big.table, 0.125).unwrap();
+    let want = dense_attention(&big.shape, &big.q, &big.k, &big.v, 0.125);
+    let e = compare(&got, &want, 0.0, 1e-4);
+    assert_eq!(e.non_finite, 0, "large V produced non-finite output");
+    assert!(e.max_rel < 1e-3, "large V: {e:?}");
+    // A non-finite scale is rejected before launch.
+    assert!(matches!(
+        launch(&mut k, &stream, &pool, &big, &big.table, f32::NAN),
+        Err(Error::Invalid(_))
+    ));
+}
+
+#[test]
+fn invalid_arguments_are_rejected_before_launch() {
+    let stream = gpu();
+    let mut k = kernel(&stream);
+    let c = Case {
+        n_heads: 4,
+        kv_heads: 2,
+        head_dim: 8,
+        block_size: 4,
+        index_pos: 6,
+        n: 2,
+        q_scale: 1.0,
+        seed: 700,
+    };
+    let x = inputs(&c);
+    let pool = stream.clone_htod(&x.host_pool).unwrap();
+    let short_pool = stream.alloc_zeros::<f32>(x.host_pool.len() - 1).unwrap();
+    let q = stream.clone_htod(&x.q).unwrap();
+    let mut out = stream.alloc_zeros::<f32>(x.q.len()).unwrap();
+    let ok = Query {
+        layer: LAYER,
+        n_heads: 4,
+        index_pos: 6,
+        block_table: &x.table,
+        scale: 0.5,
+    };
+    k.forward(&pool, &x.layout, &ok, &q.as_view(), &mut out.as_view_mut())
+        .unwrap();
+    let out_of_pool = [x.layout.num_blocks as u32, 0];
+    let bad: Vec<(&str, Query)> = vec![
+        ("layer out of range", Query { layer: LAYERS, ..ok }),
+        ("n_heads not a multiple of kv_heads", Query { n_heads: 3, ..ok }),
+        ("n_heads zero", Query { n_heads: 0, ..ok }),
+        (
+            "table too short",
+            Query {
+                block_table: &x.table[..1],
+                ..ok
+            },
+        ),
+        (
+            "block id outside the pool",
+            Query {
+                block_table: &out_of_pool,
+                ..ok
+            },
+        ),
+        (
+            "infinite scale",
+            Query {
+                scale: f32::INFINITY,
+                ..ok
+            },
+        ),
+    ];
+    for (what, query) in bad {
+        let r = k.forward(&pool, &x.layout, &query, &q.as_view(), &mut out.as_view_mut());
+        assert!(matches!(r, Err(Error::Invalid(_))), "{what}: got {r:?}");
+    }
+    let r = k.forward(&short_pool, &x.layout, &ok, &q.as_view(), &mut out.as_view_mut());
+    assert!(matches!(r, Err(Error::Invalid(_))), "pool length mismatch: {r:?}");
+    let mut short_out = stream.alloc_zeros::<f32>(x.q.len() - 1).unwrap();
+    let r = k.forward(&pool, &x.layout, &ok, &q.as_view(), &mut short_out.as_view_mut());
+    assert!(matches!(r, Err(Error::Invalid(_))), "out length mismatch: {r:?}");
+    let zero_dim = PoolLayout {
+        head_dim: 0,
+        ..x.layout
+    };
+    let r = k.forward(&pool, &zero_dim, &ok, &q.as_view(), &mut out.as_view_mut());
+    assert!(matches!(r, Err(Error::Invalid(_))), "zero head_dim: {r:?}");
+    // Still usable.
+    k.forward(&pool, &x.layout, &ok, &q.as_view(), &mut out.as_view_mut())
+        .unwrap();
+    stream.synchronize().unwrap();
+}

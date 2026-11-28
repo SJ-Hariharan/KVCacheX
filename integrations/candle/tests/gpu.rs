@@ -13,6 +13,7 @@ use candle_core::Device;
 use kvcachex::CacheConfig;
 use kvcachex_candle::weights::{load_checkpoint_on, synthetic_on, test_config};
 use kvcachex_candle::{argmax, Engine, KvxEngine, NativeEngine, Tokenizer};
+use kvx_paged_attention::reference::{compare, dense_attention, pseudo, Shape, ATOL, RTOL};
 use kvx_paged_attention::{PagedAttention, PoolLayout, Query};
 
 fn gpu() -> Device {
@@ -535,14 +536,38 @@ fn gpu_stories15m_matches_native_and_cpu() {
     );
     let mut n = NativeEngine::new(vb.clone(), cfg.clone()).unwrap();
     let mut k = KvxEngine::new_cuda(vb, cfg.clone(), kv(16, 64, true)).unwrap();
-    let mut c = NativeEngine::new(vb_cpu, cfg).unwrap();
+    let mut c = NativeEngine::new(vb_cpu.clone(), cfg.clone()).unwrap();
+    let mut kc = KvxEngine::new(vb_cpu, cfg, kv(16, 64, true)).unwrap();
     let (nt, nl) = generate(&mut n, 0, &ids, 64);
     let (kt, kl) = generate(&mut k, 0, &ids, 64);
     let (ct, cl) = generate(&mut c, 0, &ids, 64);
-    let (dn, dc) = (max_diff(&nl, &kl), max_diff(&cl, &kl));
-    println!("stories15M cuda: kvcachex vs native max |logit diff| {dn:e}; vs cpu native {dc:e}");
+    let (kct, kcl) = generate(&mut kc, 0, &ids, 64);
+    let (dn, dc, dkc) = (max_diff(&nl, &kl), max_diff(&cl, &kl), max_diff(&kcl, &kl));
+    let agree = |a: &[u32], b: &[u32]| a.iter().zip(b).filter(|(x, y)| x == y).count();
+    println!(
+        "stories15M (f32, {} prompt tokens, 64 greedy steps): max |logit diff| kvcachex-cuda(paged) vs \
+         candle-native-cuda {dn:e}, vs candle-native-cpu {dc:e}, vs kvcachex-cpu {dkc:e}; greedy tokens equal: \
+         native-cuda {}/64, native-cpu {}/64, kvcachex-cpu {}/64",
+        ids.len(),
+        agree(&nt, &kt),
+        agree(&ct, &kt),
+        agree(&kct, &kt)
+    );
+    if let Some(dir) = std::env::var_os("KVX_RESULTS_DIR") {
+        let j = format!(
+            "{{\"model\": \"stories15M\", \"precision\": \"f32\", \"prompt_tokens\": {}, \"steps\": 64, \
+             \"max_abs_logit_diff\": {{\"kvx_cuda_vs_native_cuda\": {dn:e}, \"kvx_cuda_vs_native_cpu\": {dc:e}, \"kvx_cuda_vs_kvx_cpu\": {dkc:e}}}, \
+             \"greedy_tokens_equal\": {{\"native_cuda\": {}, \"native_cpu\": {}, \"kvx_cpu\": {}}}}}\n",
+            ids.len(),
+            agree(&nt, &kt),
+            agree(&ct, &kt),
+            agree(&kct, &kt)
+        );
+        std::fs::write(std::path::Path::new(&dir).join("real-model.json"), j).unwrap();
+    }
     assert_eq!(nt, kt, "cuda kvcachex vs cuda native tokens");
     assert_eq!(ct, kt, "cuda kvcachex vs cpu native tokens");
+    assert_eq!(kct, kt, "cuda kvcachex vs cpu kvcachex tokens");
     assert!(dn <= 1e-4);
     k.finish(0).unwrap();
     let (kt2, _) = generate(&mut k, 1, &ids, 64);
@@ -550,4 +575,122 @@ fn gpu_stories15m_matches_native_and_cpu() {
     let mut all = ids.clone();
     all.extend(&kt);
     println!("{}", tok.decode(&all));
+}
+
+/// The kernel reads pools that `PagedKvCache` itself wrote (device-side writes on Candle's
+/// stream), including blocks shared through the prefix cache and a copy-on-write fork, and
+/// matches the dense CPU reference over each sequence's logical K/V. This ties the kernel to the
+/// layout and block tables the library really produces (the standalone kernel suite uses a
+/// hand-written layout formula, cross-checked against `BlockLayout` on the CPU).
+#[test]
+fn paged_attention_reads_pools_written_by_paged_kv_cache() {
+    use kvcachex::{CudaKvStorage, DType, ModelGeometry, PagedKvCache};
+    let dev = gpu();
+    let stream = kvcachex_candle::cuda::stream_of(&dev).unwrap();
+    let (n_heads, kv_heads, hd, bs) = (8usize, 2usize, 16usize, 4u32);
+    let geom = ModelGeometry {
+        name: "gqa-test".into(),
+        num_layers: 2,
+        num_query_heads: n_heads as u32,
+        num_kv_heads: kv_heads as u32,
+        head_dim: hd as u32,
+        dtype: DType::F32,
+    };
+    let st = CudaKvStorage::on_stream(stream.clone(), &geom, bs, 32).unwrap();
+    let mut c = PagedKvCache::with_storage(kv(bs, 32, true), st).unwrap();
+    let w = kv_heads * hd;
+    // Logical K/V per (tag, position): sequences that share a prefix share the tag's values.
+    let row = |tag: u32, pos: usize, kvsel: u32| pseudo(tag * 10_000 + pos as u32 * 2 + kvsel, w);
+    let rows = |tags: &dyn Fn(usize) -> u32, len: usize, kvsel: u32| -> Vec<f32> {
+        (0..len).flat_map(|p| row(tags(p), p, kvsel)).collect()
+    };
+    let write = |c: &mut PagedKvCache<CudaKvStorage>, seq, start: usize, k: &[f32], v: &[f32]| {
+        let (kd, vd) = (stream.clone_htod(k).unwrap(), stream.clone_htod(v).unwrap());
+        for layer in 0..2 {
+            c.write_range_device(seq, start, layer, &kd.as_view(), &vd.as_view())
+                .unwrap();
+        }
+    };
+    // A: 13 tokens (3 full blocks + 1).
+    let pa: Vec<u32> = (0..13).collect();
+    let a = c.create_sequence(0, &pa).unwrap().seq;
+    let ta = |_p: usize| 1u32;
+    write(&mut c, a, 0, &rows(&ta, 13, 0), &rows(&ta, 13, 1));
+    c.mark_computed(a, 13).unwrap();
+    // B: shares A's first 8 tokens -> 2 cached blocks, then its own tail.
+    let mut pb: Vec<u32> = pa[..8].to_vec();
+    pb.extend([50, 51, 52]);
+    let adm = c.create_sequence(0, &pb).unwrap();
+    assert_eq!(adm.cached_tokens, 8, "expected a two-block prefix hit");
+    let b = adm.seq;
+    let tb = |p: usize| if p < 8 { 1u32 } else { 2 };
+    let (kb, vb) = (rows(&tb, 11, 0), rows(&tb, 11, 1));
+    write(&mut c, b, 8, &kb[8 * w..], &vb[8 * w..]);
+    c.mark_computed(b, 11).unwrap();
+    // C: fork of A plus two tokens (copy-on-write of A's partial tail block).
+    let cseq = c.fork(a).unwrap();
+    c.append_tokens(cseq, &[90, 91]).unwrap();
+    assert_eq!(c.manager().counters().cow_copies, 1);
+    let tc = |p: usize| if p < 13 { 1u32 } else { 3 };
+    let (kc, vc) = (rows(&tc, 15, 0), rows(&tc, 15, 1));
+    write(&mut c, cseq, 13, &kc[13 * w..], &vc[13 * w..]);
+    c.mark_computed(cseq, 15).unwrap();
+
+    let bl = *c.storage().layout();
+    let layout = PoolLayout {
+        num_blocks: bl.num_blocks,
+        layers: bl.layers,
+        block_size: bl.block_size,
+        kv_heads,
+        head_dim: hd,
+    };
+    let mut kernel = PagedAttention::new(stream.clone()).unwrap();
+    let scale = 1.0 / (hd as f32).sqrt();
+    for (name, seq, len, tags) in [
+        ("A", a, 13usize, &ta as &dyn Fn(usize) -> u32),
+        ("B (prefix hit)", b, 11, &tb as &dyn Fn(usize) -> u32),
+        ("C (COW fork)", cseq, 15, &tc as &dyn Fn(usize) -> u32),
+    ] {
+        let table: Vec<u32> = c
+            .manager()
+            .block_table(seq)
+            .unwrap()
+            .iter()
+            .map(|x| x.index())
+            .collect();
+        let (k, v) = (rows(tags, len, 0), rows(tags, len, 1));
+        for n in [1usize, 3] {
+            let shape = Shape {
+                n_heads,
+                kv_heads,
+                head_dim: hd,
+                index_pos: len - n,
+                n,
+            };
+            let q_host = pseudo(777 + n as u32, shape.q_elems());
+            let q = stream.clone_htod(&q_host).unwrap();
+            let mut out = stream.alloc_zeros::<f32>(q_host.len()).unwrap();
+            let query = Query {
+                layer: 1,
+                n_heads,
+                index_pos: len - n,
+                block_table: &table,
+                scale,
+            };
+            kernel
+                .forward(
+                    c.storage().device_buffer(),
+                    &layout,
+                    &query,
+                    &q.as_view(),
+                    &mut out.as_view_mut(),
+                )
+                .unwrap();
+            let got = stream.clone_dtoh(&out).unwrap();
+            let e = compare(&got, &dense_attention(&shape, &q_host, &k, &v, scale), ATOL, RTOL);
+            println!("sequence {name}, {n} queries: {e:?}");
+            assert!(e.ok(), "sequence {name}, {n} queries: {e:?}");
+        }
+    }
+    c.manager().check_invariants().unwrap();
 }

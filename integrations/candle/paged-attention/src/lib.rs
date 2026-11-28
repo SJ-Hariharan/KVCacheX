@@ -25,6 +25,8 @@ use cudarc::driver::{
 };
 use cudarc::nvrtc::{CompileOptions, Ptx};
 
+pub mod reference;
+
 /// CUDA source of the kernel.
 pub const KERNEL_SRC: &str = include_str!("kernel.cu");
 const KERNEL_NAME: &str = "kvx_paged_attention_f32";
@@ -33,6 +35,28 @@ const THREADS: u32 = 128;
 /// Shared memory the kernel may use for scores without opting in to more (48 KiB on every GPU
 /// that CUDA 12 supports).
 const MAX_SHARED_BYTES: usize = 48 * 1024;
+/// Longest context (attended positions, `index_pos + n`) one call supports: the kernel keeps one
+/// `f32` score per position in shared memory. Longer contexts are rejected with
+/// [`Error::Invalid`] before launch (no split-K / online softmax yet).
+pub const MAX_CONTEXT: usize = MAX_SHARED_BYTES / 4;
+/// Threads per (query, head) thread block (`KVX_THREADS` in `kernel.cu`).
+pub const THREADS_PER_BLOCK: u32 = THREADS;
+
+/// Virtual architectures tried, newest first, when NVRTC cannot target the device's own
+/// `compute_XY` (an NVRTC older than the GPU). The driver JIT-compiles older PTX for newer GPUs.
+const FALLBACK_ARCHS: [(i32, i32); 11] = [
+    (9, 0),
+    (8, 9),
+    (8, 7),
+    (8, 6),
+    (8, 0),
+    (7, 5),
+    (7, 0),
+    (6, 1),
+    (6, 0),
+    (5, 2),
+    (5, 0),
+];
 
 /// Errors: invalid arguments are rejected before anything reaches the GPU.
 #[derive(Debug)]
@@ -128,15 +152,36 @@ fn ptx_for(arch: &str) -> Result<Ptx, Error> {
         ..Default::default()
     };
     let ptx = cudarc::nvrtc::compile_ptx_with_opts(KERNEL_SRC, opts)
-        .map_err(|e| Error::Compile(format!("{e:?}")))?;
+        .map_err(|e| Error::Compile(format!("{arch}: {e:?}")))?;
     cache.push((arch.to_string(), ptx.clone()));
     Ok(ptx)
+}
+
+/// Compiles for the device's own virtual architecture, falling back to older ones that are not
+/// newer than the device. Returns the PTX and the architecture it targets.
+fn ptx_for_device(major: i32, minor: i32) -> Result<(Ptx, String), Error> {
+    let own = format!("compute_{major}{minor}");
+    let first_err = match ptx_for(&own) {
+        Ok(p) => return Ok((p, own)),
+        Err(e) => e,
+    };
+    for (ma, mi) in FALLBACK_ARCHS {
+        if (ma, mi) >= (major, minor) {
+            continue;
+        }
+        let arch = format!("compute_{ma}{mi}");
+        if let Ok(p) = ptx_for(&arch) {
+            return Ok((p, arch));
+        }
+    }
+    Err(first_err)
 }
 
 /// The compiled kernel plus a device copy of the most recent block table, on one stream.
 pub struct PagedAttention {
     stream: Arc<CudaStream>,
     func: CudaFunction,
+    arch: String,
     table: Option<CudaSlice<u32>>,
     /// Host copy of what `table` currently holds (its first `uploaded.len()` entries).
     uploaded: Vec<u32>,
@@ -148,6 +193,7 @@ impl std::fmt::Debug for PagedAttention {
         f.debug_struct("PagedAttention")
             .field("table_capacity", &self.table.as_ref().map(CudaSlice::len))
             .field("uploads", &self.uploads)
+            .field("arch", &self.arch)
             .finish_non_exhaustive()
     }
 }
@@ -158,16 +204,28 @@ impl PagedAttention {
     pub fn new(stream: Arc<CudaStream>) -> Result<Self, Error> {
         let ctx = stream.context().clone();
         let (major, minor) = ctx.compute_capability()?;
-        let ptx = ptx_for(&format!("compute_{major}{minor}"))?;
+        let (ptx, arch) = ptx_for_device(major, minor)?;
         let module = ctx.load_module(ptx)?;
         let func = module.load_function(KERNEL_NAME)?;
         Ok(Self {
             stream,
             func,
+            arch,
             table: None,
             uploaded: Vec::new(),
             uploads: 0,
         })
+    }
+
+    /// The NVRTC virtual architecture the kernel was compiled for (for example `compute_75`).
+    /// It differs from the device's own only when NVRTC is older than the GPU.
+    pub fn ptx_arch(&self) -> &str {
+        &self.arch
+    }
+
+    /// The stream launches are queued on.
+    pub fn stream(&self) -> &Arc<CudaStream> {
+        &self.stream
     }
 
     /// Number of block-table uploads so far (a table equal to the previous one is not re-sent).
@@ -193,6 +251,9 @@ impl PagedAttention {
                 "pool has {} elements, layout needs {total}",
                 pool.len()
             )));
+        }
+        if !query.scale.is_finite() {
+            return Err(invalid(format!("scale {} is not finite", query.scale)));
         }
         if query.layer >= layout.layers {
             return Err(invalid(format!("layer {} >= {}", query.layer, layout.layers)));
@@ -235,14 +296,13 @@ impl PagedAttention {
                 layout.num_blocks
             )));
         }
-        let shared = positions
-            .checked_mul(4)
-            .filter(|&b| b <= MAX_SHARED_BYTES)
-            .ok_or_else(|| {
-                invalid(format!(
-                    "{positions} positions exceed the kernel's shared-memory limit"
-                ))
-            })?;
+        if positions > MAX_CONTEXT {
+            return Err(invalid(format!(
+                "{positions} positions exceed the kernel's limit of {MAX_CONTEXT} \
+                 (one f32 score per position in {MAX_SHARED_BYTES} bytes of shared memory)"
+            )));
+        }
+        let shared = positions * 4;
         let grid = n
             .checked_mul(query.n_heads)
             .filter(|&g| g <= i32::MAX as usize)
@@ -274,9 +334,10 @@ impl PagedAttention {
             .as_mut()
             .ok_or_else(|| invalid("block table buffer missing"))?;
         if self.uploaded.get(..need) != Some(table) {
+            // Forget the cached copy first: if the upload fails, the device table is unknown.
+            self.uploaded.clear();
             let mut dst = dev_table.slice_mut(..need);
             self.stream.memcpy_htod(table, &mut dst)?;
-            self.uploaded.clear();
             self.uploaded.extend_from_slice(table);
             self.uploads += 1;
         }

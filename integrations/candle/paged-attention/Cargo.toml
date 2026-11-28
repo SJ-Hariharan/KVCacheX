@@ -23,6 +23,15 @@ multiple_unsafe_ops_per_block = "deny"
 
 [features]
 standalone = ["cudarc/dynamic-loading", "cudarc/cuda-12000"]
+# Kernel correctness tests on a real GPU (`tests/kernel_gpu.rs`), built without Candle. They FAIL
+# (never skip) when no CUDA device or NVRTC is available. Needs the NVIDIA driver and NVRTC
+# (libnvrtc from the CUDA toolkit) at run time; nothing CUDA-specific at build time.
+gpu-tests = ["standalone"]
 
 [dependencies]
 cudarc = { version = "=0.19.10", default-features = false, features = ["std", "driver", "nvrtc"] }
+
+[dev-dependencies]
+# Default (CPU-only, dependency-free) build: used to cross-check the reference's pool layout
+# against the library's own `BlockLayout`.
+kvcachex = { path = "../../../crates/kvcachex" }
