@@ -105,6 +105,31 @@ jobs:
         run: cargo clippy --locked --release --all-targets -- -D warnings
       - name: Correctness vs Candle's native cache
         run: cargo test --locked --release
+      - name: Paged-attention CPU reference, harness and layout tests (no GPU)
+        run: |
+          cargo clippy --locked --release -p kvx-paged-attention --features standalone --all-targets -- -D warnings
+          cargo test --locked --release -p kvx-paged-attention --features standalone
+      - name: Kernel GPU tests fail clearly without a GPU (never pass or skip)
+        shell: bash
+        run: |
+          set +e
+          out="$(cargo test --locked --release -p kvx-paged-attention --features gpu-tests --test kernel_gpu -- --test-threads=1 2>&1)"
+          rc=$?
+          set -e
+          tail -20 <<<"$out"
+          test "$rc" -ne 0
+          grep -q "GPU tests were requested (--features gpu-tests)" <<<"$out"
+          ! grep -Eq "test result: ok|[1-9][0-9]* passed" <<<"$out"
+      - name: GPU validation scripts (syntax, refuse to run without a GPU)
+        working-directory: .
+        shell: bash
+        run: |
+          bash -n scripts/run_gpu_validation.sh
+          python3 -m py_compile scripts/gpu_env.py scripts/gpu_summary.py
+          set +e
+          ./scripts/run_gpu_validation.sh --quick; rc=$?
+          set -e
+          test "$rc" -eq 2
       - name: Benchmark CLI fails clearly without model files
         shell: bash
         run: |

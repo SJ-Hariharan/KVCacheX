@@ -1,0 +1,66 @@
+name: cuda-compile
+
+# Compile-only checks of every CUDA code path, in NVIDIA's CUDA *devel* container on an ordinary
+# GitHub runner. There is NO GPU here: nothing below executes a kernel or touches a device. GPU
+# execution is validated manually on real hardware (GPU_VALIDATION.md).
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cuda-compile-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  # No GPU to query: tell Candle's kernel build which architecture to target (T4 = 7.5).
+  CUDA_COMPUTE_CAP: "75"
+
+jobs:
+  cuda-compile:
+    name: CUDA compile check (container, no GPU)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    container:
+      # CUDA 12.4 toolkit (nvcc, NVRTC, headers). Tag pinned; the image is NVIDIA's official one.
+      image: nvidia/cuda:12.4.1-devel-ubuntu22.04
+    steps:
+      - name: System packages
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends ca-certificates curl git build-essential pkg-config >/dev/null
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain (rust-toolchain.toml)
+        shell: bash
+        run: |
+          curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:$PATH"
+          rustup toolchain install || rustup show
+          rustc --version
+          nvcc --version
+      - name: Paged-attention kernel source compiles with nvcc (PTX, several architectures)
+        shell: bash
+        run: |
+          # The kernel is compiled at run time by NVRTC; nvcc's front end checks the same source here.
+          for arch in compute_60 compute_75 compute_80 compute_90; do
+            nvcc --ptx -arch="$arch" -o "/tmp/kvx_${arch}.ptx" integrations/candle/paged-attention/src/kernel.cu
+            grep -q "kvx_paged_attention_f32" "/tmp/kvx_${arch}.ptx"
+            echo "ok $arch"
+          done
+      - name: KVCacheX core with the CUDA backend (clippy, all targets)
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
+      - name: Kernel crate, GPU test suite and attention benchmark (build only)
+        working-directory: integrations/candle
+        run: |
+          cargo clippy --locked --release -p kvx-paged-attention --features gpu-tests --all-targets -- -D warnings
+          cargo test --locked --release -p kvx-paged-attention --features gpu-tests --no-run
+      - name: Candle integration with --features cuda (builds Candle's CUDA kernels with nvcc; clippy, all targets)
+        working-directory: integrations/candle
+        run: cargo clippy --locked --release --features cuda --all-targets -- -D warnings
