@@ -210,6 +210,28 @@ assert counts["integration_gpu_real"]["passed"] == 1
 RUN["gpu_validated"] = True
 ''')
 
+md("""
+## 5b. The GPU validation suite (`scripts/run_gpu_validation.sh --quick`)
+
+The same correctness suite a local GPU machine runs (GPU_VALIDATION.md): CUDA storage, the standalone
+paged-attention kernel tests against the CPU reference, the Candle integration and the real model. It writes a
+new run directory under `/kaggle/working/gpu-validation/`. Kaggle is a secondary environment: a pass here is a
+compatibility check, not the primary benchmark. On "T4 x2" sessions only device 0 is used; each GPU is listed
+separately in `environment.json`.
+""")
+code(r'''
+# NVRTC (libnvrtc) for the standalone kernel tests: after the host driver dir, so the driver still wins.
+for d in ["/usr/local/cuda/lib64", "/usr/local/cuda/targets/x86_64-linux/lib"]:
+    if pathlib.Path(d).is_dir() and d not in os.environ["LD_LIBRARY_PATH"].split(":"):
+        os.environ["LD_LIBRARY_PATH"] += ":" + d
+VAL_OUT = pathlib.Path("/kaggle/working/gpu-validation")
+flags = "--quick --out " + str(VAL_OUT) + (" --allow-dirty" if PATCH_B64 else "")
+v = sh(f"./scripts/run_gpu_validation.sh {flags}", "gpu validation suite", cwd=SRC, check=False, tail=25, env=BUILD_ENV)
+RUN["validation_suite"] = {"status_line": next((l for l in v.splitlines() if l.startswith("STATUS:")), None),
+                           "run_dirs": sorted(str(p) for p in VAL_OUT.glob("*"))}
+print(json.dumps(RUN["validation_suite"], indent=2))
+''')
+
 md("## 6. Benchmark: native CUDA cache vs KVCacheX on the same GPU (and the same VM's CPU for context)")
 code(r'''
 BIN = INT / "target" / "release" / "kvx-candle"
@@ -241,6 +263,8 @@ RUN["finished_utc"] = datetime.datetime.now(datetime.timezone.utc).isoformat(tim
 buf = io.BytesIO()
 with tarfile.open(fileobj=buf, mode="w:gz") as t:
     t.add(OUT, arcname="kvx_out")
+    if VAL_OUT.exists():
+        t.add(VAL_OUT, arcname="kvx_out/gpu-validation")
 data = buf.getvalue()
 print("EXPORT sha256", hashlib.sha256(data).hexdigest(), "bytes", len(data))
 print("EXPORT-BEGIN"); print(base64.b64encode(data).decode()); print("EXPORT-END")
