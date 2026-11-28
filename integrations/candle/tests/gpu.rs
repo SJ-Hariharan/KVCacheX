@@ -13,7 +13,7 @@ use candle_core::Device;
 use kvcachex::CacheConfig;
 use kvcachex_candle::weights::{load_checkpoint_on, synthetic_on, test_config};
 use kvcachex_candle::{argmax, Engine, KvxEngine, NativeEngine, Tokenizer};
-use kvx_paged_attention::reference::{compare, dense_attention, pseudo, Shape, ATOL, RTOL};
+use kvx_paged_attention::reference::{compare, dense_attention, Shape, ATOL, RTOL};
 use kvx_paged_attention::{PagedAttention, PoolLayout, Query};
 
 fn gpu() -> Device {
@@ -199,7 +199,10 @@ fn gpu_gather_buffers_are_reused_across_steps_and_requests() {
     for (id, p) in reqs {
         let (ln, _) = n.prefill(id, p).unwrap();
         let (lk, pre) = k.prefill(id, p).unwrap();
-        assert!(max_diff(&[ln.clone()], &[lk.clone()]) <= 1e-4, "prefill {id}");
+        assert!(
+            max_diff(std::slice::from_ref(&ln), std::slice::from_ref(&lk)) <= 1e-4,
+            "prefill {id}"
+        );
         if id == 2 {
             assert!(pre.cached_tokens >= 32, "request 2 should hit the prefix cache");
         }
@@ -213,7 +216,7 @@ fn gpu_gather_buffers_are_reused_across_steps_and_requests() {
             *ln = n.decode(id, t).unwrap();
             *lk = k.decode(id, t).unwrap();
             assert!(
-                max_diff(&[ln.clone()], &[lk.clone()]) <= 1e-4,
+                max_diff(std::slice::from_ref(ln), std::slice::from_ref(lk)) <= 1e-4,
                 "request {id}, step {step}"
             );
         }
@@ -584,7 +587,7 @@ fn gpu_stories15m_matches_native_and_cpu() {
 /// hand-written layout formula, cross-checked against `BlockLayout` on the CPU).
 #[test]
 fn paged_attention_reads_pools_written_by_paged_kv_cache() {
-    use kvcachex::{CudaKvStorage, DType, ModelGeometry, PagedKvCache};
+    use kvcachex::{CudaKvStorage, DType, KvStorage, ModelGeometry, PagedKvCache, SeqId};
     let dev = gpu();
     let stream = kvcachex_candle::cuda::stream_of(&dev).unwrap();
     let (n_heads, kv_heads, hd, bs) = (8usize, 2usize, 16usize, 4u32);
@@ -604,7 +607,7 @@ fn paged_attention_reads_pools_written_by_paged_kv_cache() {
     let rows = |tags: &dyn Fn(usize) -> u32, len: usize, kvsel: u32| -> Vec<f32> {
         (0..len).flat_map(|p| row(tags(p), p, kvsel)).collect()
     };
-    let write = |c: &mut PagedKvCache<CudaKvStorage>, seq, start: usize, k: &[f32], v: &[f32]| {
+    let write = |c: &mut PagedKvCache<CudaKvStorage>, seq: SeqId, start: usize, k: &[f32], v: &[f32]| {
         let (kd, vd) = (stream.clone_htod(k).unwrap(), stream.clone_htod(v).unwrap());
         for layer in 0..2 {
             c.write_range_device(seq, start, layer, &kd.as_view(), &vd.as_view())
