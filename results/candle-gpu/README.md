@@ -5,6 +5,14 @@ device buffers on every step**. The later paged-attention run (ADR-0006 step 4) 
 [../candle-gpu-paged/](../candle-gpu-paged/README.md) and supersedes this one for speed. One private Kaggle notebook run; one session, one GPU,
 f32 `stories15M`, batch size 1 per forward pass. How to rerun: [docs/kaggle.md](../../docs/kaggle.md).
 
+> **Provenance and scope (added 2026-11-28 for the GPU-validation release).** Author-run, one Kaggle T4 session,
+> from public commit `3ad9f1e` plus an embedded patch of then-uncommitted work (hashes in `kaggle_run.json`);
+> that work is now committed on branch `kvx/gpu-validation-release`. Not independently reproduced. The
+> 0.88–0.90× figures compare the gather path with Candle's llama2.c example cache (`Tensor::cat`, unfused
+> attention) on a 15M-parameter, launch-bound model at context 256 and batch 1: they are specific to this setup. The "device mem peak" column in the
+> reports read 0.0 MiB for every arm and carries no information (the metric has since been removed). Fresh,
+> reproducible runs go to `results/gpu-validation/` ([GPU_VALIDATION.md](../../GPU_VALIDATION.md)).
+
 ## Result in one paragraph
 
 Correctness held on the GPU: KVCacheX's device-resident K/V gave the same greedy tokens as Candle's native CUDA

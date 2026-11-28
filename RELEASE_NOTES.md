@@ -1,7 +1,56 @@
-# Unreleased: Candle CUDA path with paged attention (not committed)
+# Unreleased: GPU-validation release (branch `kvx/gpu-validation-release`)
 
-Supersedes the "CPU only / no GPU inference path" limits of the Candle section below for the working tree.
-Nothing here is committed, tagged or pushed. GPU evidence: `results/candle-gpu/` (2026-11-16, gather path, slower
+Commits the Candle CUDA / paged-attention milestone below (until now uncommitted), fixes the correctness
+issues found by the 2026-11-27 audit that reproduced, and adds a GPU test and benchmark suite plus a runbook
+so that someone with an NVIDIA GPU can validate it independently. Details, commands and results:
+[KVCacheX_IMPLEMENTATION_REPORT.md](KVCacheX_IMPLEMENTATION_REPORT.md). **No GPU was available for this
+release: the new GPU tests and benchmarks are compiled and prepared, not yet executed.**
+
+**Fixed (each with a regression test)**
+- `PagedKvCache::append_tokens`: a copy-on-write copy failure after the manager re-pointed the block table now
+  poisons the cache even when the backend reports the error as non-fatal (previously only fatal errors did).
+- Fatal storage errors on read paths (`read_into`, `read_range_into`) now poison the cache too (the poison is a
+  `OnceLock`, settable from `&self`).
+- `read_range_into` / `write_range` / the device variants: `start + n` is overflow-checked. In release builds
+  `read_range_into(seq, usize::MAX, ..)` used to wrap, skip its loop and return `Ok(())` with untouched buffers.
+- `KvxEngine::prefill` (Candle integration): an empty prompt underflowed `prompt.len() - 1`; it is now an error
+  (also in `NativeEngine`). A failed prefill releases its sequence instead of leaking pinned blocks, and a failed
+  decode step ends the request instead of leaving an uncomputed slot that later steps would attend over.
+- `kvx`: `kvx <cmd> --help`/`-h` prints usage instead of running the command; unknown or misspelled flags are
+  rejected (exit 2) instead of silently falling back to defaults. `kvx-candle` and `kvx-attn-bench` likewise.
+- `DType::parse("int8")` returned `Fp8`; there is now a separate `DType::Int8`. `kvx estimate` states that
+  storage is f32 when a smaller dtype is estimated.
+- `kvx-candle bench`: the "device memory peak" metric (0.0 MiB for every arm) is removed; schema 2 records a
+  device-wide `cuMemGetInfo` sample labelled as context only, plus IQRs. Benchmarks refuse to overwrite an
+  existing JSON file.
+- Paged-attention wrapper: non-finite `scale` rejected; the block-table upload cache is cleared before an upload
+  (a failed upload can no longer leave a stale cache); NVRTC falls back to an older virtual architecture when it
+  cannot target the GPU's own (reported by `PagedAttention::ptx_arch`). `MAX_CONTEXT` (12,288) is public.
+
+**Added**
+- GPU suites (fail, never skip, without a GPU): 5 new CUDA storage tests (cross-stream ordering, queued
+  operations without intermediate syncs, parent-and-child partial-block COW, device range boundaries and invalid
+  inputs, repeated cache lifecycles); a standalone kernel suite `paged-attention/tests/kernel_gpu.rs` (9 tests,
+  1,624 cases: MHA/GQA/MQA, head dims 1–256, block sizes 1–128, lengths around block boundaries, prefill,
+  max context, rejection beyond it, shared prefixes, table-cache staleness, numerical edge cases, invalid
+  arguments); a Candle test that runs the kernel on pools written by `PagedKvCache` itself; the real-model test
+  now also compares against KVCacheX on the CPU.
+- `kvx_paged_attention::reference`: an independent CPU reference (dense attention over logical K/V), a CPU
+  emulation of the kernel with deliberate mistakes (causal off-by-one, wrong GQA map, swapped table entries, …)
+  that the comparison is shown to detect, and the shared GPU case list, all runnable without a GPU.
+- Benchmarks: `kvx gpu-bench` gains rounds, raw samples, device-side write/gather and allocation timing;
+  new `kvx-attn-bench` (CUDA events; paged scattered / sequential vs the same kernel on a contiguous layout).
+- `scripts/run_gpu_validation.sh` (single entry point), `scripts/gpu_env.py`, `scripts/gpu_summary.py`,
+  `GPU_VALIDATION.md`, a Kaggle notebook pinned to this branch (`notebooks/kvcachex_gpu_validation.ipynb`).
+- CI: `cuda-compile.yml` compiles every CUDA path in NVIDIA's CUDA devel container (no GPU), including Candle's
+  CUDA kernels and `nvcc --ptx` of the paged-attention kernel; the main CI runs the kernel CPU reference tests and
+  checks that the kernel GPU tests and the validation script fail clearly without a GPU.
+
+# Candle CUDA path with paged attention (developed 2026-11-16..18, committed in the GPU-validation release)
+
+Supersedes the "CPU only / no GPU inference path" limits of the Candle section below. Developed in an
+uncommitted working tree and validated from "commit `3ad9f1e` + embedded patch"; committed unchanged in
+substance by the GPU-validation release above. GPU evidence: `results/candle-gpu/` (2026-11-16, gather path, slower
 than native) and `results/candle-gpu-paged/` (2026-11-18, paged attention, 1.29–1.34× native). Each is one Kaggle
 T4 session.
 

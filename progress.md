@@ -1,6 +1,6 @@
 # Progress
 
-_Last updated: 2026-11-18 (paged attention built and measured on a Kaggle T4)_
+_Last updated: 2026-11-28 (GPU-validation release prepared: fixes, GPU suites, runbook; awaiting an independent GPU run)_
 
 ## Done (milestone 1: core engine + measurement)
 - Environment: Apple M1 (4P+4E), 8 GB, macOS 15.5, Rust 1.99.1, Python 3.15 (no numpy), **no CUDA** → CPU-first (ADR-0003).
@@ -118,17 +118,21 @@ _Last updated: 2026-11-18 (paged attention built and measured on a Kaggle T4)_
 - Mutex scaling is negative (3–6 M ops/s on 1 thread across runs → about 0.9 M on 8); batching 11 ops/lock gives about 1.6× at 8 threads. See ADR-0004.
 
 ## Next steps (candidates, in priority order)
-1. Review and commit the Candle CUDA milestone (steps 1–4). Then: a second T4 session to measure run-to-run
-   spread, CUDA-event timing per kernel, and a larger model or longer context to see whether the paged kernel's
-   advantage holds once attention, not launches, dominates. Kernel tuning (several queries per block, split-K
-   over long contexts) only after that.
-2. Keep CI green on ubuntu-latest and macos-latest.
-3. Cascading invalidation of unreachable cached children, and measuring the cache-capacity gain.
-4. Eviction policy experiment: LRU vs. depth-aware/frequency-aware (only with a workload where LRU demonstrably loses).
-5. CPU swap/offload tier behind `KvStorage` (copy cost measured with the real CPU backend).
-6. MiniInfer adapter via `PagedKvCache` once a minimal attention kernel exists.
+1. **Independent GPU validation** of branch `kvx/gpu-validation-release` on a non-author NVIDIA GPU
+   (`./scripts/run_gpu_validation.sh --quick`, then `--full`; GPU_VALIDATION.md), results via pull request.
+   Then a second session on the same GPU for run-to-run spread.
+2. Read Benchmark B (paged vs contiguous layout, CUDA events) before any kernel work. Only if it shows a
+   measured bottleneck: split-K / online softmax to lift the 12,288-position limit, coalesced K loads, several
+   queries per block. Compare against an optimised dense kernel before claiming anything.
+3. Keep CI green (ci.yml on ubuntu-latest and macos-latest; cuda-compile.yml in the CUDA container).
+4. Cascading invalidation of unreachable cached children, and measuring the cache-capacity gain.
+5. Eviction policy experiment: LRU vs. depth-aware/frequency-aware (only with a workload where LRU demonstrably loses).
+6. CPU swap/offload tier behind `KvStorage` (copy cost measured with the real CPU backend).
+
+An external MiniInfer adapter (in the MiniInfer repository, CPU/f32, pinned to `3ad9f1e`) already uses
+`PagedKvCache`; integration work there is out of scope for this repository's current phase.
 
 ## Blockers
 - No GPU locally: GPU validation depends on Colab and the user's sign-in and uploads. Storage validated on one GPU model (T4) only.
 - Two GPU runs, one session each, on one GPU model (T4); no measurement of spread across sessions.
-- CI can't build the Candle `cuda` feature (no `nvcc`); only GPU runs exercise it.
+- CI compiles the Candle `cuda` feature only inside the CUDA container job (no GPU); only GPU runs execute it.

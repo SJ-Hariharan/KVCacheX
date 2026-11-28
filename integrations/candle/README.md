@@ -64,7 +64,8 @@ operation, lives in the separate crate `paged-attention/` (`unsafe_code = "deny"
 Its safe wrapper validates every index the kernel can form before launching. Lint that crate without the CUDA
 toolkit with `cargo clippy -p kvx-paged-attention --features kvx-paged-attention/standalone`.
 
-**GPU status (Kaggle T4, one session each):**
+**GPU status (author-run, Kaggle T4, one session each; not independently reproduced — see
+[GPU_VALIDATION.md](../../GPU_VALIDATION.md)):**
 
 | run | correctness | `kvcachex-prefix` throughput vs Candle native |
 |---|---|---|
@@ -88,6 +89,8 @@ reuse. How to rerun: [docs/kaggle.md](../../docs/kaggle.md).
 | `out_of_blocks_is_an_error_not_a_crash` | pool exhaustion returns an error |
 | `kv_byte_accounting` | the bytes reported for both caches |
 | `stories15m_paged_matches_native` (opt-in) | real checkpoint: identical greedy text and prefill logits; same text again from the prefix cache |
+| `empty_prompt_is_an_error_and_holds_no_blocks` | regression: an empty prompt is rejected (it used to underflow) and pins nothing |
+| `failed_forward_passes_release_their_sequence` | a failed prefill or decode (past the context) releases the sequence, publishes nothing, and later requests still match native |
 
 The synthetic config uses grouped-query attention (4 query heads, 2 K/V heads); `stories15M` is MHA.
 
@@ -95,7 +98,17 @@ GPU tests (`tests/gpu.rs`, `--features cuda`, need an NVIDIA GPU) compare the CU
 cache and the CPU reference. They cover prefix hits, full hits, forks, interleaving with eviction, and a mixed
 scenario in both attention modes, plus the real checkpoint (opt-in). The paged-attention kernel is also checked
 directly against a CPU reference (GQA, out-of-order block ids, multi-token prefill at an offset) and for rejection
-of invalid arguments. Paged attention matches native within 1e-5, not bit for bit (different summation order).
+of invalid arguments, and on pools written by `PagedKvCache` itself (prefix-cache hit, copy-on-write fork).
+Paged attention matches native within 1e-5, not bit for bit (different summation order).
+
+The kernel crate has its own suites. `cargo test --release -p kvx-paged-attention --features standalone`
+(no GPU) checks the CPU reference: a CPU emulation of the kernel matches dense attention on every case of the
+GPU suite, deliberate kernel mistakes (causal off-by-one, missing causal mask, wrong GQA mapping, short sequence,
+swapped table entries, wrong K/V plane) are detected, and the reference's layout formula equals
+`kvcachex::BlockLayout`. `--features gpu-tests --test kernel_gpu` runs 1,624 kernel cases on the GPU (MHA/GQA/MQA,
+head dims 1–256, block sizes 1–128, lengths around block boundaries, prefill and decode, up to the
+12,288-position maximum, rejection beyond it, shared prefixes, numerical edge cases); unread pool memory is NaN,
+so a wrong read cannot go unnoticed.
 
 ## What the benchmark is, and is not
 

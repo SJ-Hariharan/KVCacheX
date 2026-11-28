@@ -9,6 +9,14 @@ workers.
 
 The notebook is generated: edit `scripts/make_kaggle_notebook.py`, never the `.ipynb`.
 
+> **Secondary environment.** Kaggle is a smoke-test / compatibility environment. The primary validation is a
+> local NVIDIA GPU following [GPU_VALIDATION.md](../GPU_VALIDATION.md). `notebooks/kvcachex_gpu_validation.ipynb`
+> clones branch `kvx/gpu-validation-release` and, in section 5b, also runs `scripts/run_gpu_validation.sh --quick`
+> (results under `/kaggle/working/gpu-validation/`, included in the export). Kaggle's "T4 ×2" is two separate
+> 16 GB GPUs (each listed separately in `environment.json`; only device 0 is used). TPU accelerators cannot run
+> CUDA code. Regenerate with
+> `python3 scripts/make_kaggle_notebook.py --ref kvx/gpu-validation-release --out notebooks/kvcachex_gpu_validation.ipynb`.
+
 > **Evidence.** Two Kaggle T4 runs, both with verified export archives:
 > [results/candle-gpu/](../results/candle-gpu/README.md) (2026-11-16, gather with new buffers per step; `8e4241ac…`)
 > and [results/candle-gpu-paged/](../results/candle-gpu-paged/README.md) (2026-11-18, paged attention and

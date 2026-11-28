@@ -6,6 +6,15 @@ native CUDA cache and with KVCacheX's dense-gather path (per-layer gather buffer
 workload and settings as the baseline run in [../candle-gpu/](../candle-gpu/README.md). How to rerun:
 [docs/kaggle.md](../../docs/kaggle.md).
 
+> **Provenance and scope (added 2026-11-28 for the GPU-validation release).** Author-run, one Kaggle T4 session,
+> from public commit `3ad9f1e` plus an embedded patch of then-uncommitted work (hashes in `kaggle_run.json`);
+> that work is now committed on branch `kvx/gpu-validation-release`. Not independently reproduced. The
+> 1.29–1.34× figures compare a fused paged kernel with Candle's llama2.c example cache (`Tensor::cat`, unfused
+> attention) on a 15M-parameter, launch-bound model at context 256 and batch 1: they show the effect of fusion in
+> this setup, **not** a general GPU speed-up and not a benefit of paging. The "device mem peak" column in the
+> reports read 0.0 MiB for every arm and carries no information (the metric has since been removed). Fresh,
+> reproducible runs go to `results/gpu-validation/` ([GPU_VALIDATION.md](../../GPU_VALIDATION.md)).
+
 ## Result
 
 **Correctness:** all GPU tests passed (storage 10/10; Candle GPU 7 passed, 1 opt-in ignored; real `stories15M`
