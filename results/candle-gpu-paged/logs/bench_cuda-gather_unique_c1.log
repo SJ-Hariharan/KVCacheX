@@ -1,0 +1,25 @@
+$ /kaggle/working/kvcachex/integrations/candle/target/release/kvx-candle bench --device cuda --attention gather --workload unique --concurrency 1 --requests 16 --gen 48 --warmup 1 --reps 5 --json /kaggle/working/kvx_out/results/cuda-gather/raw/unique_c1.json
+bench: unique, 16 requests (prompt 98..101 tokens), gen 48, concurrency 1, 1 warmup + 5 reps per arm, interleaved; KVCacheX 20 blocks x 16 tokens, gather attention
+  rep 1 kvcachex         wall  2720.5 ms  TTFT p50 1375.40 ms  ITL p50 3.398 ms
+  rep 1 kvcachex-prefix  wall  2670.6 ms  TTFT p50 1341.54 ms  ITL p50 3.367 ms
+  rep 1 candle-native    wall  2408.6 ms  TTFT p50 1212.40 ms  ITL p50 3.034 ms
+  rep 2 kvcachex-prefix  wall  2712.5 ms  TTFT p50 1331.81 ms  ITL p50 3.368 ms
+  rep 2 candle-native    wall  2474.5 ms  TTFT p50 1263.08 ms  ITL p50 3.073 ms
+  rep 2 kvcachex         wall  2690.4 ms  TTFT p50 1348.08 ms  ITL p50 3.385 ms
+  rep 3 candle-native    wall  2439.6 ms  TTFT p50 1223.46 ms  ITL p50 3.075 ms
+  rep 3 kvcachex         wall  2706.1 ms  TTFT p50 1339.80 ms  ITL p50 3.373 ms
+  rep 3 kvcachex-prefix  wall  2697.9 ms  TTFT p50 1359.78 ms  ITL p50 3.393 ms
+  rep 4 kvcachex         wall  2682.9 ms  TTFT p50 1343.45 ms  ITL p50 3.377 ms
+  rep 4 kvcachex-prefix  wall  2633.6 ms  TTFT p50 1329.00 ms  ITL p50 3.324 ms
+  rep 4 candle-native    wall  2448.3 ms  TTFT p50 1213.38 ms  ITL p50 3.040 ms
+  rep 5 kvcachex-prefix  wall  2675.9 ms  TTFT p50 1347.45 ms  ITL p50 3.367 ms
+  rep 5 candle-native    wall  2443.3 ms  TTFT p50 1222.53 ms  ITL p50 3.060 ms
+  rep 5 kvcachex         wall  2674.7 ms  TTFT p50 1351.39 ms  ITL p50 3.376 ms
+
+median over 5 reps:
+  candle-native      314.3 tok/s  TTFT(queue-incl) p50 1222.53 p95 2144.42 ms  prefill p50   6.60 ms  ITL p50 3.060 p99 3.784 ms  prompt computed/cached 1586/0  KV peak 1.95 MiB (alloc 1.95)  Rust heap peak +12.5 MiB  same-as-native true
+  kvcachex           285.5 tok/s  TTFT(queue-incl) p50 1348.08 p95 2360.27 ms  prefill p50   7.28 ms  ITL p50 3.377 p99 4.117 ms  prompt computed/cached 1586/0  KV peak 2.11 MiB (alloc 4.22)  Rust heap peak +12.5 MiB  same-as-native true
+  kvcachex-prefix    287.0 tok/s  TTFT(queue-incl) p50 1341.54 p95 2349.66 ms  prefill p50   7.30 ms  ITL p50 3.367 p99 3.981 ms  prompt computed/cached 1586/0  KV peak 2.11 MiB (alloc 4.22)  Rust heap peak +12.5 MiB  same-as-native true
+wrote /kaggle/working/kvx_out/results/cuda-gather/raw/unique_c1.json
+
+[exit 0]

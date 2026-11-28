@@ -15,10 +15,15 @@ degenerate-hash = []
 # Optional CUDA device storage (`CudaKvStorage`). Uses the CUDA driver API through cudarc's safe
 # interface, loading libcuda at runtime: building needs no CUDA toolkit, running needs an NVIDIA
 # driver. Bindings target the CUDA 12.0 driver API, so any driver supporting CUDA >= 12.0 works.
-cuda = ["dep:cudarc"]
+cuda = ["cuda-api", "cudarc/dynamic-loading", "cudarc/cuda-12000"]
+# The same CUDA storage API without choosing how cudarc finds libcuda or which CUDA version its
+# bindings target. For embedding in a runtime that already depends on cudarc 0.19.10 and makes
+# those choices (Candle uses `dynamic-linking` + `cuda-version-from-build-system`); enabling `cuda`
+# there would conflict. Building with `cuda-api` alone, without such a runtime, fails in cudarc's build.
+cuda-api = ["dep:cudarc"]
 
 [dependencies]
-cudarc = { version = "=0.19.10", optional = true, default-features = false, features = ["std", "driver", "dynamic-loading", "cuda-12000"] }
+cudarc = { version = "=0.19.10", optional = true, default-features = false, features = ["std", "driver"] }
 
 [dev-dependencies]
 proptest = "1"

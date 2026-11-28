@@ -1,0 +1,19 @@
+$ ./scripts/fetch_tiny_models.sh
+  % Total    % Received % Xferd  Average Speed   Time    Time     Time  Current
+                                 Dload  Upload   Total   Spent    Left  Speed
+
+  0     0    0     0    0     0      0      0 --:--:-- --:--:-- --:--:--     0
+100   995  100   995    0     0  16033      0 --:--:-- --:--:-- --:--:-- 16311
+
+  0 57.9M    0     0    0     0      0      0 --:--:-- --:--:-- --:--:--     0
+100 57.9M  100 57.9M    0     0  53.3M      0  0:00:01  0:00:01 --:--:-- 62.3M
+fetched  stories15M.bin
+  % Total    % Received % Xferd  Average Speed   Time    Time     Time  Current
+                                 Dload  Upload   Total   Spent    Left  Speed
+
+  0     0    0     0    0     0      0      0 --:--:-- --:--:-- --:--:--     0
+100  423k  100  423k    0     0  5021k      0 --:--:-- --:--:-- --:--:-- 5044k
+fetched  tokenizer.bin
+models in integrations/candle/models
+
+[exit 0]

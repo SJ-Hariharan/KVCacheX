@@ -14,6 +14,7 @@ use kvcachex::{
     Residency, StorageError,
 };
 use proptest::prelude::*;
+use std::sync::Arc;
 
 fn ordinal() -> usize {
     std::env::var("KVX_CUDA_DEVICE")
@@ -340,4 +341,364 @@ proptest! {
             PagedKvCache::with_storage(cfg, storage(g, cfg.block_size, cfg.num_blocks)).unwrap()
         });
     }
+}
+
+#[test]
+fn device_side_write_and_gather_match_host_path() {
+    // K/V written from device buffers and gathered into device buffers (no PCIe) must equal what
+    // the host-side API stores and reads, across block boundaries and after a COW fork.
+    require_gpu();
+    let g = tiny();
+    let cfg = CacheConfig {
+        block_size: 4,
+        num_blocks: 16,
+        enable_prefix_caching: false,
+    };
+    let ctx = cudarc::driver::CudaContext::new(ordinal()).unwrap();
+    let stream = ctx.new_stream().unwrap();
+    let st = CudaKvStorage::on_stream(stream.clone(), &g, 4, 16).unwrap();
+    assert!(Arc::ptr_eq(st.stream(), &stream));
+    let mut c = PagedKvCache::with_storage(cfg, st).unwrap();
+    let w = c.storage().token_width();
+    let prompt: Vec<u32> = (0..10).collect();
+    let a = c.create_sequence(0, &prompt).unwrap();
+    for layer in 0..g.num_layers {
+        let k: Vec<f32> = (0..10 * w).map(|i| (layer as usize * 1000 + i) as f32).collect();
+        let v: Vec<f32> = k.iter().map(|x| -x - 0.5).collect();
+        let (kd, vd) = (stream.clone_htod(&k).unwrap(), stream.clone_htod(&v).unwrap());
+        // Two device writes: positions 0..3 and 3..10 (crosses blocks 0/1/2).
+        c.write_range_device(a.seq, 0, layer, &kd.slice(0..3 * w), &vd.slice(0..3 * w))
+            .unwrap();
+        c.write_range_device(a.seq, 3, layer, &kd.slice(3 * w..), &vd.slice(3 * w..))
+            .unwrap();
+        // Gather an unaligned window on the device, then download it once to check.
+        let mut ko = stream.alloc_zeros::<f32>(7 * w).unwrap();
+        let mut vo = stream.alloc_zeros::<f32>(7 * w).unwrap();
+        c.gather_range_device(a.seq, 2, layer, &mut ko.as_view_mut(), &mut vo.as_view_mut())
+            .unwrap();
+        assert_eq!(stream.clone_dtoh(&ko).unwrap(), k[2 * w..9 * w]);
+        assert_eq!(stream.clone_dtoh(&vo).unwrap(), v[2 * w..9 * w]);
+        // The host API sees the same values.
+        let (mut kh, mut vh) = (vec![0.0; 10 * w], vec![0.0; 10 * w]);
+        c.read_range_into(a.seq, 0, layer, &mut kh, &mut vh).unwrap();
+        assert_eq!(kh, k);
+        assert_eq!(vh, v);
+    }
+    c.mark_computed(a.seq, 10).unwrap();
+    // Fork, then append to the child: the shared partial block is copied device-to-device.
+    let b = c.fork(a.seq).unwrap();
+    c.append_tokens(b, &[99]).unwrap();
+    let mut ko = stream.alloc_zeros::<f32>(10 * w).unwrap();
+    let mut vo = stream.alloc_zeros::<f32>(10 * w).unwrap();
+    c.gather_range_device(b, 0, 1, &mut ko.as_view_mut(), &mut vo.as_view_mut())
+        .unwrap();
+    let k1: Vec<f32> = (0..10 * w).map(|i| (1000 + i) as f32).collect();
+    assert_eq!(stream.clone_dtoh(&ko).unwrap(), k1);
+    // Shape and range errors are reported, not panics, and do not poison.
+    let mut bad = stream.alloc_zeros::<f32>(3).unwrap();
+    let mut bad2 = stream.alloc_zeros::<f32>(3).unwrap();
+    assert!(c
+        .gather_range_device(a.seq, 0, 0, &mut bad.as_view_mut(), &mut bad2.as_view_mut())
+        .is_err());
+    let mut big = stream.alloc_zeros::<f32>(11 * w).unwrap();
+    let mut big2 = stream.alloc_zeros::<f32>(11 * w).unwrap();
+    assert!(c
+        .gather_range_device(a.seq, 0, 0, &mut big.as_view_mut(), &mut big2.as_view_mut())
+        .is_err());
+    let one = stream.alloc_zeros::<f32>(w).unwrap();
+    assert!(c
+        .write_range_device(a.seq, 0, 0, &one.slice(..), &one.slice(..))
+        .is_err()); // already computed
+    assert!(c.poison().is_none());
+    c.synchronize().unwrap();
+    c.manager().check_invariants().unwrap();
+}
+
+// ---------------------------------------------------------------------------------------------
+// Added for the GPU-validation release: ordering, boundaries, partial-block COW, lifecycle.
+
+/// Deterministic K/V value for (sequence tag, position, layer, K/V, element), independent of
+/// where KVCacheX stores it: every readback is checked against this, not against a stored copy.
+fn kv_ref(tag: u32, pos: usize, layer: u32, kv: u32, e: usize) -> f32 {
+    (tag * 1_000_000 + layer * 100_000 + kv * 50_000) as f32 + (pos * 97 + e) as f32
+}
+
+fn kv_rows(tag: u32, start: usize, n: usize, layer: u32, kv: u32, w: usize) -> Vec<f32> {
+    (0..n * w)
+        .map(|i| kv_ref(tag, start + i / w, layer, kv, i % w))
+        .collect()
+}
+
+#[test]
+fn device_writes_from_another_stream_are_ordered() {
+    // K/V produced on stream B are written into storage on stream A with no explicit
+    // synchronization between them. cudarc's per-buffer event tracking must order the copies.
+    require_gpu();
+    let g = tiny();
+    let ctx = cudarc::driver::CudaContext::new(ordinal()).unwrap();
+    let (sa, sb) = (ctx.new_stream().unwrap(), ctx.new_stream().unwrap());
+    let cfg = CacheConfig {
+        block_size: 4,
+        num_blocks: 8,
+        enable_prefix_caching: false,
+    };
+    let mut c =
+        PagedKvCache::with_storage(cfg, CudaKvStorage::on_stream(sa.clone(), &g, 4, 8).unwrap()).unwrap();
+    let w = c.storage().token_width();
+    let a = c.create_sequence(0, &(0..13).collect::<Vec<_>>()).unwrap();
+    for layer in 0..g.num_layers {
+        let (k, v) = (kv_rows(1, 0, 13, layer, 0, w), kv_rows(1, 0, 13, layer, 1, w));
+        let mut kd = sb.alloc_zeros::<f32>(k.len()).unwrap();
+        let mut vd = sb.alloc_zeros::<f32>(v.len()).unwrap();
+        sb.memcpy_htod(&k, &mut kd).unwrap();
+        sb.memcpy_htod(&v, &mut vd).unwrap();
+        c.write_range_device(a.seq, 0, layer, &kd.as_view(), &vd.as_view())
+            .unwrap();
+    }
+    let (mut k, mut v) = (vec![0.0; 13 * w], vec![0.0; 13 * w]);
+    for layer in 0..g.num_layers {
+        c.read_range_into(a.seq, 0, layer, &mut k, &mut v).unwrap();
+        assert_eq!(k, kv_rows(1, 0, 13, layer, 0, w), "layer {layer} K");
+        assert_eq!(v, kv_rows(1, 0, 13, layer, 1, w), "layer {layer} V");
+    }
+}
+
+#[test]
+fn many_queued_operations_complete_in_order_without_intermediate_syncs() {
+    // Writes, COW copies and device gathers are only queued; one synchronize at the end. The
+    // final contents must reflect stream order exactly.
+    require_gpu();
+    let g = tiny();
+    let bs = 4u32;
+    let cfg = CacheConfig {
+        block_size: bs,
+        num_blocks: 64,
+        enable_prefix_caching: false,
+    };
+    let mut c = PagedKvCache::with_storage(cfg, storage(&g, bs, 64)).unwrap();
+    let w = c.storage().token_width();
+    let stream = c.storage().stream().clone();
+    let root = c.create_sequence(0, &(0..6).collect::<Vec<_>>()).unwrap().seq;
+    for layer in 0..g.num_layers {
+        let (k, v) = (kv_rows(7, 0, 6, layer, 0, w), kv_rows(7, 0, 6, layer, 1, w));
+        let (kd, vd) = (stream.clone_htod(&k).unwrap(), stream.clone_htod(&v).unwrap());
+        c.write_range_device(root, 0, layer, &kd.as_view(), &vd.as_view())
+            .unwrap();
+    }
+    c.mark_computed(root, 6).unwrap();
+    // Eight forks, each appending its own tokens: eight COW copies of the partial tail, queued.
+    let mut kids = Vec::new();
+    for t in 0..8u32 {
+        let kid = c.fork(root).unwrap();
+        c.append_tokens(kid, &[100 + t, 200 + t, 300 + t]).unwrap();
+        for layer in 0..g.num_layers {
+            let (k, v) = (
+                kv_rows(10 + t, 6, 3, layer, 0, w),
+                kv_rows(10 + t, 6, 3, layer, 1, w),
+            );
+            let (kd, vd) = (stream.clone_htod(&k).unwrap(), stream.clone_htod(&v).unwrap());
+            c.write_range_device(kid, 6, layer, &kd.as_view(), &vd.as_view())
+                .unwrap();
+        }
+        c.mark_computed(kid, 9).unwrap();
+        kids.push((t, kid));
+    }
+    assert_eq!(c.manager().counters().cow_copies, 8);
+    // Gather every child on the device (queued), then synchronize once and check.
+    let mut outs = Vec::new();
+    for &(t, kid) in &kids {
+        let mut ko = stream.alloc_zeros::<f32>(9 * w).unwrap();
+        let mut vo = stream.alloc_zeros::<f32>(9 * w).unwrap();
+        c.gather_range_device(kid, 0, 1, &mut ko.as_view_mut(), &mut vo.as_view_mut())
+            .unwrap();
+        outs.push((t, ko, vo));
+    }
+    c.synchronize().unwrap();
+    for (t, ko, vo) in outs {
+        let (k, v) = (stream.clone_dtoh(&ko).unwrap(), stream.clone_dtoh(&vo).unwrap());
+        let mut want_k = kv_rows(7, 0, 6, 1, 0, w);
+        want_k.extend(kv_rows(10 + t, 6, 3, 1, 0, w));
+        let mut want_v = kv_rows(7, 0, 6, 1, 1, w);
+        want_v.extend(kv_rows(10 + t, 6, 3, 1, 1, w));
+        assert_eq!(k, want_k, "child {t} K");
+        assert_eq!(v, want_v, "child {t} V");
+    }
+    c.manager().check_invariants().unwrap();
+}
+
+#[test]
+fn partial_block_cow_when_parent_and_child_both_append() {
+    // Parent and child share a partial tail (3 of 4 slots). Both append: each gets its own copy,
+    // and neither sees the other's new token.
+    require_gpu();
+    let g = tiny();
+    let cfg = CacheConfig {
+        block_size: 4,
+        num_blocks: 16,
+        enable_prefix_caching: false,
+    };
+    let mut c = PagedKvCache::with_storage(cfg, storage(&g, 4, 16)).unwrap();
+    let w = c.storage().token_width();
+    let p = c.create_sequence(0, &[1, 2, 3, 4, 5, 6, 7]).unwrap().seq;
+    for layer in 0..g.num_layers {
+        c.write_range(
+            p,
+            0,
+            layer,
+            &kv_rows(1, 0, 7, layer, 0, w),
+            &kv_rows(1, 0, 7, layer, 1, w),
+        )
+        .unwrap();
+    }
+    c.mark_computed(p, 7).unwrap();
+    let ch = c.fork(p).unwrap();
+    c.append_tokens(ch, &[8]).unwrap(); // child copies the shared tail
+    c.append_tokens(p, &[9]).unwrap(); // tail no longer shared: parent writes in place
+    assert_eq!(c.manager().counters().cow_copies, 1);
+    for layer in 0..g.num_layers {
+        c.write(
+            ch,
+            7,
+            layer,
+            &kv_rows(2, 7, 1, layer, 0, w),
+            &kv_rows(2, 7, 1, layer, 1, w),
+        )
+        .unwrap();
+        c.write(
+            p,
+            7,
+            layer,
+            &kv_rows(3, 7, 1, layer, 0, w),
+            &kv_rows(3, 7, 1, layer, 1, w),
+        )
+        .unwrap();
+    }
+    let (mut k, mut v) = (vec![0.0; 8 * w], vec![0.0; 8 * w]);
+    for (seq, tag) in [(p, 3u32), (ch, 2u32)] {
+        for layer in 0..g.num_layers {
+            c.read_range_into(seq, 0, layer, &mut k, &mut v).unwrap();
+            let mut want = kv_rows(1, 0, 7, layer, 0, w);
+            want.extend(kv_rows(tag, 7, 1, layer, 0, w));
+            assert_eq!(k, want, "seq tag {tag} layer {layer} K");
+        }
+    }
+    c.manager().check_invariants().unwrap();
+}
+
+#[test]
+fn device_range_boundaries_and_invalid_inputs() {
+    require_gpu();
+    let g = tiny();
+    let bs = 4usize;
+    let cfg = CacheConfig {
+        block_size: bs as u32,
+        num_blocks: 8,
+        enable_prefix_caching: false,
+    };
+    let mut c = PagedKvCache::with_storage(cfg, storage(&g, bs as u32, 8)).unwrap();
+    let w = c.storage().token_width();
+    let stream = c.storage().stream().clone();
+    let a = c.create_sequence(0, &(0..12).collect::<Vec<_>>()).unwrap().seq;
+    // (start, n): exactly one block, ending on a boundary, starting at the last slot, 1 slot.
+    for (start, n) in [(0usize, 4usize), (4, 4), (3, 2), (7, 1), (8, 4)] {
+        let (k, v) = (kv_rows(5, start, n, 0, 0, w), kv_rows(5, start, n, 0, 1, w));
+        let (kd, vd) = (stream.clone_htod(&k).unwrap(), stream.clone_htod(&v).unwrap());
+        c.write_range_device(a, start, 0, &kd.as_view(), &vd.as_view())
+            .unwrap();
+    }
+    for (start, n) in [(0usize, 12usize), (3, 2), (4, 4), (11, 1)] {
+        let mut ko = stream.alloc_zeros::<f32>(n * w).unwrap();
+        let mut vo = stream.alloc_zeros::<f32>(n * w).unwrap();
+        c.gather_range_device(a, start, 0, &mut ko.as_view_mut(), &mut vo.as_view_mut())
+            .unwrap();
+        assert_eq!(
+            stream.clone_dtoh(&ko).unwrap(),
+            kv_rows(5, start, n, 0, 0, w),
+            "{start}+{n}"
+        );
+        assert_eq!(
+            stream.clone_dtoh(&vo).unwrap(),
+            kv_rows(5, start, n, 0, 1, w),
+            "{start}+{n}"
+        );
+    }
+    // Empty buffers, mismatched K/V lengths, past-the-end ranges, bad layer, huge start.
+    let empty = stream.alloc_zeros::<f32>(w).unwrap();
+    let e = empty.slice(0..0);
+    assert!(
+        c.write_range_device(a, 0, 0, &e, &e).is_err(),
+        "empty device range"
+    );
+    let one = stream.alloc_zeros::<f32>(w).unwrap();
+    let two = stream.alloc_zeros::<f32>(2 * w).unwrap();
+    assert!(c
+        .write_range_device(a, 0, 0, &one.as_view(), &two.as_view())
+        .is_err());
+    assert!(c
+        .write_range_device(a, 12, 0, &one.as_view(), &one.as_view())
+        .is_err());
+    assert!(c
+        .write_range_device(a, usize::MAX, 0, &one.as_view(), &one.as_view())
+        .is_err());
+    assert!(c
+        .write_range_device(a, 0, 99, &one.as_view(), &one.as_view())
+        .is_err());
+    let (mut ko, mut vo) = (
+        stream.alloc_zeros::<f32>(w).unwrap(),
+        stream.alloc_zeros::<f32>(w).unwrap(),
+    );
+    assert!(c
+        .gather_range_device(a, usize::MAX, 0, &mut ko.as_view_mut(), &mut vo.as_view_mut())
+        .is_err());
+    // Storage-level device APIs reject an out-of-range block id.
+    let b = ids(9);
+    assert!(matches!(
+        c.storage()
+            .read_slots_to_device(b[8], 0, 0, &mut ko.as_view_mut(), &mut vo.as_view_mut()),
+        Err(StorageError::OutOfRange { what: "block", .. })
+    ));
+    assert!(c.poison().is_none(), "argument errors must not poison");
+    c.synchronize().unwrap();
+}
+
+#[test]
+fn repeated_cache_create_fill_drop_cycles() {
+    // Whole caches on the device, built, filled, read and dropped repeatedly: no leak, no stale
+    // data (each cycle uses different values and checks them).
+    require_gpu();
+    let g = ModelGeometry::preset("llama-3-8b").unwrap();
+    let probe = storage(&tiny(), 1, 1);
+    let (free0, _) = probe.mem_info().unwrap();
+    let cfg = CacheConfig {
+        block_size: 16,
+        num_blocks: 32, // 32 x 4 MiB
+        enable_prefix_caching: true,
+    };
+    for cycle in 0..10u32 {
+        let mut c =
+            PagedKvCache::with_storage(cfg, CudaKvStorage::new(&g, 16, 32, ordinal()).unwrap()).unwrap();
+        let w = c.storage().token_width();
+        let a = c.create_sequence(0, &(0..40).collect::<Vec<_>>()).unwrap().seq;
+        for layer in [0u32, 31] {
+            c.write_range(
+                a,
+                0,
+                layer,
+                &kv_rows(cycle, 0, 40, layer, 0, w),
+                &kv_rows(cycle, 0, 40, layer, 1, w),
+            )
+            .unwrap();
+        }
+        let (mut k, mut v) = (vec![0.0; 40 * w], vec![0.0; 40 * w]);
+        c.read_range_into(a, 0, 31, &mut k, &mut v).unwrap();
+        assert_eq!(k, kv_rows(cycle, 0, 40, 31, 0, w), "cycle {cycle}");
+        c.release(a).unwrap();
+        drop(c);
+    }
+    probe.synchronize().unwrap();
+    let (free1, _) = probe.mem_info().unwrap();
+    assert!(
+        free1 + (16 << 20) >= free0,
+        "device memory not returned after cycles: {free0} -> {free1}"
+    );
 }

@@ -18,25 +18,43 @@ What you get:
 
 ## Status
 
-| | status |
-|---|---|
-| memory geometry (MHA / GQA / MQA, dtypes) | implemented, tested |
-| paged block pool, ref counts, generation-checked handles | implemented, tested |
-| sequence lifecycle: create / append / mark_computed / fork (COW) / release | implemented, tested |
-| exact prefix cache, LRU eviction of cached free blocks | implemented, tested (incl. forced-collision mode) |
-| CPU tensor storage with checked writes | implemented, tested (integrity verified under random ops) |
-| CUDA device storage (`--features cuda`): device-resident KV, D2D copy-on-write | implemented; **validated on a Colab Tesla T4** (9/9 device tests, driver CUDA 13.0); see `results/gpu/` |
-| thread-safe wrapper (`Mutex`) | implemented, stress-tested; does **not** scale with threads |
-| contiguous baseline, scheduler simulator, benchmarks | implemented |
-| inference-runtime integration: Candle llama2.c model on KVCacheX K/V (`integrations/candle`) | **CPU/f32 reference integration**; output identical to Candle's native cache; benchmarked (`results/candle/`) |
-| GPU inference with KVCacheX K/V, paged-attention kernels | **not implemented**; planned in [ADR-0006](docs/adr/0006-candle-reference-integration.md) |
-| CPU offload, KV quantization, H2O/StreamingLLM policies | **not implemented** (out of scope or future work) |
-| MiniInfer integration | not started; integration point is `PagedKvCache` |
+Evidence levels: **CPU-verified** = covered by tests that run in CI (Linux + macOS) and on the author's M1;
+**compiled** = the code builds (CUDA paths are compiled in CI inside NVIDIA's CUDA container, without a GPU);
+**GPU, author** = run by the author on a Colab/Kaggle Tesla T4; **GPU, independent** = reproduced by someone
+else following [GPU_VALIDATION.md](GPU_VALIDATION.md). Nothing is independently GPU-verified yet.
+
+| component | status | evidence |
+|---|---|---|
+| memory geometry (MHA / GQA / MQA; dtype sizes) | implemented | CPU-verified. Dtypes size **estimates only**: storage is always f32 |
+| block pool: ref counts, generation-checked handles, clean-first free/LRU queue | implemented | CPU-verified (unit + model-based property tests) |
+| sequence lifecycle: create / append / mark_computed / fork (COW) / release | implemented | CPU-verified; failure-atomic `OutOfBlocks` |
+| exact prefix cache (token-verified, collision-proof), LRU eviction | implemented | CPU-verified, incl. forced-collision (`degenerate-hash`) mode |
+| `PagedKvCache` with CPU storage, checked writes, poisoning after storage failures | implemented | CPU-verified (read-back of every position after random ops; injected-failure tests) |
+| CUDA device storage (`--features cuda`): H2D/D2H/D2D, device write/gather, D2D copy-on-write | implemented | compiled; GPU, author (T4: 9/9 then 10/10 device tests, [results/gpu/](results/gpu/README.md), [results/candle-gpu/](results/candle-gpu/README.md)); the extended suite (15 tests) awaits a GPU run |
+| paged-attention CUDA kernel (`integrations/candle/paged-attention`, f32, ≤ 12,288 positions) | implemented, untuned reference kernel | compiled; CPU reference + harness verified on the CPU; GPU, author (one T4 session); the new GPU suite (MHA/GQA/MQA, boundaries, max context) awaits a GPU run |
+| Candle integration, CPU (llama2.c `stories15M`, f32) | implemented | CPU-verified: bit-identical to Candle's cache without hits, tokens identical / logits ≤ 1e-4 with hits |
+| Candle integration, CUDA (KVCacheX K/V on Candle's stream, paged attention) | implemented | compiled; GPU, author (T4): tokens identical to Candle's CUDA cache |
+| thread-safe wrapper (`Mutex`) | implemented | stress-tested; does **not** scale with threads (single-owner by design) |
+| contiguous baseline, scheduler simulator, metadata benchmarks | implemented | CPU-verified; simulator deterministic per seed |
+| f16/bf16/fp8 storage, CPU offload, KV quantization, H2O/StreamingLLM, batching across sequences | **not implemented** | — |
+
+KVCacheX is a **KV-cache memory manager**, not an inference engine: it has no scheduler for real compute, no
+continuous batching and no server. An external adapter in the separate MiniInfer project uses `PagedKvCache`
+(CPU, f32, pinned to an older commit); it is not part of this repository.
+
+**GPU performance.** One Kaggle T4 session measured 1.30–1.34× Candle-native end-to-end throughput with paged
+attention on a 15M-parameter model at context 256, batch 1 ([results/candle-gpu-paged/](results/candle-gpu-paged/README.md)).
+The baseline is Candle's llama2.c example cache (`Tensor::cat`, unfused attention) on a launch-bound model, so
+the gain is mostly kernel fusion, not paging; it is **not** a general GPU speed-up. The same setup with the
+dense-gather path was 0.89–0.95×. The benchmark suite in [GPU_VALIDATION.md](GPU_VALIDATION.md) (storage,
+kernel paged-vs-contiguous with CUDA events, end-to-end) is prepared to answer where paging wins or loses.
 
 ## Results (Apple M1, `results/REPORT.md`)
 
-Synthetic scheduler simulation: fixed KV budget (2 GiB, Llama-3-8B geometry), identical requests
-and scheduler for every backend, mean of seeds 1–3. Time is scheduler steps, not seconds:
+**Synthetic scheduler simulation, not inference.** Fixed KV budget (2 GiB, Llama-3-8B geometry), identical
+requests and scheduler for every backend, mean of seeds 1–3. "Steps" count scheduler iterations with unit cost
+regardless of batch size, so fewer steps means more admissible concurrency under the memory budget, **not** a
+wall-clock speed-up. The contiguous baseline reserves `prompt + max_tokens` per request (the pessimistic end):
 
 | workload | steps vs. contiguous: paged | paged+prefix | memory waste: contiguous → paged |
 |---|---:|---:|---|
@@ -68,8 +86,23 @@ You need Rust; `rust-toolchain.toml` pins the version (1.99.1) and rustup instal
 ## Development
 
 CI (`.github/workflows/ci.yml`) runs on Linux and macOS: formatting, Clippy with warnings as errors, the
-test suite in normal and forced-hash-collision modes, a check that the GPU tests fail clearly on a machine
-without a GPU, Colab packaging, and a simulator invariant run.
+test suite in normal and forced-hash-collision modes, checks that the GPU tests fail clearly on a machine
+without a GPU, Colab packaging, a simulator invariant run, and the Candle integration plus the paged-attention
+CPU reference tests. A second workflow (`cuda-compile.yml`) compiles every CUDA code path, including Candle's
+CUDA kernels and the paged-attention kernel source (`nvcc --ptx`), inside NVIDIA's CUDA devel container. No CI
+job has a GPU: CI never executes a kernel.
+
+## GPU validation
+
+GPU tests and benchmarks run on a real NVIDIA GPU with one command; see [GPU_VALIDATION.md](GPU_VALIDATION.md):
+
+```bash
+./scripts/run_gpu_validation.sh --quick   # correctness: storage, kernel vs CPU reference, Candle CUDA, real model
+./scripts/run_gpu_validation.sh --full    # plus benchmarks A (storage), B (attention kernel), C (end to end)
+```
+
+Each run writes a new `results/gpu-validation/<gpu>-<time>-<commit>/` directory (environment, per-step logs and
+exit codes, machine-readable summary, raw benchmark data). Results come back through pull requests.
 
 Optional git hooks run the same checks before your changes leave your machine:
 
@@ -86,12 +119,13 @@ A hook that fails stops the commit or push and prints the command that failed. I
 the hook fails and says so instead of skipping. To bypass a hook once, use `git commit --no-verify` or
 `git push --no-verify`.
 
-## Running a real model: Candle integration (CPU reference)
+## Running a real model: Candle integration (CPU reference; optional CUDA path)
 
 [`integrations/candle`](integrations/candle/README.md) runs Candle 0.11.1's llama2.c model with the public
 TinyStories `stories15M` checkpoint (15M parameters, f32, CPU) with its attention K/V stored in KVCacheX
 blocks, and compares it against Candle's own KV cache. It is a separate Cargo workspace, so the default build
-stays dependency-free.
+stays dependency-free. An optional CUDA path (`--features cuda`, needs `nvcc` and an NVIDIA GPU) is described in
+the [integration README](integrations/candle/README.md) and [docs/kaggle.md](docs/kaggle.md); the numbers below are CPU results.
 
 ```bash
 ./scripts/fetch_tiny_models.sh        # ~61 MB, pinned revisions, SHA-256 verified
@@ -171,6 +205,8 @@ fn main() -> Result<(), CacheError> {
 ```
 
 ## Documentation
+* [GPU_VALIDATION.md](GPU_VALIDATION.md): GPU test and benchmark runbook (for whoever has an NVIDIA GPU)
+* [KVCacheX_IMPLEMENTATION_REPORT.md](KVCacheX_IMPLEMENTATION_REPORT.md): what the GPU-validation release changed and verified
 * [docs/design.md](docs/design.md): problem, research survey with citations, architecture, invariants
 * [docs/adr/](docs/adr): architecture decision records
 * [docs/benchmarking.md](docs/benchmarking.md): methodology, what is and is not measured

@@ -1,0 +1,4 @@
+$ curl -sSfI https://github.com -o /dev/null && curl -sSf https://index.crates.io/config.json -o /dev/null && echo NET_OK
+NET_OK
+
+[exit 0]

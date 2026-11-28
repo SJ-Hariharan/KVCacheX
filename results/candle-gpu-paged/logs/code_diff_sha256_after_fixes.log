@@ -1,0 +1,4 @@
+$ git add -A -N . && git diff HEAD -- crates integrations scripts | sha256sum
+fecf5a21812ebba9575411cdcae3932d428ccb6dc0dd4d57d152636e0b64c027  -
+
+[exit 0]

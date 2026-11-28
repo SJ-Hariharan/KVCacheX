@@ -1,0 +1,5 @@
+$ ldd target/release/kvx-candle | grep -i -E 'libcuda|not found' || true
+	libcuda.so.1 => /usr/local/nvidia/lib64/libcuda.so.1 (0x00007c36f9a00000)
+	libcudart.so.13 => /usr/local/cuda/lib64/libcudart.so.13 (0x00007c36e6c00000)
+
+[exit 0]

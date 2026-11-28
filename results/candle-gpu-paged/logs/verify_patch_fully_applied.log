@@ -1,0 +1,3 @@
+$ git apply --reverse --check /kaggle/working/work.patch
+
+[exit 0]

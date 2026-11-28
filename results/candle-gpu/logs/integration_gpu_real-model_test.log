@@ -1,0 +1,14 @@
+$ cargo test --locked --release --features cuda --test gpu -- --ignored --test-threads=1 --nocapture
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.12s
+     Running tests/gpu.rs (target/release/deps/gpu-2e279393a98216d7)
+
+running 1 test
+test gpu_stories15m_matches_native_and_cpu ... stories15M cuda: kvcachex vs native max |logit diff| 0e0; vs cpu native 4.005432e-5
+Once upon a time, there was a little girl named Lily. She loved to play outside. One day, she saw a big, red ball in the sky. It was the sun. Lily wanted to touch the sun.
+Lily asked her mom, "Can I touch the sun?" Her mom said, "No, Lily. The sun is too far away. It is not safe." L
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 2.25s
+
+
+[exit 0]

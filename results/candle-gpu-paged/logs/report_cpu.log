@@ -1,0 +1,4 @@
+$ python3 scripts/candle_report.py /kaggle/working/kvx_out/results/cpu
+wrote /kaggle/working/kvx_out/results/cpu/REPORT.md
+
+[exit 0]

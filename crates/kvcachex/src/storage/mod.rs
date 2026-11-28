@@ -25,10 +25,11 @@
 //!   `dst` are unspecified afterwards (they are never read before being written).
 
 mod cpu;
-#[cfg(feature = "cuda")]
+#[cfg(feature = "cuda-api")]
 pub mod cuda;
 
 use std::fmt;
+use std::sync::OnceLock;
 
 pub use cpu::CpuKvStorage;
 
@@ -272,15 +273,22 @@ impl BlockLayout {
 /// automatically and refuses writes to computed (possibly shared) positions.
 ///
 /// **Failure handling.** Argument errors from the storage are returned and change nothing.
-/// After a *fatal* storage error ([`StorageError::is_fatal`]), the cache is **poisoned**. For
-/// example, a failed device copy after the block table already points at the copy target. A
-/// poisoned cache returns [`CacheError::Poisoned`] from every data or lifecycle call, rather
+/// The cache is **poisoned** after
+///
+/// * a *fatal* storage error ([`StorageError::is_fatal`]) from any operation, reads included
+///   (device state can no longer be trusted), or
+/// * **any** error from a copy-on-write `copy_block`, fatal or not: the manager has already
+///   pointed the block table at the copy target, so the sequence's tail would otherwise read an
+///   uncopied block.
+///
+/// A poisoned cache returns [`CacheError::Poisoned`] from every data or lifecycle call, rather
 /// than serving possibly corrupt KV. Metadata accessors keep working for diagnosis.
 #[derive(Debug)]
 pub struct PagedKvCache<S: KvStorage = CpuKvStorage> {
     manager: CacheManager,
     storage: S,
-    poisoned: Option<StorageError>,
+    /// Set once, never cleared. A `OnceLock` so `&self` reads can poison on fatal errors.
+    poisoned: OnceLock<StorageError>,
 }
 
 impl PagedKvCache<CpuKvStorage> {
@@ -288,7 +296,7 @@ impl PagedKvCache<CpuKvStorage> {
         PagedKvCache {
             storage: CpuKvStorage::new(geom, cfg.block_size, cfg.num_blocks),
             manager: CacheManager::new(cfg),
-            poisoned: None,
+            poisoned: OnceLock::new(),
         }
     }
 
@@ -316,7 +324,7 @@ impl<S: KvStorage> PagedKvCache<S> {
         Ok(PagedKvCache {
             manager: CacheManager::new(cfg),
             storage,
-            poisoned: None,
+            poisoned: OnceLock::new(),
         })
     }
 
@@ -328,22 +336,37 @@ impl<S: KvStorage> PagedKvCache<S> {
     }
     /// The fatal storage error that poisoned this cache, if any.
     pub fn poison(&self) -> Option<&StorageError> {
-        self.poisoned.as_ref()
+        self.poisoned.get()
     }
 
     fn check_poison(&self) -> Result<(), CacheError> {
-        match &self.poisoned {
+        match self.poisoned.get() {
             Some(e) => Err(CacheError::Poisoned(e.clone())),
             None => Ok(()),
         }
     }
 
-    fn storage_result<T>(&mut self, r: Result<T, StorageError>) -> Result<T, CacheError> {
+    fn set_poison(&self, e: &StorageError) {
+        // Keep the first cause if several operations fail.
+        let _ = self.poisoned.set(e.clone());
+    }
+
+    /// Maps a storage result; a fatal error poisons the cache.
+    fn storage_result<T>(&self, r: Result<T, StorageError>) -> Result<T, CacheError> {
         r.map_err(|e| {
             if e.is_fatal() {
-                self.poisoned = Some(e.clone());
+                self.set_poison(&e);
             }
             CacheError::Storage(e)
+        })
+    }
+
+    /// `start + n` positions, rejecting arithmetic overflow as an out-of-range position.
+    fn range_end(&self, seq: SeqId, start: usize, n: usize) -> Result<usize, CacheError> {
+        start.checked_add(n).ok_or(CacheError::PositionOutOfRange {
+            seq,
+            pos: start,
+            len: self.manager.len(seq).unwrap_or(0),
         })
     }
 
@@ -353,11 +376,17 @@ impl<S: KvStorage> PagedKvCache<S> {
     }
 
     /// Reserves slots for `tokens` and performs any copy-on-write block copies in storage.
+    ///
+    /// The manager's capacity check runs before anything changes, so `OutOfBlocks` leaves the
+    /// cache untouched. A copy failure happens after the block table was updated and therefore
+    /// poisons the cache, whether or not the storage reports it as fatal.
     pub fn append_tokens(&mut self, seq: SeqId, tokens: &[u32]) -> Result<(), CacheError> {
         self.check_poison()?;
         for c in self.manager.append_tokens(seq, tokens)? {
-            let r = self.storage.copy_block(c);
-            self.storage_result(r)?;
+            if let Err(e) = self.storage.copy_block(c) {
+                self.set_poison(&e);
+                return Err(CacheError::Storage(e));
+            }
         }
         Ok(())
     }
@@ -396,14 +425,15 @@ impl<S: KvStorage> PagedKvCache<S> {
             return self.storage_result(r);
         }
         let n = k.len() / w;
+        let end = self.range_end(seq, start, n)?;
         // Validate every position before writing any of them.
         self.manager.writable_slot(seq, start)?;
-        self.manager.writable_slot(seq, start + n - 1)?;
+        self.manager.writable_slot(seq, end - 1)?;
         let bs = self.manager.config().block_size as usize;
         let mut pos = start;
-        while pos < start + n {
+        while pos < end {
             let (block, slot) = self.manager.writable_slot(seq, pos)?;
-            let run = (bs - slot as usize).min(start + n - pos);
+            let run = (bs - slot as usize).min(end - pos);
             let (a, b) = ((pos - start) * w, (pos - start + run) * w);
             let r = self.storage.write_slots(block, slot, layer, &k[a..b], &v[a..b]);
             self.storage_result(r)?;
@@ -424,9 +454,8 @@ impl<S: KvStorage> PagedKvCache<S> {
     ) -> Result<(), CacheError> {
         self.check_poison()?;
         let (block, slot) = self.manager.slot(seq, pos)?;
-        self.storage
-            .read_slots_into(block, slot, layer, k_out, v_out)
-            .map_err(CacheError::Storage)
+        let r = self.storage.read_slots_into(block, slot, layer, k_out, v_out);
+        self.storage_result(r)
     }
 
     /// Gathers K and V of consecutive positions `start..start + n` of one layer into the caller's
@@ -452,16 +481,18 @@ impl<S: KvStorage> PagedKvCache<S> {
             }));
         }
         let n = k_out.len() / w;
-        self.manager.slot(seq, start + n - 1)?;
+        let end = self.range_end(seq, start, n)?;
+        self.manager.slot(seq, end - 1)?;
         let bs = self.manager.config().block_size as usize;
         let mut pos = start;
-        while pos < start + n {
+        while pos < end {
             let (block, slot) = self.manager.slot(seq, pos)?;
-            let run = (bs - slot as usize).min(start + n - pos);
+            let run = (bs - slot as usize).min(end - pos);
             let (a, b) = ((pos - start) * w, (pos - start + run) * w);
-            self.storage
-                .read_slots_into(block, slot, layer, &mut k_out[a..b], &mut v_out[a..b])
-                .map_err(CacheError::Storage)?;
+            let r = self
+                .storage
+                .read_slots_into(block, slot, layer, &mut k_out[a..b], &mut v_out[a..b]);
+            self.storage_result(r)?;
             pos += run;
         }
         Ok(())
@@ -494,15 +525,111 @@ impl<S: KvStorage> PagedKvCache<S> {
     }
 }
 
+#[cfg(feature = "cuda-api")]
+impl PagedKvCache<cuda::CudaKvStorage> {
+    /// Device-to-device version of [`PagedKvCache::write_range`]: K/V for positions
+    /// `start..start + n` of one layer come from device buffers (`n = k.len() / token_width`).
+    /// Copies are queued on the storage's stream; nothing crosses PCIe.
+    pub fn write_range_device(
+        &mut self,
+        seq: SeqId,
+        start: usize,
+        layer: u32,
+        k: &cudarc::driver::CudaView<'_, f32>,
+        v: &cudarc::driver::CudaView<'_, f32>,
+    ) -> Result<(), CacheError> {
+        self.check_poison()?;
+        let w = self.storage.token_width();
+        if w == 0 || k.is_empty() || !k.len().is_multiple_of(w) || v.len() != k.len() {
+            let r = Err(StorageError::ShapeMismatch {
+                what: "k/v device buffers",
+                expected: w,
+                got: k.len(),
+            });
+            return self.storage_result(r);
+        }
+        let n = k.len() / w;
+        let end = self.range_end(seq, start, n)?;
+        self.manager.writable_slot(seq, start)?;
+        self.manager.writable_slot(seq, end - 1)?;
+        let bs = self.manager.config().block_size as usize;
+        let mut pos = start;
+        while pos < end {
+            let (block, slot) = self.manager.writable_slot(seq, pos)?;
+            let run = (bs - slot as usize).min(end - pos);
+            let (a, b) = ((pos - start) * w, (pos - start + run) * w);
+            let (ks, vs) = (k.slice(a..b), v.slice(a..b));
+            let r = self.storage.write_slots_from_device(block, slot, layer, &ks, &vs);
+            self.storage_result(r)?;
+            pos += run;
+        }
+        Ok(())
+    }
+
+    /// Device-to-device version of [`PagedKvCache::read_range_into`]: gathers K/V of positions
+    /// `start..start + n` of one layer, in position order, into device buffers. Copies are
+    /// queued on the storage's stream (one per block run); nothing crosses PCIe.
+    pub fn gather_range_device(
+        &mut self,
+        seq: SeqId,
+        start: usize,
+        layer: u32,
+        k_out: &mut cudarc::driver::CudaViewMut<'_, f32>,
+        v_out: &mut cudarc::driver::CudaViewMut<'_, f32>,
+    ) -> Result<(), CacheError> {
+        self.check_poison()?;
+        let w = self.storage.token_width();
+        if w == 0 || k_out.is_empty() || !k_out.len().is_multiple_of(w) || v_out.len() != k_out.len() {
+            return Err(CacheError::Storage(StorageError::ShapeMismatch {
+                what: "k/v device buffers",
+                expected: w,
+                got: k_out.len(),
+            }));
+        }
+        let n = k_out.len() / w;
+        let end = self.range_end(seq, start, n)?;
+        self.manager.slot(seq, end - 1)?;
+        let bs = self.manager.config().block_size as usize;
+        let mut pos = start;
+        while pos < end {
+            let (block, slot) = self.manager.slot(seq, pos)?;
+            let run = (bs - slot as usize).min(end - pos);
+            let (a, b) = ((pos - start) * w, (pos - start + run) * w);
+            let mut ks = k_out.slice_mut(a..b);
+            let mut vs = v_out.slice_mut(a..b);
+            let r = self
+                .storage
+                .read_slots_to_device(block, slot, layer, &mut ks, &mut vs);
+            self.storage_result(r)?;
+            pos += run;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Host storage that can be told to fail copies with a fatal error.
+    /// Host storage that can be told to fail copies (fatally or not) or reads (fatally).
     #[derive(Debug)]
     struct FlakyStorage {
         inner: CpuKvStorage,
         fail_copies: bool,
+        /// Copy failures are reported as a non-fatal argument error instead of a device error.
+        copy_error_non_fatal: bool,
+        fail_reads: bool,
+    }
+
+    impl FlakyStorage {
+        fn new(g: &ModelGeometry) -> Self {
+            FlakyStorage {
+                inner: CpuKvStorage::new(g, 4, 8),
+                fail_copies: false,
+                copy_error_non_fatal: false,
+                fail_reads: false,
+            }
+        }
     }
 
     impl KvStorage for FlakyStorage {
@@ -530,10 +657,20 @@ mod tests {
             k: &mut [f32],
             v: &mut [f32],
         ) -> Result<(), StorageError> {
+            if self.fail_reads {
+                return Err(StorageError::Device("injected read failure".into()));
+            }
             self.inner.read_slots_into(b, s, l, k, v)
         }
         fn copy_block(&mut self, c: BlockCopy) -> Result<(), StorageError> {
             if self.fail_copies {
+                if self.copy_error_non_fatal {
+                    return Err(StorageError::OutOfRange {
+                        what: "injected non-fatal copy failure",
+                        value: 0,
+                        limit: 0,
+                    });
+                }
                 return Err(StorageError::Device("injected copy failure".into()));
             }
             self.inner.copy_block(c)
@@ -551,10 +688,8 @@ mod tests {
     #[test]
     fn fatal_copy_error_poisons_cache() {
         let g = ModelGeometry::preset("tiny").unwrap();
-        let storage = FlakyStorage {
-            inner: CpuKvStorage::new(&g, 4, 8),
-            fail_copies: true,
-        };
+        let mut storage = FlakyStorage::new(&g);
+        storage.fail_copies = true;
         let mut c = PagedKvCache::with_storage(cfg(), storage).unwrap();
         let a = c.create_sequence(0, &[1, 2]).unwrap();
         let w = c.storage().token_width();
@@ -575,6 +710,93 @@ mod tests {
             Err(CacheError::Poisoned(_))
         ));
         c.manager().check_invariants().unwrap(); // metadata itself stays consistent
+    }
+
+    /// Regression (audit L2): a *non-fatal* copy error after the manager re-pointed the block
+    /// table used to leave the cache unpoisoned, with the fork's tail on an uncopied block.
+    #[test]
+    fn non_fatal_copy_error_after_metadata_change_still_poisons() {
+        let g = ModelGeometry::preset("tiny").unwrap();
+        let mut storage = FlakyStorage::new(&g);
+        storage.fail_copies = true;
+        storage.copy_error_non_fatal = true;
+        let mut c = PagedKvCache::with_storage(cfg(), storage).unwrap();
+        let a = c.create_sequence(0, &[1, 2]).unwrap();
+        let w = c.storage().token_width();
+        c.write_range(a.seq, 0, 0, &vec![1.0; 2 * w], &vec![2.0; 2 * w])
+            .unwrap();
+        c.mark_computed(a.seq, 2).unwrap();
+        let b = c.fork(a.seq).unwrap();
+        let r = c.append_tokens(b, &[3]);
+        assert!(matches!(
+            r,
+            Err(CacheError::Storage(StorageError::OutOfRange { .. }))
+        ));
+        assert!(
+            c.poison().is_some(),
+            "copy failure after metadata change must poison"
+        );
+        let (mut k, mut v) = (vec![0.0; w], vec![0.0; w]);
+        assert!(matches!(
+            c.read_into(b, 0, 0, &mut k, &mut v),
+            Err(CacheError::Poisoned(_))
+        ));
+        c.manager().check_invariants().unwrap();
+    }
+
+    /// A fatal error on a read path (`&self`) poisons the cache too.
+    #[test]
+    fn fatal_read_error_poisons_cache() {
+        let g = ModelGeometry::preset("tiny").unwrap();
+        let mut c = PagedKvCache::with_storage(cfg(), FlakyStorage::new(&g)).unwrap();
+        let a = c.create_sequence(0, &[1, 2, 3, 4, 5]).unwrap();
+        let w = c.storage().token_width();
+        c.write_range(a.seq, 0, 0, &vec![1.0; 5 * w], &vec![2.0; 5 * w])
+            .unwrap();
+        let (mut k, mut v) = (vec![0.0; 5 * w], vec![0.0; 5 * w]);
+        c.read_range_into(a.seq, 0, 0, &mut k, &mut v).unwrap();
+        assert!(c.poison().is_none());
+        // The same calls against storage whose reads fail with a device error.
+        let mut s2 = FlakyStorage::new(&g);
+        s2.fail_reads = true;
+        let mut c2 = PagedKvCache::with_storage(cfg(), s2).unwrap();
+        let a2 = c2.create_sequence(0, &[1, 2]).unwrap();
+        let (mut k1, mut v1) = (vec![0.0; w], vec![0.0; w]);
+        assert!(matches!(
+            c2.read_into(a2.seq, 0, 0, &mut k1, &mut v1),
+            Err(CacheError::Storage(StorageError::Device(_)))
+        ));
+        assert!(c2.poison().is_some(), "fatal read error must poison");
+        assert!(matches!(
+            c2.read_range_into(a2.seq, 0, 0, &mut k1, &mut v1),
+            Err(CacheError::Poisoned(_))
+        ));
+        assert!(matches!(
+            c2.create_sequence(0, &[7]),
+            Err(CacheError::Poisoned(_))
+        ));
+    }
+
+    /// Regression: `start + n` used to be computed unchecked. In release builds
+    /// `read_range_into(seq, usize::MAX, ..)` wrapped around, skipped its loop and returned
+    /// `Ok(())` with the caller's buffers untouched; debug builds panicked.
+    #[test]
+    fn huge_start_positions_are_errors_not_overflow() {
+        let g = ModelGeometry::preset("tiny").unwrap();
+        let mut c = PagedKvCache::new_cpu(&g, cfg());
+        let a = c.create_sequence(0, &[1, 2]).unwrap();
+        let w = c.storage().token_width();
+        let (k, v) = (vec![0.0; 2 * w], vec![0.0; 2 * w]);
+        assert!(matches!(
+            c.write_range(a.seq, usize::MAX, 0, &k, &v),
+            Err(CacheError::PositionOutOfRange { .. })
+        ));
+        let (mut ko, mut vo) = (vec![0.0; 2 * w], vec![0.0; 2 * w]);
+        assert!(matches!(
+            c.read_range_into(a.seq, usize::MAX, 0, &mut ko, &mut vo),
+            Err(CacheError::PositionOutOfRange { .. })
+        ));
+        assert!(c.poison().is_none());
     }
 
     #[test]
