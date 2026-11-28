@@ -11,13 +11,120 @@
 //! * attention reads the sequence's K/V back from its block table, in position order
 //!   (`read_range_into`), and runs Candle's dense attention on it.
 //!
-//! This is a CPU reference integration. The gather copies K/V into a contiguous buffer each step,
-//! as Candle's own `Tensor::cat` cache does; there is no paged-attention kernel here.
+//! Where K/V live is abstracted by [`KvTensors`]: on the CPU, host buffers in `CpuKvStorage`; with
+//! feature `cuda` (see `crate::cuda`), device buffers in `CudaKvStorage`, written and gathered with
+//! device-to-device copies on Candle's own CUDA stream. On CUDA, attention by default reads K/V
+//! straight from the paged blocks through the block table (`kvx-paged-attention`, no gather); the
+//! alternative (and the CPU path) gathers the sequence's K/V into a contiguous buffer each step, as
+//! Candle's `Tensor::cat` cache does, and runs Candle's dense attention ([`KvState`]).
 
 use candle_core::{DType, Device, IndexOp, Module, Result, Tensor, D};
 use candle_nn::{embedding, linear_no_bias as linear, rms_norm, Embedding, Linear, RmsNorm, VarBuilder};
 use candle_transformers::models::llama2_c::{Cache, Config};
-use kvcachex::{geometry::ModelGeometry, CpuKvStorage, PagedKvCache, SeqId};
+use kvcachex::{geometry::ModelGeometry, CpuKvStorage, KvStorage, PagedKvCache, SeqId};
+
+/// Moves K/V between Candle tensors and a KVCacheX cache.
+pub trait KvTensors {
+    /// Leading positions of `seq` whose K/V are already present.
+    fn computed(&self, seq: SeqId) -> Result<usize>;
+    /// Stores `k`, `v` of shape `(1, n, kv_heads, head_dim)` at positions `start..start + n`.
+    fn write(&mut self, seq: SeqId, start: usize, layer: u32, k: &Tensor, v: &Tensor) -> Result<()>;
+    /// Attention computed **in place on the paged K/V** (no gather): for queries `q` of shape
+    /// `(1, n, n_heads, head_dim)` at positions `index_pos..index_pos + n` (causal), returns
+    /// `(1, n, n_heads, head_dim)`. `Ok(None)` means this backend has no such path, and the
+    /// caller gathers K/V and runs dense attention instead.
+    fn attend(&mut self, _seq: SeqId, _q: &Tensor, _index_pos: usize, _layer: u32) -> Result<Option<Tensor>> {
+        Ok(None)
+    }
+    /// Returns K and V of positions `0..len`, each `(1, len, kv_heads, head_dim)`, on `device`.
+    fn gather(
+        &mut self,
+        seq: SeqId,
+        len: usize,
+        layer: u32,
+        dims: (usize, usize),
+        device: &Device,
+    ) -> Result<(Tensor, Tensor)>;
+}
+
+pub(crate) fn computed_of<S: KvStorage>(c: &PagedKvCache<S>, seq: SeqId) -> Result<usize> {
+    c.manager().computed(seq).map_err(kvx)
+}
+
+/// A KVCacheX cache plus what the attention backends keep across forward passes.
+///
+/// On CUDA, attention by default reads K/V **directly from the paged pool** through the block
+/// table (`paged`, the `kvx-paged-attention` kernel). With paged attention off, it gathers each
+/// layer's K/V into one long-lived device buffer per layer (shape `(2, capacity, kv_heads,
+/// head_dim)`, K then V), overwritten in place on Candle's stream, and runs Candle's dense
+/// attention. The CPU path always gathers into fresh host buffers.
+#[derive(Debug)]
+pub struct KvState<S: KvStorage> {
+    pub cache: PagedKvCache<S>,
+    /// Use the backend's paged-attention path when it has one (CUDA).
+    pub paged_attention: bool,
+    #[cfg(feature = "cuda")]
+    pub(crate) paged: Option<kvx_paged_attention::PagedAttention>,
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    pub(crate) gather: Vec<Option<Tensor>>,
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    pub(crate) gather_capacity: usize,
+    pub(crate) gather_allocations: usize,
+}
+
+impl<S: KvStorage> KvState<S> {
+    /// `capacity` is the number of positions each layer's gather buffer holds (the model's
+    /// context length); a longer gather grows the buffer.
+    pub fn new(cache: PagedKvCache<S>, num_layers: usize, capacity: usize) -> Self {
+        Self {
+            cache,
+            paged_attention: false,
+            #[cfg(feature = "cuda")]
+            paged: None,
+            gather: vec![None; num_layers],
+            gather_capacity: capacity,
+            gather_allocations: 0,
+        }
+    }
+
+    /// How many gather buffers have been allocated so far (at most one per layer while no gather
+    /// exceeds the capacity).
+    pub fn gather_allocations(&self) -> usize {
+        self.gather_allocations
+    }
+}
+
+/// Host-memory K/V (the CPU reference path).
+impl KvTensors for KvState<CpuKvStorage> {
+    fn computed(&self, seq: SeqId) -> Result<usize> {
+        computed_of(&self.cache, seq)
+    }
+
+    fn write(&mut self, seq: SeqId, start: usize, layer: u32, k: &Tensor, v: &Tensor) -> Result<()> {
+        let kw = k.flatten_all()?.to_vec1::<f32>()?;
+        let vw = v.flatten_all()?.to_vec1::<f32>()?;
+        self.cache.write_range(seq, start, layer, &kw, &vw).map_err(kvx)
+    }
+
+    fn gather(
+        &mut self,
+        seq: SeqId,
+        len: usize,
+        layer: u32,
+        (kv_heads, head_dim): (usize, usize),
+        device: &Device,
+    ) -> Result<(Tensor, Tensor)> {
+        let n = len * kv_heads * head_dim;
+        let (mut kb, mut vb) = (vec![0f32; n], vec![0f32; n]);
+        self.cache
+            .read_range_into(seq, 0, layer, &mut kb, &mut vb)
+            .map_err(kvx)?;
+        Ok((
+            Tensor::from_vec(kb, (1, len, kv_heads, head_dim), device)?,
+            Tensor::from_vec(vb, (1, len, kv_heads, head_dim), device)?,
+        ))
+    }
+}
 
 /// The KVCacheX geometry of a llama2.c config (f32 K/V, one entry per layer).
 pub fn geometry(cfg: &Config) -> ModelGeometry {
@@ -31,7 +138,7 @@ pub fn geometry(cfg: &Config) -> ModelGeometry {
     }
 }
 
-fn kvx(e: kvcachex::CacheError) -> candle_core::Error {
+pub(crate) fn kvx(e: kvcachex::CacheError) -> candle_core::Error {
     candle_core::Error::Msg(format!("kvcachex: {e}"))
 }
 
@@ -124,16 +231,16 @@ impl PagedLlama {
     /// of shape `(1, n, vocab)`. Positions the cache already holds as computed (prefix-cache
     /// hits) are read, not written; every other position is written. The caller marks the
     /// positions computed afterwards (`PagedKvCache::mark_computed`).
-    pub fn forward(
+    pub fn forward<C: KvTensors>(
         &self,
         tokens: &[u32],
         index_pos: usize,
         seq: SeqId,
-        cache: &mut PagedKvCache<CpuKvStorage>,
+        cache: &mut C,
     ) -> Result<(Tensor, ForwardInfo)> {
         let device = self.cos.device().clone();
         let n = tokens.len();
-        let computed = cache.manager().computed(seq).map_err(kvx)?;
+        let computed = cache.computed(seq)?;
         let first_write = computed.clamp(index_pos, index_pos + n) - index_pos;
         let x = Tensor::new(tokens, &device)?.unsqueeze(0)?;
         let mut x = self.wte.forward(&x)?;
@@ -191,7 +298,7 @@ impl PagedLlama {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn attention(
+    fn attention<C: KvTensors>(
         &self,
         a: &Attention,
         x: &Tensor,
@@ -199,7 +306,7 @@ impl PagedLlama {
         first_write: usize,
         layer: usize,
         seq: SeqId,
-        cache: &mut PagedKvCache<CpuKvStorage>,
+        cache: &mut C,
         mask: Option<&Tensor>,
     ) -> Result<Tensor> {
         let (b_sz, n, n_embd) = x.dims3()?;
@@ -211,28 +318,19 @@ impl PagedLlama {
 
         // Store the new positions' K/V in KVCacheX (token-major: [pos][kv_head][head_dim]).
         if first_write < n {
-            let kw = k
-                .narrow(1, first_write, n - first_write)?
-                .flatten_all()?
-                .to_vec1::<f32>()?;
-            let vw = v
-                .narrow(1, first_write, n - first_write)?
-                .flatten_all()?
-                .to_vec1::<f32>()?;
-            cache
-                .write_range(seq, index_pos + first_write, layer as u32, &kw, &vw)
-                .map_err(kvx)?;
+            let kw = k.narrow(1, first_write, n - first_write)?.contiguous()?;
+            let vw = v.narrow(1, first_write, n - first_write)?.contiguous()?;
+            cache.write(seq, index_pos + first_write, layer as u32, &kw, &vw)?;
         }
-        // Gather every position's K/V from the block table, in order.
+        // Paged attention straight from the block table, when the backend has it.
+        if let Some(y) = cache.attend(seq, &q, index_pos, layer as u32)? {
+            let y = y.reshape(&[b_sz, n, n_embd])?;
+            return a.o_proj.forward(&y);
+        }
+        // Otherwise gather every position's K/V from the block table, in order.
         let total = index_pos + n;
-        let width = a.n_kv_head * a.head_dim;
-        let (mut kb, mut vb) = (vec![0f32; total * width], vec![0f32; total * width]);
-        cache
-            .read_range_into(seq, 0, layer as u32, &mut kb, &mut vb)
-            .map_err(kvx)?;
-        let dev = x.device();
-        let k = Tensor::from_vec(kb, (b_sz, total, a.n_kv_head, a.head_dim), dev)?;
-        let v = Tensor::from_vec(vb, (b_sz, total, a.n_kv_head, a.head_dim), dev)?;
+        let (k, v) = cache.gather(seq, total, layer as u32, (a.n_kv_head, a.head_dim), x.device())?;
+        debug_assert_eq!(b_sz, 1);
 
         // From here on: llama2_c's attention, unchanged.
         let k = repeat_kv(k, a.n_head / a.n_kv_head)?;
@@ -266,7 +364,7 @@ fn repeat_kv(x: Tensor, n_rep: usize) -> Result<Tensor> {
         .reshape((b_sz, seq_len, n_kv_head * n_rep, head_dim))
 }
 
-/// The device every model here runs on (Candle CPU; see the crate README for why).
+/// The default device (CPU). GPU runs pass a CUDA device explicitly (feature `cuda`).
 pub fn device() -> Device {
     Device::Cpu
 }

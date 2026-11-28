@@ -51,6 +51,6 @@ pub use manager::{Admission, BlockCopy, CacheConfig, CacheManager, SeqId};
 pub use pool::{BlockId, BlockPool};
 pub use shared::SharedCacheManager;
 pub use stats::{CacheStats, Counters};
-#[cfg(feature = "cuda")]
+#[cfg(feature = "cuda-api")]
 pub use storage::cuda::{CudaDeviceInfo, CudaKvStorage};
 pub use storage::{BlockLayout, CpuKvStorage, KvStorage, PagedKvCache, Residency, StorageError};

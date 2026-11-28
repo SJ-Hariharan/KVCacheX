@@ -1,0 +1,526 @@
+{
+  "started_utc": "2026-11-18T05:57:05+00:00",
+  "python": "3.13.16",
+  "os": "Linux-6.18.55+-x86_64-with-glibc2.39",
+  "env": {
+    "gpu": {
+      "driver": "580.178.04",
+      "driver_cuda": "13.0",
+      "devices": [
+        "0, Tesla T4, 15360 MiB, 7.5",
+        "1, Tesla T4, 15360 MiB, 7.5"
+      ],
+      "compute_cap": "75",
+      "nvcc": "13.0",
+      "internet": true
+    },
+    "rustc": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+    "cuda_paths": {
+      "link_libcuda_dir": "/usr/local/cuda/compat",
+      "runtime_libcuda_dir": "/usr/local/nvidia/lib64",
+      "LIBRARY_PATH": "/usr/local/cuda/compat:/usr/local/cuda/lib64/stubs",
+      "LD_LIBRARY_PATH": "/usr/local/nvidia/lib64:/usr/local/cuda/lib64:/usr/local/nvidia/lib:/usr/local/cuda/lib64"
+    }
+  },
+  "checks": [
+    {
+      "name": "nvidia-smi",
+      "cmd": "nvidia-smi",
+      "rc": 0,
+      "seconds": 0.4,
+      "tests": {
+        "suites": 0,
+        "passed": 0,
+        "failed": 0,
+        "ignored": 0
+      }
+    },
+    {
+      "name": "gpu query",
+      "cmd": "nvidia-smi --query-gpu=index,name,memory.total,compute_cap --format=csv,noheader",
+      "rc": 0,
+      "seconds": 0.0,
+      "tests": {
+        "suites": 0,
+        "passed": 0,
+        "failed": 0,
+        "ignored": 0
+      }
+    },
+    {
+      "name": "nvcc",
+      "cmd": "nvcc --version",
+      "rc": 0,
+      "seconds": 0.0,
+      "tests": {
+        "suites": 0,
+        "passed": 0,
+        "failed": 0,
+        "ignored": 0
+      }
+    },
+    {
+      "name": "internet check",
+      "cmd": "curl -sSfI https://github.com -o /dev/null && curl -sSf https://index.crates.io/config.json -o /dev/null && echo NET_OK",
+      "rc": 0,
+      "seconds": 0.2,
+      "tests": {
+        "suites": 0,
+        "passed": 0,
+        "failed": 0,
+        "ignored": 0
+      }
+    },
+    {
+      "name": "host",
+      "cmd": "nproc; free -g | head -2; df -h /kaggle/working | tail -1",
+      "rc": 0,
+      "seconds": 0.0,
+      "tests": {
+        "suites": 0,
+        "passed": 0,
+        "failed": 0,
+        "ignored": 0
+      }
+    },
+    {
+      "name": "git clone",
+      "cmd": "git clone --quiet https://github.com/SJ-Hariharan/KVCacheX.git /kaggle/working/kvcachex",
+      "rc": 0,
+      "seconds": 0.5,
+      "tests": {
+        "suites": 0,
+        "passed": 0,
+        "failed": 0,
+        "ignored": 0
+      }
+    },
+    {
+      "name": "git checkout",
+      "cmd": "git checkout --quiet 3ad9f1eb9e283293b7accb6aa76f155d1f60cfbc",
+      "rc": 0,
+      "seconds": 0.0,
+      "tests": {
+        "suites": 0,
+        "passed": 0,
+        "failed": 0,
+        "ignored": 0
+      }
+    },
+    {
+      "name": "rev-parse",
+      "cmd": "git rev-parse HEAD",
+      "rc": 0,
+      "seconds": 0.0,
+      "tests": {
+        "suites": 0,
+        "passed": 0,
+        "failed": 0,
+        "ignored": 0
+      }
+    },
+    {
+      "name": "git apply patch",
+      "cmd": "git apply --whitespace=nowarn /kaggle/working/work.patch",
+      "rc": 0,
+      "seconds": 0.0,
+      "tests": {
+        "suites": 0,
+        "passed": 0,
+        "failed": 0,
+        "ignored": 0
+      }
+    },
+    {
+      "name": "verify patch fully applied",
+      "cmd": "git apply --reverse --check /kaggle/working/work.patch",
+      "rc": 0,
+      "seconds": 0.0,
+      "tests": {
+        "suites": 0,
+        "passed": 0,
+        "failed": 0,
+        "ignored": 0
+      }
+    },
+    {
+      "name": "code diff sha256",
+      "cmd": "git add -A -N . && git diff HEAD -- crates integrations scripts | sha256sum",
+      "rc": 0,
+      "seconds": 0.0,
+      "tests": {
+        "suites": 0,
+        "passed": 0,
+        "failed": 0,
+        "ignored": 0
+      }
+    },
+    {
+      "name": "git status",
+      "cmd": "git status --short | head -30",
+      "rc": 0,
+      "seconds": 0.0,
+      "tests": {
+        "suites": 0,
+        "passed": 0,
+        "failed": 0,
+        "ignored": 0
+      }
+    },
+    {
+      "name": "install rustup",
+      "cmd": "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/rustup-init.sh && sh /tmp/rustup-init.sh -y --profile minimal --default-toolchain none",
+      "rc": 0,
+      "seconds": 0.5,
+      "tests": {
+        "suites": 0,
+        "passed": 0,
+        "failed": 0,
+        "ignored": 0
+      }
+    },
+    {
+      "name": "pinned toolchain",
+      "cmd": "rustup toolchain install || rustup show",
+      "rc": 0,
+      "seconds": 12.9,
+      "tests": {
+        "suites": 0,
+        "passed": 0,
+        "failed": 0,
+        "ignored": 0
+      }
+    },
+    {
+      "name": "rustc",
+      "cmd": "rustc --version",
+      "rc": 0,
+      "seconds": 0.0,
+      "tests": {
+        "suites": 0,
+        "passed": 0,
+        "failed": 0,
+        "ignored": 0
+      }
+    },
+    {
+      "name": "fetch models",
+      "cmd": "./scripts/fetch_tiny_models.sh",
+      "rc": 0,
+      "seconds": 1.4,
+      "tests": {
+        "suites": 0,
+        "passed": 0,
+        "failed": 0,
+        "ignored": 0
+      }
+    },
+    {
+      "name": "build kvx-candle (cuda)",
+      "cmd": "cargo build --locked --release --features cuda --bin kvx-candle",
+      "rc": 101,
+      "seconds": 530.1,
+      "tests": {
+        "suites": 0,
+        "passed": 0,
+        "failed": 0,
+        "ignored": 0
+      }
+    },
+    {
+      "name": "code diff sha256 after fixes",
+      "cmd": "git add -A -N . && git diff HEAD -- crates integrations scripts | sha256sum",
+      "rc": 0,
+      "seconds": 0.0,
+      "tests": {
+        "suites": 0,
+        "passed": 0,
+        "failed": 0,
+        "ignored": 0
+      }
+    },
+    {
+      "name": "build kvx-candle (cuda)",
+      "cmd": "cargo build --locked --release --features cuda --bin kvx-candle",
+      "rc": 0,
+      "seconds": 4.1,
+      "tests": {
+        "suites": 0,
+        "passed": 0,
+        "failed": 0,
+        "ignored": 0
+      }
+    },
+    {
+      "name": "build tests (cuda)",
+      "cmd": "cargo test --locked --release --features cuda --no-run",
+      "rc": 0,
+      "seconds": 4.0,
+      "tests": {
+        "suites": 0,
+        "passed": 0,
+        "failed": 0,
+        "ignored": 0
+      }
+    },
+    {
+      "name": "ldd libcuda",
+      "cmd": "ldd target/release/kvx-candle | grep -i -E 'libcuda|not found' || true",
+      "rc": 0,
+      "seconds": 0.0,
+      "tests": {
+        "suites": 0,
+        "passed": 0,
+        "failed": 0,
+        "ignored": 0
+      }
+    },
+    {
+      "name": "kvcachex storage gpu tests",
+      "cmd": "cargo test --locked -p kvcachex --release --features cuda --test gpu -- --test-threads=1",
+      "rc": 0,
+      "seconds": 36.1,
+      "tests": {
+        "suites": 1,
+        "passed": 10,
+        "failed": 0,
+        "ignored": 0
+      }
+    },
+    {
+      "name": "integration cpu tests",
+      "cmd": "cargo test --locked --release",
+      "rc": 0,
+      "seconds": 118.0,
+      "tests": {
+        "suites": 6,
+        "passed": 7,
+        "failed": 0,
+        "ignored": 1
+      }
+    },
+    {
+      "name": "integration gpu tests",
+      "cmd": "cargo test --locked --release --features cuda --test gpu -- --test-threads=1 --nocapture",
+      "rc": 0,
+      "seconds": 15.9,
+      "tests": {
+        "suites": 1,
+        "passed": 7,
+        "failed": 0,
+        "ignored": 1
+      }
+    },
+    {
+      "name": "integration gpu real-model test",
+      "cmd": "cargo test --locked --release --features cuda --test gpu -- --ignored --test-threads=1 --nocapture",
+      "rc": 0,
+      "seconds": 2.5,
+      "tests": {
+        "suites": 1,
+        "passed": 1,
+        "failed": 0,
+        "ignored": 0
+      }
+    },
+    {
+      "name": "bench cuda shared-prefix c1",
+      "cmd": "/kaggle/working/kvcachex/integrations/candle/target/release/kvx-candle bench --device cuda --attention paged --workload shared-prefix --concurrency 1 --requests 16 --gen 48 --warmup 1 --reps 5 --json /kaggle/working/kvx_out/results/cuda/raw/shared-prefix_c1.json",
+      "rc": 0,
+      "seconds": 42.1,
+      "tests": {
+        "suites": 0,
+        "passed": 0,
+        "failed": 0,
+        "ignored": 0
+      }
+    },
+    {
+      "name": "bench cuda shared-prefix c4",
+      "cmd": "/kaggle/working/kvcachex/integrations/candle/target/release/kvx-candle bench --device cuda --attention paged --workload shared-prefix --concurrency 4 --requests 16 --gen 48 --warmup 1 --reps 5 --json /kaggle/working/kvx_out/results/cuda/raw/shared-prefix_c4.json",
+      "rc": 0,
+      "seconds": 42.4,
+      "tests": {
+        "suites": 0,
+        "passed": 0,
+        "failed": 0,
+        "ignored": 0
+      }
+    },
+    {
+      "name": "bench cuda unique c1",
+      "cmd": "/kaggle/working/kvcachex/integrations/candle/target/release/kvx-candle bench --device cuda --attention paged --workload unique --concurrency 1 --requests 16 --gen 48 --warmup 1 --reps 5 --json /kaggle/working/kvx_out/results/cuda/raw/unique_c1.json",
+      "rc": 0,
+      "seconds": 42.4,
+      "tests": {
+        "suites": 0,
+        "passed": 0,
+        "failed": 0,
+        "ignored": 0
+      }
+    },
+    {
+      "name": "bench cuda unique c4",
+      "cmd": "/kaggle/working/kvcachex/integrations/candle/target/release/kvx-candle bench --device cuda --attention paged --workload unique --concurrency 4 --requests 16 --gen 48 --warmup 1 --reps 5 --json /kaggle/working/kvx_out/results/cuda/raw/unique_c4.json",
+      "rc": 0,
+      "seconds": 42.6,
+      "tests": {
+        "suites": 0,
+        "passed": 0,
+        "failed": 0,
+        "ignored": 0
+      }
+    },
+    {
+      "name": "bench cuda-gather shared-prefix c1",
+      "cmd": "/kaggle/working/kvcachex/integrations/candle/target/release/kvx-candle bench --device cuda --attention gather --workload shared-prefix --concurrency 1 --requests 16 --gen 48 --warmup 1 --reps 5 --json /kaggle/working/kvx_out/results/cuda-gather/raw/shared-prefix_c1.json",
+      "rc": 0,
+      "seconds": 53.1,
+      "tests": {
+        "suites": 0,
+        "passed": 0,
+        "failed": 0,
+        "ignored": 0
+      }
+    },
+    {
+      "name": "bench cuda-gather shared-prefix c4",
+      "cmd": "/kaggle/working/kvcachex/integrations/candle/target/release/kvx-candle bench --device cuda --attention gather --workload shared-prefix --concurrency 4 --requests 16 --gen 48 --warmup 1 --reps 5 --json /kaggle/working/kvx_out/results/cuda-gather/raw/shared-prefix_c4.json",
+      "rc": 0,
+      "seconds": 52.8,
+      "tests": {
+        "suites": 0,
+        "passed": 0,
+        "failed": 0,
+        "ignored": 0
+      }
+    },
+    {
+      "name": "bench cuda-gather unique c1",
+      "cmd": "/kaggle/working/kvcachex/integrations/candle/target/release/kvx-candle bench --device cuda --attention gather --workload unique --concurrency 1 --requests 16 --gen 48 --warmup 1 --reps 5 --json /kaggle/working/kvx_out/results/cuda-gather/raw/unique_c1.json",
+      "rc": 0,
+      "seconds": 53.3,
+      "tests": {
+        "suites": 0,
+        "passed": 0,
+        "failed": 0,
+        "ignored": 0
+      }
+    },
+    {
+      "name": "bench cuda-gather unique c4",
+      "cmd": "/kaggle/working/kvcachex/integrations/candle/target/release/kvx-candle bench --device cuda --attention gather --workload unique --concurrency 4 --requests 16 --gen 48 --warmup 1 --reps 5 --json /kaggle/working/kvx_out/results/cuda-gather/raw/unique_c4.json",
+      "rc": 0,
+      "seconds": 53.0,
+      "tests": {
+        "suites": 0,
+        "passed": 0,
+        "failed": 0,
+        "ignored": 0
+      }
+    },
+    {
+      "name": "bench cpu shared-prefix c1",
+      "cmd": "/kaggle/working/kvcachex/integrations/candle/target/release/kvx-candle bench --device cpu --workload shared-prefix --concurrency 1 --requests 16 --gen 48 --warmup 1 --reps 5 --json /kaggle/working/kvx_out/results/cpu/raw/shared-prefix_c1.json",
+      "rc": 0,
+      "seconds": 118.9,
+      "tests": {
+        "suites": 0,
+        "passed": 0,
+        "failed": 0,
+        "ignored": 0
+      }
+    },
+    {
+      "name": "bench cpu shared-prefix c4",
+      "cmd": "/kaggle/working/kvcachex/integrations/candle/target/release/kvx-candle bench --device cpu --workload shared-prefix --concurrency 4 --requests 16 --gen 48 --warmup 1 --reps 5 --json /kaggle/working/kvx_out/results/cpu/raw/shared-prefix_c4.json",
+      "rc": 0,
+      "seconds": 121.2,
+      "tests": {
+        "suites": 0,
+        "passed": 0,
+        "failed": 0,
+        "ignored": 0
+      }
+    },
+    {
+      "name": "report cuda",
+      "cmd": "python3 scripts/candle_report.py /kaggle/working/kvx_out/results/cuda",
+      "rc": 0,
+      "seconds": 0.1,
+      "tests": {
+        "suites": 0,
+        "passed": 0,
+        "failed": 0,
+        "ignored": 0
+      }
+    },
+    {
+      "name": "report cuda-gather",
+      "cmd": "python3 scripts/candle_report.py /kaggle/working/kvx_out/results/cuda-gather",
+      "rc": 0,
+      "seconds": 0.1,
+      "tests": {
+        "suites": 0,
+        "passed": 0,
+        "failed": 0,
+        "ignored": 0
+      }
+    },
+    {
+      "name": "report cpu",
+      "cmd": "python3 scripts/candle_report.py /kaggle/working/kvx_out/results/cpu",
+      "rc": 0,
+      "seconds": 0.1,
+      "tests": {
+        "suites": 0,
+        "passed": 0,
+        "failed": 0,
+        "ignored": 0
+      }
+    }
+  ],
+  "source": {
+    "repo": "https://github.com/SJ-Hariharan/KVCacheX.git",
+    "ref": "3ad9f1eb9e283293b7accb6aa76f155d1f60cfbc",
+    "commit": "3ad9f1eb9e283293b7accb6aa76f155d1f60cfbc",
+    "patch_sha256": "b47ce2f8b155fe6b7e77090e6140a0b9fa3b7a7a72e03f92b80a91e8436c4a40",
+    "code_diff_sha256": "a697f06de17c43fb90ddb7215358ac81e1b02a37a7bb2e29b99614baa4b029da",
+    "in_session_fixes": "src/engine.rs: KvxEngine.kv made pub(crate); src/cuda.rs: import kvcachex::KvStorage (fixes 2x E0616 + E0599 from the first build)",
+    "code_diff_sha256_after_fixes": "fecf5a21812ebba9575411cdcae3932d428ccb6dc0dd4d57d152636e0b64c027"
+  },
+  "gpu_validated": true,
+  "tests": {
+    "storage": {
+      "suites": 1,
+      "passed": 10,
+      "failed": 0,
+      "ignored": 0
+    },
+    "integration_cpu": {
+      "suites": 6,
+      "passed": 7,
+      "failed": 0,
+      "ignored": 1
+    },
+    "integration_gpu": {
+      "suites": 1,
+      "passed": 7,
+      "failed": 0,
+      "ignored": 1
+    },
+    "integration_gpu_real": {
+      "suites": 1,
+      "passed": 1,
+      "failed": 0,
+      "ignored": 0
+    }
+  },
+  "logit_diffs": [
+    "max |logit diff| vs cuda native: paged 3.0994415e-6, gather 2.3841858e-6",
+    "max |logit diff| = 2.9802322e-6 (exact: false)",
+    "max |logit diff| = 3.33786e-6",
+    "max |logit diff| 1.21593475e-5; vs cpu native 4.196167e-5"
+  ],
+  "finished_utc": "2026-11-18T06:27:29+00:00"
+}

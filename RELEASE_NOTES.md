@@ -1,3 +1,115 @@
+# Unreleased: Candle CUDA path with paged attention (not committed)
+
+Supersedes the "CPU only / no GPU inference path" limits of the Candle section below for the working tree.
+Nothing here is committed, tagged or pushed. GPU evidence: `results/candle-gpu/` (2026-11-16, gather path, slower
+than native) and `results/candle-gpu-paged/` (2026-11-18, paged attention, 1.29–1.34× native). Each is one Kaggle
+T4 session.
+
+**Added**
+- `kvcachex`: `CudaKvStorage::on_stream` / `stream` (pool on a caller's CUDA stream), `write_slots_from_device`,
+  `read_slots_to_device`, and `PagedKvCache<CudaKvStorage>::{write_range_device, gather_range_device}`
+  (device-to-device, one copy per block run; still `unsafe_code = "forbid"`). GPU test
+  `device_side_write_and_gather_match_host_path` (storage GPU suite: 10 tests).
+- Feature split: `cuda` = `cuda-api` + cudarc `dynamic-loading` + `cuda-12000` (standalone; same behavior as
+  before). `cuda-api` = the same API without those two choices, for runtimes that make them; Candle selects
+  `dynamic-linking` + `cuda-version-from-build-system`, and cudarc 0.19.10's build script panics if
+  `dynamic-loading` and `dynamic-linking` are both on. `cuda-api` alone, without such a runtime, does not build.
+- `integrations/candle` feature `cuda` (enables `kvcachex/cuda-api`): `src/cuda.rs` with K/V written by D2D copies
+  on Candle's stream, and two attention paths:
+  - **paged attention** (default): `KvTensors::attend` runs the new `kvx-paged-attention` kernel, which reads
+    K/V in place through the block table (causal, GQA); no K/V is copied for attention;
+  - **gather** (`set_paged_attention(false)`, `kvx-candle --attention gather`): K/V gathered into one per-layer
+    device buffer reused across steps (an `InplaceOp1`), then Candle's dense attention. As measured on 2026-11-16,
+    this path still allocated new buffers on every step.
+
+  Also `tests/gpu.rs` (7 tests + 1 opt-in real-checkpoint test), and `kvx-candle --device cuda` with
+  device-memory sampling and `--attention`, recorded in the JSON as `config.kvcachex_attention`.
+- New crate `integrations/candle/paged-attention` (`kvx-paged-attention`): one CUDA kernel compiled at run time
+  with NVRTC. It holds the integration's **only `unsafe`**: a single kernel launch behind a safe wrapper that
+  validates every index the kernel can form. The crate sets `unsafe_code = "deny"` and denies clippy's
+  `undocumented_unsafe_blocks` and `multiple_unsafe_ops_per_block`; every other crate keeps `forbid`. Feature
+  `standalone` lets it be linted without the CUDA toolkit. `kvcachex` gained only `CudaKvStorage::device_buffer()`
+  (read-only).
+- `scripts/make_kaggle_notebook.py` → `notebooks/kvcachex_kaggle.ipynb`, and `docs/kaggle.md`. The generator
+  sets `LIBRARY_PATH` / `LD_LIBRARY_PATH` for `libcuda` and checks the result with `ldd`. It also records a
+  fingerprint of the code it built, and benchmarks KVCacheX with both `--attention paged` and `--attention gather`.
+- `scripts/candle_report.py`: CUDA report variant; the CPU noise caveat now depends on the recorded host
+  (it said "M1 P/E cores" on any machine; Apple M hosts keep the P/E-core wording, others get "host scheduling and
+  session variability on a <N>-CPU <os>/<arch> host"). Report wording follows `kvcachex_attention`. The summary's
+  "no-reuse gap vs noise floor" sentence is now computed instead of always reading "comparable to the noise floor".
+  That changes one line in each existing report (`results/candle`: "by up to 15%, more than the 13% noise floor";
+  `results/candle-gpu/cuda`: "by up to 12%, more than the 1% noise floor").
+
+**Kaggle T4 run 1 (2026-11-16), `results/candle-gpu/`: gather with new buffers per step.** Private notebook, saved
+version `370214064`; source = commit `3ad9f1e` + patch SHA-256 `395b15bf…d66e` (the code at that time; it has no
+buffer reuse and no paged attention). Tesla T4 (device 0 of 2), driver 580.178.04 / CUDA 13.0, nvcc 13.0, 4 vCPUs. Export
+archive: 233121 bytes, SHA-256 `8e4241ac376b9c9b47c69282abec36ec52a7a8d9bbe46dea82d7169d8a1f91ee`, verified. The
+quick-saved version had no Output files, so the archive was taken from its printed base64 export and checked against
+that hash. 38 files imported byte-identically (run record, logs, raw JSON); both reports regenerated (CUDA
+byte-identical; CPU differs only in a caveat line that had been edited by hand on Kaggle).
+
+| check | result |
+|---|---|
+| CUDA build | failed first (`-lcuda` not found); passed after `libcuda` paths were set by hand. Now automated in the generator (used unchanged in run 2) |
+| `kvcachex` storage GPU tests | first run 0/10 (`CUDA_ERROR_SYSTEM_DRIVER_MISMATCH`: compat `libcuda` loaded); with the host driver path first, **10/10** |
+| Candle GPU tests / real-model GPU test | 3 passed, 1 ignored (the opt-in one) / 1 passed |
+| Candle CPU tests on the VM | 7 passed, 1 ignored, 6 suites |
+| max \|logit diff\| | 0 or 4.29e-6 KVCacheX (gather) vs native CUDA; 4.01e-5 vs CPU native; outputs identical in every benchmark rep |
+
+| `shared-prefix` tok/s, native → kvcachex-prefix | C=1 | C=4 |
+|---|---:|---:|
+| **CUDA (T4)** | 315.8 → 280.4 (**−11.2%**) | 313.8 → 282.8 (**−9.9%**) |
+| CPU (same VM) | 128.5 → 150.5 (+17.1%) | 124.1 → 151.3 (+21.9%) |
+
+On the GPU, KVCacheX was slower than native in all four configurations (`unique`: 0.88–0.90×) even though prefix
+reuse cut prompt tokens computed by 69–78%: the per-step gather (with per-step allocation) cost more than it saved
+for this 15M model. The
+prefix-cache gains in this run are CPU results. (A draft of these notes, written before the archive was available,
+listed +21.9% as a GPU result; reading the archive showed it is the CPU row.) One session, one GPU, f32, batch size 1,
+wall-clock timing, no spread measured; not a serving result.
+
+**Kaggle T4 run 2 (2026-11-18), `results/candle-gpu-paged/`: paged attention, and gather with reused buffers.**
+Private notebook `notebook2d5b6b9758`; commit `3ad9f1e` + patch `b47ce2f8…` + two in-session compile fixes. The first
+CUDA build failed (exit 101): `KvxEngine.kv` was private (E0616 ×2) and the `KvStorage` trait was not imported
+(E0599). The same edits were made locally and recorded in the run; the code fingerprint after them, `fecf5a21…`,
+equals this tree's. Same T4 model, driver and settings as run 1. Export archive 368649 bytes, SHA-256
+`c645ebff3f2eab1d38484c2986f683d2d5e27fa8775470a594e1af7691aa1db2`, verified; downloaded from the live session.
+48 files imported byte-identically; the three reports regenerate byte-identically.
+
+| check | result |
+|---|---|
+| CUDA library paths (automated) | link `/usr/local/cuda/compat`, run time `/usr/local/nvidia/lib64`; `ldd` OK |
+| `kvcachex` storage GPU tests | 10/10 |
+| Candle GPU tests / real-model GPU test | 7 passed, 1 ignored (opt-in) / 1 passed |
+| Candle CPU tests on the VM | 7 passed, 1 ignored |
+| max \|logit diff\| vs native CUDA | paged 3.1e-6 (mixed prefix/fork/interleave/eviction scenario), gather 2.4e-6; real checkpoint 1.2e-5 (4.2e-5 vs CPU native); greedy tokens identical everywhere; outputs identical in every benchmark rep |
+
+| tok/s, median of 5 (× native) | shared-prefix C=1 | shared-prefix C=4 | unique C=1 | unique C=4 |
+|---|---:|---:|---:|---:|
+| candle-native | 312.2 | 311.7 | 312.2 | 306.2 |
+| `kvcachex` (no reuse), paged | 408.2 (1.31×) | 402.8 (1.29×) | 405.7 (1.30×) | 401.2 (1.31×) |
+| `kvcachex-prefix`, paged | **416.3 (1.33×)** | **416.6 (1.34×)** | **406.6 (1.30×)** | **406.8 (1.33×)** |
+| `kvcachex-prefix`, gather (reused buffers) | 291.9 (0.93×) | 295.9 (0.95×) | 287.0 (0.91×) | 287.6 (0.92×) |
+
+Paged attention is faster than Candle's native cache in this setup, mostly because one kernel replaces Candle's
+unfused per-layer attention ops and K/V copies on a launch-bound 15M model; prefix reuse adds 0.2–3.4%. Buffer reuse
+alone left the gather path slower than native. Limits: one session on one T4, f32, batch size 1, wall-clock timing,
+untuned kernel; no claim about larger models, long contexts, batching or serving.
+
+**Checks (local, macOS, rustc 1.99.1)**
+| check | result |
+|---|---|
+| `cargo fmt --all -- --check`; `integrations/candle` fmt | pass |
+| `cargo clippy --offline --all-targets --all-features -- -D warnings` (compiles the CUDA storage) | pass |
+| `cargo test --workspace --release --offline --locked` | 65 passed, 0 failed, 0 ignored |
+| `cargo test -p kvcachex --release --offline --locked --features degenerate-hash` | 54 passed, 0 failed, 1 ignored |
+| `integrations/candle`: clippy `-D warnings`; tests; `--ignored` real model | pass; 7 passed, 1 ignored; 1 passed |
+| `kvx-paged-attention` clippy `-D warnings` with `--features standalone` | pass |
+| `integrations/candle --features cuda` | not buildable here (needs `nvcc`); compiled and tested only on the Kaggle T4 |
+
+**Not done:** a second GPU session (run-to-run spread); CUDA-event timing; a larger model or longer context; kernel
+tuning.
+
 # Candle reference integration (2026-11-16): CPU/f32 only
 
 KVCacheX now holds the K/V state of a real model running in a real inference runtime. That runtime is

@@ -1,6 +1,6 @@
 # Progress
 
-_Last updated: 2026-11-16 (Candle reference integration)_
+_Last updated: 2026-11-18 (paged attention built and measured on a Kaggle T4)_
 
 ## Done (milestone 1: core engine + measurement)
 - Environment: Apple M1 (4P+4E), 8 GB, macOS 15.5, Rust 1.99.1, Python 3.15 (no numpy), **no CUDA** → CPU-first (ADR-0003).
@@ -76,6 +76,39 @@ _Last updated: 2026-11-16 (Candle reference integration)_
 - Found: Candle 0.11.1 can't load the GQA `stories260K` `.bin` (its reader assumes n_kv_heads == n_heads).
 - CI: a `candle-integration` job (fmt, clippy, synthetic-weight tests, missing-model error). Hooks cover the crate.
 
+## In progress (Candle CUDA path, 2026-11-16 to 18) — built and GPU-checked, not committed
+- Built (ADR-0006 steps 1–3): `CudaKvStorage::on_stream` and device-side `write_range_device` / `gather_range_device`
+  in the library; a `KvTensors` CUDA implementation in `integrations/candle` (`src/cuda.rs`, feature `cuda`);
+  `tests/gpu.rs` in both crates; `kvx-candle --device cuda`; `scripts/make_kaggle_notebook.py` + `docs/kaggle.md`.
+- Feature split: `kvcachex/cuda` (standalone, unchanged) and `kvcachex/cuda-api` (for runtimes such as Candle that
+  choose cudarc's linking and CUDA version; cudarc panics on `dynamic-loading` + `dynamic-linking`).
+- **GPU evidence, run 1 (`results/candle-gpu/`):** one private Kaggle run (Tesla T4, driver 580.178.04 / CUDA 13.0) of
+  commit `3ad9f1e` + patch `395b15bf…`: the gather path **with new buffers allocated every step** (no reuse). Export archive SHA-256 `8e4241ac…1f91ee` verified;
+  raw files imported byte-identically, reports regenerated. Storage GPU 10/10; Candle GPU 3 + real model passed;
+  logits identical or within 4.29e-6 of Candle's native CUDA cache.
+- **Speed on the GPU: slower.** `kvcachex-prefix` −11.2% (C=1) / −9.9% (C=4) vs native on `shared-prefix`; 0.88–0.90×
+  on `unique`; despite 69–78% fewer prompt tokens computed. The +17.1% / +21.9% gains in that run are the VM's CPU.
+  An earlier draft of the docs wrongly reported +21.9% as a GPU result; corrected after reading the archive.
+- Run 1's build and first storage GPU run failed until `libcuda` paths were set by hand (`-lcuda` not found, then
+  `CUDA_ERROR_SYSTEM_DRIVER_MISMATCH`); the generator now sets them, and run 2 used that unchanged.
+- **Paged attention (ADR-0006 step 4), built 2026-11-16:** crate `integrations/candle/paged-attention`
+  (`kvx-paged-attention`): one NVRTC-compiled CUDA kernel reading K/V in place through the block table (causal,
+  GQA). The crate's only `unsafe` is the kernel launch (`unsafe_code = "deny"`, documented-unsafe lints); a safe
+  wrapper validates every index first. Every other crate keeps `forbid`. `kvcachex` gained only a read-only
+  `CudaKvStorage::device_buffer()`. `KvTensors::attend`; the CUDA engine defaults to paged attention, and
+  `--attention gather` keeps the (now buffer-reusing) gather path. New GPU tests: a mixed prefix/fork/interleave/eviction
+  scenario in both modes vs native, the kernel vs a CPU reference, and argument rejection.
+- **GPU evidence, run 2 (`results/candle-gpu-paged/`, 2026-11-18):** same T4 setup and settings; commit `3ad9f1e` +
+  patch `b47ce2f8…` + two in-session compile fixes (private `kv` field, missing trait import; first build exit 101),
+  code fingerprint `fecf5a21…` = this tree. Archive `c645ebff…` verified; 48 files imported byte-identically;
+  reports regenerate byte-identically. All GPU tests passed (storage 10/10, Candle GPU 7/0/1, real model 1/1).
+  Logits within 3.1e-6 of native; no longer bit-identical.
+- **Speed on the GPU, run 2:** paged attention **1.29–1.34× native** on all four configurations (prefix arm 1.30–1.34×,
+  no-reuse arm 1.29–1.31×). Gather with reused buffers: 0.91–0.95×. Most of the gain is the fused kernel replacing
+  Candle's unfused attention on a launch-bound 15M model, not prefix reuse (+0.2–3.4%). One session, one GPU.
+- Local checks pass (fmt, clippy `-D warnings` incl. all features and the kernel crate standalone, 65/0/0, 54/0/1,
+  Candle CPU 7/0/1 + real model 1/0/0). The Candle `cuda` feature compiles only where `nvcc` exists (Kaggle).
+
 ## Key measurements
 - Paged vs contiguous: 0.36–0.65× steps to drain; waste 24–65% → 0.3–3%.
 - Prefix caching on shared system prompts: 0.17× steps; prefill 492k → 72k tokens.
@@ -85,9 +118,10 @@ _Last updated: 2026-11-16 (Candle reference integration)_
 - Mutex scaling is negative (3–6 M ops/s on 1 thread across runs → about 0.9 M on 8); batching 11 ops/lock gives about 1.6× at 8 threads. See ADR-0004.
 
 ## Next steps (candidates, in priority order)
-1. GPU path for the Candle integration (ADR-0006 step 1–3): device-side write/gather on Candle's CUDA stream
-   (same cudarc 0.19.10), validated on the Colab T4 notebook (Kaggle P100 as fallback). Unverified: whether
-   candle-kernels 0.11.1 builds with Colab's CUDA 13.0 toolkit.
+1. Review and commit the Candle CUDA milestone (steps 1–4). Then: a second T4 session to measure run-to-run
+   spread, CUDA-event timing per kernel, and a larger model or longer context to see whether the paged kernel's
+   advantage holds once attention, not launches, dominates. Kernel tuning (several queries per block, split-K
+   over long contexts) only after that.
 2. Keep CI green on ubuntu-latest and macos-latest.
 3. Cascading invalidation of unreachable cached children, and measuring the cache-capacity gain.
 4. Eviction policy experiment: LRU vs. depth-aware/frequency-aware (only with a workload where LRU demonstrably loses).
@@ -96,4 +130,5 @@ _Last updated: 2026-11-16 (Candle reference integration)_
 
 ## Blockers
 - No GPU locally: GPU validation depends on Colab and the user's sign-in and uploads. Storage validated on one GPU model (T4) only.
-- No GPU *inference* path exists yet; the Candle integration is CPU-only.
+- Two GPU runs, one session each, on one GPU model (T4); no measurement of spread across sessions.
+- CI can't build the Candle `cuda` feature (no `nvcc`); only GPU runs exercise it.

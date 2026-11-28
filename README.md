@@ -25,11 +25,12 @@ What you get:
 | sequence lifecycle: create / append / mark_computed / fork (COW) / release | implemented, tested |
 | exact prefix cache, LRU eviction of cached free blocks | implemented, tested (incl. forced-collision mode) |
 | CPU tensor storage with checked writes | implemented, tested (integrity verified under random ops) |
-| CUDA device storage (`--features cuda`): device-resident KV, D2D copy-on-write | implemented; **validated on a Colab Tesla T4** (9/9 device tests, driver CUDA 13.0); see `results/gpu/` |
+| CUDA device storage (`--features cuda`): device-resident KV, D2D copy-on-write | implemented; **validated on a Colab Tesla T4** (9/9 device tests, driver CUDA 13.0); see `results/gpu/`. The 10th test (device-side write/gather) passed on a Kaggle T4 ([results/candle-gpu/](results/candle-gpu/README.md)) |
 | thread-safe wrapper (`Mutex`) | implemented, stress-tested; does **not** scale with threads |
 | contiguous baseline, scheduler simulator, benchmarks | implemented |
 | inference-runtime integration: Candle llama2.c model on KVCacheX K/V (`integrations/candle`) | **CPU/f32 reference integration**; output identical to Candle's native cache; benchmarked (`results/candle/`) |
-| GPU inference with KVCacheX K/V, paged-attention kernels | **not implemented**; planned in [ADR-0006](docs/adr/0006-candle-reference-integration.md) |
+| GPU inference with KVCacheX K/V (Candle CUDA path, `--features cuda`) | implemented; **correct on a Kaggle Tesla T4** (same tokens as Candle's CUDA cache). With paged attention (default), **1.30–1.34× Candle-native throughput** on a 15M model in one run ([results/candle-gpu-paged/](results/candle-gpu-paged/README.md)); the dense-gather path was 0.89–0.95× ([results/candle-gpu/](results/candle-gpu/README.md)) |
+| paged-attention kernel (reads K/V through the block table) | implemented for the Candle CUDA path (`integrations/candle/paged-attention`, f32, untuned; the integration's only `unsafe`, one reviewed kernel launch); see [ADR-0006](docs/adr/0006-candle-reference-integration.md) |
 | CPU offload, KV quantization, H2O/StreamingLLM policies | **not implemented** (out of scope or future work) |
 | MiniInfer integration | not started; integration point is `PagedKvCache` |
 
@@ -86,12 +87,13 @@ A hook that fails stops the commit or push and prints the command that failed. I
 the hook fails and says so instead of skipping. To bypass a hook once, use `git commit --no-verify` or
 `git push --no-verify`.
 
-## Running a real model: Candle integration (CPU reference)
+## Running a real model: Candle integration (CPU reference; optional CUDA path)
 
 [`integrations/candle`](integrations/candle/README.md) runs Candle 0.11.1's llama2.c model with the public
 TinyStories `stories15M` checkpoint (15M parameters, f32, CPU) with its attention K/V stored in KVCacheX
 blocks, and compares it against Candle's own KV cache. It is a separate Cargo workspace, so the default build
-stays dependency-free.
+stays dependency-free. An optional CUDA path (`--features cuda`, needs `nvcc` and an NVIDIA GPU) is described in
+the [integration README](integrations/candle/README.md) and [docs/kaggle.md](docs/kaggle.md); the numbers below are CPU results.
 
 ```bash
 ./scripts/fetch_tiny_models.sh        # ~61 MB, pinned revisions, SHA-256 verified

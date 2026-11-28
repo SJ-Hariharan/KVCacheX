@@ -1,0 +1,10 @@
+$ cargo test --locked --release --features cuda --no-run
+   Compiling kvcachex-candle v0.1.0 (/kaggle/working/kvcachex/integrations/candle)
+    Finished `release` profile [optimized + debuginfo] target(s) in 3.90s
+  Executable unittests src/lib.rs (target/release/deps/kvcachex_candle-508b182f1c647a9a)
+  Executable unittests src/bin/kvx-candle.rs (target/release/deps/kvx_candle-adc1efd713ebe474)
+  Executable tests/correctness.rs (target/release/deps/correctness-b4371af263f5fe47)
+  Executable tests/gpu.rs (target/release/deps/gpu-0be27c296ee29f3c)
+  Executable tests/real_model.rs (target/release/deps/real_model-0540d9a9b877fadc)
+
+[exit 0]

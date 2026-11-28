@@ -1,0 +1,16 @@
+$ cargo test --locked --release --features cuda --test gpu -- --test-threads=1 --nocapture
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.14s
+     Running tests/gpu.rs (target/release/deps/gpu-2e279393a98216d7)
+
+running 4 tests
+test gpu_interleaving_with_eviction_matches_native ... ok
+test gpu_paged_matches_gpu_native_and_cpu_reference ... cuda kvcachex vs cuda native: max |logit diff| = 0e0 (exact: true)
+cuda kvcachex vs cpu native: max |logit diff| = 4.2915344e-6
+ok
+test gpu_prefix_hits_full_hits_and_fork_match_native ... ok
+test gpu_stories15m_matches_native_and_cpu ... ignored, needs downloaded model files; run with --ignored
+
+test result: ok. 3 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 12.36s
+
+
+[exit 0]

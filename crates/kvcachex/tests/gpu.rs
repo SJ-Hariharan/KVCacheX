@@ -14,6 +14,7 @@ use kvcachex::{
     Residency, StorageError,
 };
 use proptest::prelude::*;
+use std::sync::Arc;
 
 fn ordinal() -> usize {
     std::env::var("KVX_CUDA_DEVICE")
@@ -340,4 +341,75 @@ proptest! {
             PagedKvCache::with_storage(cfg, storage(g, cfg.block_size, cfg.num_blocks)).unwrap()
         });
     }
+}
+
+#[test]
+fn device_side_write_and_gather_match_host_path() {
+    // K/V written from device buffers and gathered into device buffers (no PCIe) must equal what
+    // the host-side API stores and reads, across block boundaries and after a COW fork.
+    require_gpu();
+    let g = tiny();
+    let cfg = CacheConfig {
+        block_size: 4,
+        num_blocks: 16,
+        enable_prefix_caching: false,
+    };
+    let ctx = cudarc::driver::CudaContext::new(ordinal()).unwrap();
+    let stream = ctx.new_stream().unwrap();
+    let st = CudaKvStorage::on_stream(stream.clone(), &g, 4, 16).unwrap();
+    assert!(Arc::ptr_eq(st.stream(), &stream));
+    let mut c = PagedKvCache::with_storage(cfg, st).unwrap();
+    let w = c.storage().token_width();
+    let prompt: Vec<u32> = (0..10).collect();
+    let a = c.create_sequence(0, &prompt).unwrap();
+    for layer in 0..g.num_layers {
+        let k: Vec<f32> = (0..10 * w).map(|i| (layer as usize * 1000 + i) as f32).collect();
+        let v: Vec<f32> = k.iter().map(|x| -x - 0.5).collect();
+        let (kd, vd) = (stream.clone_htod(&k).unwrap(), stream.clone_htod(&v).unwrap());
+        // Two device writes: positions 0..3 and 3..10 (crosses blocks 0/1/2).
+        c.write_range_device(a.seq, 0, layer, &kd.slice(0..3 * w), &vd.slice(0..3 * w))
+            .unwrap();
+        c.write_range_device(a.seq, 3, layer, &kd.slice(3 * w..), &vd.slice(3 * w..))
+            .unwrap();
+        // Gather an unaligned window on the device, then download it once to check.
+        let mut ko = stream.alloc_zeros::<f32>(7 * w).unwrap();
+        let mut vo = stream.alloc_zeros::<f32>(7 * w).unwrap();
+        c.gather_range_device(a.seq, 2, layer, &mut ko.as_view_mut(), &mut vo.as_view_mut())
+            .unwrap();
+        assert_eq!(stream.clone_dtoh(&ko).unwrap(), k[2 * w..9 * w]);
+        assert_eq!(stream.clone_dtoh(&vo).unwrap(), v[2 * w..9 * w]);
+        // The host API sees the same values.
+        let (mut kh, mut vh) = (vec![0.0; 10 * w], vec![0.0; 10 * w]);
+        c.read_range_into(a.seq, 0, layer, &mut kh, &mut vh).unwrap();
+        assert_eq!(kh, k);
+        assert_eq!(vh, v);
+    }
+    c.mark_computed(a.seq, 10).unwrap();
+    // Fork, then append to the child: the shared partial block is copied device-to-device.
+    let b = c.fork(a.seq).unwrap();
+    c.append_tokens(b, &[99]).unwrap();
+    let mut ko = stream.alloc_zeros::<f32>(10 * w).unwrap();
+    let mut vo = stream.alloc_zeros::<f32>(10 * w).unwrap();
+    c.gather_range_device(b, 0, 1, &mut ko.as_view_mut(), &mut vo.as_view_mut())
+        .unwrap();
+    let k1: Vec<f32> = (0..10 * w).map(|i| (1000 + i) as f32).collect();
+    assert_eq!(stream.clone_dtoh(&ko).unwrap(), k1);
+    // Shape and range errors are reported, not panics, and do not poison.
+    let mut bad = stream.alloc_zeros::<f32>(3).unwrap();
+    let mut bad2 = stream.alloc_zeros::<f32>(3).unwrap();
+    assert!(c
+        .gather_range_device(a.seq, 0, 0, &mut bad.as_view_mut(), &mut bad2.as_view_mut())
+        .is_err());
+    let mut big = stream.alloc_zeros::<f32>(11 * w).unwrap();
+    let mut big2 = stream.alloc_zeros::<f32>(11 * w).unwrap();
+    assert!(c
+        .gather_range_device(a.seq, 0, 0, &mut big.as_view_mut(), &mut big2.as_view_mut())
+        .is_err());
+    let one = stream.alloc_zeros::<f32>(w).unwrap();
+    assert!(c
+        .write_range_device(a.seq, 0, 0, &one.slice(..), &one.slice(..))
+        .is_err()); // already computed
+    assert!(c.poison().is_none());
+    c.synchronize().unwrap();
+    c.manager().check_invariants().unwrap();
 }

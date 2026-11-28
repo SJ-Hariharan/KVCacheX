@@ -1,0 +1,444 @@
+$ cargo test --locked -p kvcachex --release --features cuda --test gpu -- --test-threads=1
+    Updating crates.io index
+ Downloading crates ...
+  Downloaded bit-set v0.11.1
+  Downloaded borsh-derive v1.8.1
+  Downloaded cfg_aliases v0.2.2
+  Downloaded wait-timeout v0.2.1
+  Downloaded borsh v1.8.1
+  Downloaded errno v0.3.14
+  Downloaded quick-error v1.2.3
+  Downloaded unarray v0.1.4
+  Downloaded core_detect v1.0.0
+  Downloaded cpufeatures v0.3.1
+  Downloaded rand_xorshift v0.5.0
+  Downloaded proc-macro-crate v3.5.0
+  Downloaded rand_core v0.10.1
+  Downloaded rusty-fork v0.3.1
+  Downloaded toml_datetime v1.1.3+spec-1.1.0
+  Downloaded chacha20 v0.10.2
+  Downloaded toml_parser v1.1.5+spec-1.1.0
+  Downloaded bit-vec v0.10.2
+  Downloaded bytes v1.12.1
+  Downloaded toml_edit v0.25.19+spec-1.1.0
+  Downloaded rand v0.10.3
+  Downloaded winnow v1.0.5
+  Downloaded proptest v1.12.0
+   Compiling cfg-if v1.0.5
+   Compiling libc v0.2.191
+   Compiling rand_core v0.10.1
+   Compiling getrandom v0.4.3
+   Compiling rustix v1.1.6
+   Compiling autocfg v1.5.1
+   Compiling linux-raw-sys v0.12.1
+   Compiling bitflags v2.13.2
+   Compiling num-traits v0.2.19
+   Compiling fastrand v2.5.0
+   Compiling cudarc v0.19.10
+   Compiling once_cell v1.21.4
+   Compiling libloading v0.9.1
+   Compiling cpufeatures v0.3.1
+   Compiling quick-error v1.2.3
+   Compiling fnv v1.0.7
+   Compiling bit-vec v0.10.2
+   Compiling bit-set v0.11.1
+   Compiling chacha20 v0.10.2
+   Compiling wait-timeout v0.2.1
+   Compiling rand v0.10.3
+   Compiling rand_xorshift v0.5.0
+   Compiling core_detect v1.0.0
+   Compiling tempfile v3.27.0
+   Compiling regex-syntax v0.8.11
+   Compiling rusty-fork v0.3.1
+   Compiling unarray v0.1.4
+   Compiling kvcachex v0.1.0 (/kaggle/working/kvcachex/crates/kvcachex)
+   Compiling proptest v1.12.0
+    Finished `release` profile [optimized + debuginfo] target(s) in 23.49s
+     Running tests/gpu.rs (target/release/deps/gpu-459d9a3192b98219)
+
+running 10 tests
+test copy_block_device_to_device_both_directions ... FAILED
+test device_is_visible_and_reported ... FAILED
+test device_memory_is_returned_on_drop ... FAILED
+test device_side_write_and_gather_match_host_path ... FAILED
+test invalid_arguments_are_errors_not_panics ... FAILED
+test oversized_allocation_fails_cleanly_and_context_survives ... FAILED
+test paged_cache_cow_on_device ... FAILED
+test random_ops_on_device_match_model ... FAILED
+test storage_is_device_resident ... FAILED
+test write_read_integrity_every_slot ... FAILED
+
+failures:
+
+---- copy_block_device_to_device_both_directions stdout ----
+
+thread 'copy_block_device_to_device_both_directions' (4227) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- device_is_visible_and_reported stdout ----
+
+thread 'device_is_visible_and_reported' (4229) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+---- device_memory_is_returned_on_drop stdout ----
+
+thread 'device_memory_is_returned_on_drop' (4230) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+---- device_side_write_and_gather_match_host_path stdout ----
+
+thread 'device_side_write_and_gather_match_host_path' (4231) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+---- invalid_arguments_are_errors_not_panics stdout ----
+
+thread 'invalid_arguments_are_errors_not_panics' (4232) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+---- oversized_allocation_fails_cleanly_and_context_survives stdout ----
+
+thread 'oversized_allocation_fails_cleanly_and_context_survives' (4233) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+---- paged_cache_cow_on_device stdout ----
+
+thread 'paged_cache_cow_on_device' (4234) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+---- random_ops_on_device_match_model stdout ----
+proptest: FileFailurePersistence::SourceParallel set, but failed to find lib.rs or main.rs
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+proptest: Aborting shrinking after the PROPTEST_MAX_SHRINK_ITERS environment variable or ProptestConfig.max_shrink_iters iterations (set 96 to a large(r) value to shrink more; current configuration: 96 iterations)
+
+thread 'random_ops_on_device_match_model' (4235) panicked at crates/kvcachex/tests/gpu.rs:334:1:
+Test failed: GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU..
+minimal failing input: ops = [
+    Append {
+        who: 5964226826448888008,
+        n: 3,
+    },
+]
+	successes: 0
+	local rejects: 0
+	global rejects: 0
+
+
+---- storage_is_device_resident stdout ----
+
+thread 'storage_is_device_resident' (4236) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+---- write_read_integrity_every_slot stdout ----
+
+thread 'write_read_integrity_every_slot' (4237) panicked at crates/kvcachex/tests/gpu.rs:28:9:
+GPU tests were requested (--features cuda) but no usable CUDA device 0 is available: storage device unavailable: CUDA driver error: DriverError(CUDA_ERROR_SYSTEM_DRIVER_MISMATCH, "system has unsupported display driver / cuda driver combination"). On Colab select Runtime > Change runtime type > GPU.
+
+
+failures:
+    copy_block_device_to_device_both_directions
+    device_is_visible_and_reported
+    device_memory_is_returned_on_drop
+    device_side_write_and_gather_match_host_path
+    invalid_arguments_are_errors_not_panics
+    oversized_allocation_fails_cleanly_and_context_survives
+    paged_cache_cow_on_device
+    random_ops_on_device_match_model
+    storage_is_device_resident
+    write_read_integrity_every_slot
+
+test result: FAILED. 0 passed; 10 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
+
+error: test failed, to rerun pass `-p kvcachex --test gpu`
+
+[exit 101]

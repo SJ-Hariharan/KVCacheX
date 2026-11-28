@@ -25,7 +25,7 @@
 //!   `dst` are unspecified afterwards (they are never read before being written).
 
 mod cpu;
-#[cfg(feature = "cuda")]
+#[cfg(feature = "cuda-api")]
 pub mod cuda;
 
 use std::fmt;
@@ -491,6 +491,86 @@ impl<S: KvStorage> PagedKvCache<S> {
         self.check_poison()?;
         let r = self.storage.synchronize();
         self.storage_result(r)
+    }
+}
+
+#[cfg(feature = "cuda-api")]
+impl PagedKvCache<cuda::CudaKvStorage> {
+    /// Device-to-device version of [`PagedKvCache::write_range`]: K/V for positions
+    /// `start..start + n` of one layer come from device buffers (`n = k.len() / token_width`).
+    /// Copies are queued on the storage's stream; nothing crosses PCIe.
+    pub fn write_range_device(
+        &mut self,
+        seq: SeqId,
+        start: usize,
+        layer: u32,
+        k: &cudarc::driver::CudaView<'_, f32>,
+        v: &cudarc::driver::CudaView<'_, f32>,
+    ) -> Result<(), CacheError> {
+        self.check_poison()?;
+        let w = self.storage.token_width();
+        if w == 0 || k.is_empty() || !k.len().is_multiple_of(w) || v.len() != k.len() {
+            let r = Err(StorageError::ShapeMismatch {
+                what: "k/v device buffers",
+                expected: w,
+                got: k.len(),
+            });
+            return self.storage_result(r);
+        }
+        let n = k.len() / w;
+        self.manager.writable_slot(seq, start)?;
+        self.manager.writable_slot(seq, start + n - 1)?;
+        let bs = self.manager.config().block_size as usize;
+        let mut pos = start;
+        while pos < start + n {
+            let (block, slot) = self.manager.writable_slot(seq, pos)?;
+            let run = (bs - slot as usize).min(start + n - pos);
+            let (a, b) = ((pos - start) * w, (pos - start + run) * w);
+            let (ks, vs) = (k.slice(a..b), v.slice(a..b));
+            let r = self.storage.write_slots_from_device(block, slot, layer, &ks, &vs);
+            self.storage_result(r)?;
+            pos += run;
+        }
+        Ok(())
+    }
+
+    /// Device-to-device version of [`PagedKvCache::read_range_into`]: gathers K/V of positions
+    /// `start..start + n` of one layer, in position order, into device buffers. Copies are
+    /// queued on the storage's stream (one per block run); nothing crosses PCIe.
+    pub fn gather_range_device(
+        &mut self,
+        seq: SeqId,
+        start: usize,
+        layer: u32,
+        k_out: &mut cudarc::driver::CudaViewMut<'_, f32>,
+        v_out: &mut cudarc::driver::CudaViewMut<'_, f32>,
+    ) -> Result<(), CacheError> {
+        self.check_poison()?;
+        let w = self.storage.token_width();
+        if w == 0 || k_out.is_empty() || !k_out.len().is_multiple_of(w) || v_out.len() != k_out.len() {
+            return Err(CacheError::Storage(StorageError::ShapeMismatch {
+                what: "k/v device buffers",
+                expected: w,
+                got: k_out.len(),
+            }));
+        }
+        let n = k_out.len() / w;
+        self.manager.slot(seq, start + n - 1)?;
+        let bs = self.manager.config().block_size as usize;
+        let mut pos = start;
+        while pos < start + n {
+            let (block, slot) = self.manager.slot(seq, pos)?;
+            let run = (bs - slot as usize).min(start + n - pos);
+            let (a, b) = ((pos - start) * w, (pos - start + run) * w);
+            let mut ks = k_out.slice_mut(a..b);
+            let mut vs = v_out.slice_mut(a..b);
+            let r = self
+                .storage
+                .read_slots_to_device(block, slot, layer, &mut ks, &mut vs);
+            self.storage_result(r)?;
+            pos += run;
+        }
+        Ok(())
     }
 }
 

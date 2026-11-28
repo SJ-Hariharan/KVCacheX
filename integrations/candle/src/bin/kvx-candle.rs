@@ -9,11 +9,11 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use candle_core::Result;
+use candle_core::{Device, Result};
 use candle_nn::VarBuilder;
 use candle_transformers::models::llama2_c::Config;
 use kvcachex::CacheConfig;
-use kvcachex_candle::weights::load_checkpoint;
+use kvcachex_candle::weights::load_checkpoint_on;
 use kvcachex_candle::{argmax, Engine, KvxEngine, NativeEngine, Tokenizer};
 use peak_alloc::PeakAlloc;
 
@@ -62,10 +62,58 @@ const USAGE: &str = "usage:
   kvx-candle generate [--engine candle-native|kvcachex|kvcachex-prefix] [--prompt TEXT] [--steps N]
   kvx-candle bench [--workload shared-prefix|unique] [--requests N] [--concurrency C] [--gen N]
                    [--warmup N] [--reps N] [--block-size N] [--json PATH]
-common: [--model PATH] [--tokenizer PATH]  (defaults: models/stories15M.bin, models/tokenizer.bin)";
+common: [--model PATH] [--tokenizer PATH] [--device cpu|cuda] [--attention paged|gather]\n        (defaults: models/stories15M.bin, models/tokenizer.bin, cpu; cuda needs --features cuda;\n        --attention picks how KVCacheX's CUDA engine reads K/V: in place through the block table\n        (paged, default) or gathered into a dense buffer (gather); the CPU engine always gathers)";
+
+/// `--attention`: `true` for paged attention (the default), `false` for gather + dense attention.
+fn parse_attention(args: &Args) -> std::result::Result<bool, String> {
+    match args.str("attention", "paged").as_str() {
+        "paged" => Ok(true),
+        "gather" => Ok(false),
+        other => Err(format!("unknown --attention {other} (paged|gather)")),
+    }
+}
 
 fn err<E: std::fmt::Display>(e: E) -> String {
     e.to_string()
+}
+
+fn parse_device(args: &Args) -> std::result::Result<Device, String> {
+    match args.str("device", "cpu").as_str() {
+        "cpu" => Ok(Device::Cpu),
+        #[cfg(feature = "cuda")]
+        "cuda" => Device::new_cuda(0).map_err(|e| format!("CUDA device 0 is not usable: {e}")),
+        #[cfg(not(feature = "cuda"))]
+        "cuda" => Err("this binary was built without --features cuda".into()),
+        other => Err(format!("unknown device {other}")),
+    }
+}
+
+/// Device description for the JSON record.
+fn device_json(dev: &Device) -> String {
+    match dev {
+        Device::Cpu => "{\"kind\": \"cpu\"}".into(),
+        #[cfg(feature = "cuda")]
+        Device::Cuda(_) => {
+            let (name, (ma, mi)) = kvcachex_candle::cuda::device_name(dev).unwrap_or(("?".into(), (0, 0)));
+            let total = kvcachex_candle::cuda::device_memory(dev).map_or(0, |(_, t)| t);
+            format!(
+                "{{\"kind\": \"cuda\", \"name\": {}, \"compute_capability\": \"{ma}.{mi}\", \"total_mem_bytes\": {total}}}",
+                js(&name)
+            )
+        }
+        #[allow(unreachable_patterns)]
+        _ => "{\"kind\": \"other\"}".into(),
+    }
+}
+
+/// Driver-reported device memory in use (CUDA only).
+fn device_used(dev: &Device) -> Option<usize> {
+    #[cfg(feature = "cuda")]
+    if dev.is_cuda() {
+        return kvcachex_candle::cuda::device_memory(dev).ok().map(|(u, _)| u);
+    }
+    let _ = dev;
+    None
 }
 
 fn load(args: &Args) -> std::result::Result<(Config, VarBuilder<'static>, Tokenizer, PathBuf), String> {
@@ -85,7 +133,8 @@ fn load(args: &Args) -> std::result::Result<(Config, VarBuilder<'static>, Tokeni
             tok.display()
         ));
     }
-    let (cfg, vb) = load_checkpoint(&model).map_err(err)?;
+    let dev = parse_device(args)?;
+    let (cfg, vb) = load_checkpoint_on(&model, &dev).map_err(err)?;
     let tokenizer =
         Tokenizer::from_reader(&mut std::fs::File::open(&tok).map_err(err)?, cfg.vocab_size).map_err(err)?;
     Ok((cfg, vb, tokenizer, model))
@@ -97,6 +146,7 @@ fn make_engine(
     cfg: &Config,
     blocks: u32,
     bs: u32,
+    paged: bool,
 ) -> Result<Box<dyn Engine>> {
     Ok(match arm {
         "candle-native" => Box::new(NativeEngine::new(vb.clone(), cfg.clone())?),
@@ -106,10 +156,52 @@ fn make_engine(
                 num_blocks: blocks,
                 enable_prefix_caching: arm == "kvcachex-prefix",
             };
-            Box::new(KvxEngine::new(vb.clone(), cfg.clone(), kv)?)
+            kvx_engine(vb, cfg, kv, paged)?
         }
         _ => return Err(candle_core::Error::Msg(format!("unknown engine {arm}"))),
     })
+}
+
+/// A KVCacheX engine on the device of `vb`: host storage on the CPU, device storage on CUDA.
+fn kvx_engine(
+    vb: &VarBuilder<'static>,
+    cfg: &Config,
+    kv: CacheConfig,
+    paged: bool,
+) -> Result<Box<dyn Engine>> {
+    #[cfg(feature = "cuda")]
+    if vb.device().is_cuda() {
+        let mut e = KvxEngine::new_cuda(vb.clone(), cfg.clone(), kv)?;
+        e.set_paged_attention(paged);
+        return Ok(Box::new(e));
+    }
+    let _ = paged; // the CPU engine always gathers
+    Ok(Box::new(KvxEngine::new(vb.clone(), cfg.clone(), kv)?))
+}
+
+/// Untimed run that returns the KVCacheX counters (cache metadata; same on every device).
+fn counters_run(
+    vb: &VarBuilder<'static>,
+    cfg: &Config,
+    kv: CacheConfig,
+    prompts: &[Vec<u32>],
+    conc: usize,
+    gen: usize,
+    paged: bool,
+) -> std::result::Result<kvcachex::CacheStats, String> {
+    #[cfg(feature = "cuda")]
+    if vb.device().is_cuda() {
+        let mut e = KvxEngine::new_cuda(vb.clone(), cfg.clone(), kv).map_err(err)?;
+        e.set_paged_attention(paged);
+        run(&mut e, prompts, conc, gen).map_err(err)?;
+        e.cache().manager().check_invariants()?;
+        return Ok(e.stats());
+    }
+    let _ = paged;
+    let mut e = KvxEngine::new(vb.clone(), cfg.clone(), kv).map_err(err)?;
+    run(&mut e, prompts, conc, gen).map_err(err)?;
+    e.cache().manager().check_invariants()?;
+    Ok(e.stats())
 }
 
 fn generate(args: &Args) -> std::result::Result<(), String> {
@@ -124,7 +216,7 @@ fn generate(args: &Args) -> std::result::Result<(), String> {
         ));
     }
     let blocks = (cfg.seq_len as u32).div_ceil(16) + 1;
-    let mut e = make_engine(&arm, &vb, &cfg, blocks, 16).map_err(err)?;
+    let mut e = make_engine(&arm, &vb, &cfg, blocks, 16, parse_attention(args)?).map_err(err)?;
     let t0 = Instant::now();
     let (mut logits, _) = e.prefill(0, &prompt).map_err(err)?;
     let ttft = t0.elapsed();
@@ -194,6 +286,8 @@ struct RunResult {
     peak_kv_in_use: usize,
     kv_allocated: usize,
     peak_heap_growth: usize,
+    /// CUDA only: peak driver-reported device memory above the pre-run level, sampled per step.
+    peak_device_growth: Option<usize>,
 }
 
 /// Closed-loop run: all requests arrive at t=0; up to `conc` are in flight; each step decodes
@@ -210,6 +304,8 @@ fn run(e: &mut dyn Engine, prompts: &[Vec<u32>], conc: usize, gen: usize) -> Res
         ..RunResult::default()
     };
     let base = HEAP.current_usage();
+    let dev_base = device_used(e.device());
+    let mut dev_peak = dev_base;
     HEAP.reset_peak_usage();
     let mut pending: VecDeque<usize> = (0..prompts.len()).collect();
     let mut live: Vec<Live> = Vec::new();
@@ -250,8 +346,12 @@ fn run(e: &mut dyn Engine, prompts: &[Vec<u32>], conc: usize, gen: usize) -> Res
             i += 1;
         }
         r.peak_kv_in_use = r.peak_kv_in_use.max(e.kv_bytes_in_use());
+        if let (Some(p), Some(u)) = (dev_peak, device_used(e.device())) {
+            dev_peak = Some(p.max(u));
+        }
     }
     r.wall = t0.elapsed();
+    r.peak_device_growth = dev_peak.zip(dev_base).map(|(p, b)| p.saturating_sub(b));
     // Candle's native cache allocates on demand (its peak allocation is its peak use);
     // KVCacheX preallocates its whole block pool.
     r.kv_allocated = e.kv_bytes_allocated().max(r.peak_kv_in_use);
@@ -296,6 +396,13 @@ fn bench(args: &Args) -> std::result::Result<(), String> {
     let warmup = args.num("warmup", 1)?;
     let reps = args.num("reps", 5)?.max(1);
     let bs = args.num("block-size", 16)? as u32;
+    let paged = parse_attention(args)?;
+    // What KVCacheX's engine actually ran: paged attention exists only on CUDA.
+    let attention = if paged && vb.device().is_cuda() {
+        "paged"
+    } else {
+        "gather"
+    };
     let prompts = trace(&workload, n, &tok)?;
     let max_prompt = prompts.iter().map(Vec::len).max().unwrap_or(0);
     if max_prompt + gen > cfg.seq_len {
@@ -310,7 +417,8 @@ fn bench(args: &Args) -> std::result::Result<(), String> {
 
     eprintln!(
         "bench: {workload}, {n} requests (prompt {}..{} tokens), gen {gen}, concurrency {conc}, \
-         {warmup} warmup + {reps} reps per arm, interleaved; KVCacheX {blocks} blocks x {bs} tokens",
+         {warmup} warmup + {reps} reps per arm, interleaved; KVCacheX {blocks} blocks x {bs} tokens, \
+         {attention} attention",
         prompts.iter().map(Vec::len).min().unwrap_or(0),
         max_prompt
     );
@@ -319,7 +427,7 @@ fn bench(args: &Args) -> std::result::Result<(), String> {
         // Rotate the arm order every repetition so no arm always runs first.
         for k in 0..ARMS.len() {
             let arm = ARMS[(rep + k) % ARMS.len()];
-            let mut e = make_engine(arm, &vb, &cfg, blocks, bs).map_err(err)?;
+            let mut e = make_engine(arm, &vb, &cfg, blocks, bs, paged).map_err(err)?;
             let r = run(e.as_mut(), &prompts, conc, gen).map_err(err)?;
             drop(e);
             if rep >= warmup {
@@ -342,10 +450,7 @@ fn bench(args: &Args) -> std::result::Result<(), String> {
             num_blocks: blocks,
             enable_prefix_caching: arm == "kvcachex-prefix",
         };
-        let mut e = KvxEngine::new(vb.clone(), cfg.clone(), kv).map_err(err)?;
-        run(&mut e, &prompts, conc, gen).map_err(err)?;
-        e.cache().manager().check_invariants()?;
-        counters.push((arm, e.stats()));
+        counters.push((arm, counters_run(&vb, &cfg, kv, &prompts, conc, gen, paged)?));
     }
 
     // Correctness: every arm's greedy outputs vs the native arm's, per repetition.
@@ -388,6 +493,10 @@ fn bench(args: &Args) -> std::result::Result<(), String> {
             ("peak_kv_in_use_bytes", m(&|r| r.peak_kv_in_use as f64)),
             ("kv_allocated_bytes", m(&|r| r.kv_allocated as f64)),
             ("peak_rust_heap_growth_bytes", m(&|r| r.peak_heap_growth as f64)),
+            (
+                "peak_device_mem_growth_bytes",
+                m(&|r| r.peak_device_growth.map_or(f64::NAN, |b| b as f64)),
+            ),
         ]
     };
     eprintln!("\nmedian over {reps} reps:");
@@ -416,7 +525,7 @@ fn bench(args: &Args) -> std::result::Result<(), String> {
     if let Some(path) = args.get("json") {
         let mut o = String::from("{\n");
         o += "  \"schema\": \"kvx-candle-bench/1\",\n";
-        o += "  \"method\": \"CPU reference integration. Closed-loop interleaved workload in one process: all requests arrive at t=0, up to `concurrency` are in flight, and each step runs one model forward per in-flight request (batch size 1, round-robin). Not batched execution and not an inference server. throughput_tok_s = generated tokens / wall time of this workload. ttft_queue_incl = time from t=0 to a request's first token, including waiting behind earlier prompts; prefill_latency = duration of that request's own prefill forward. peak_rust_heap_growth = peak Rust heap bytes above the pre-run level (global allocator), not process RSS. KV bytes: native = sum of Candle cache tensors; KVCacheX = whole blocks in use (16-token granularity) and its preallocated pool.\",\n";
+        o += "  \"method\": \"Reference integration (device: see model.device). Closed-loop interleaved workload in one process: all requests arrive at t=0, up to `concurrency` are in flight, and each step runs one model forward per in-flight request (batch size 1, round-robin). Not batched execution and not an inference server. throughput_tok_s = generated tokens / wall time of this workload. ttft_queue_incl = time from t=0 to a request's first token, including waiting behind earlier prompts; prefill_latency = duration of that request's own prefill forward. peak_rust_heap_growth = peak Rust heap bytes above the pre-run level (global allocator), not process RSS. KV bytes: native = sum of Candle cache tensors; KVCacheX = whole blocks in use (16-token granularity) and its preallocated pool. peak_device_mem_growth (CUDA only) = driver-reported device memory in use (cuMemGetInfo, includes Candle activations and allocator pools) sampled after each step, minus the pre-run level.\",\n";
         o += &format!(
             "  \"environment\": {{\"os\": {}, \"arch\": {}, \"available_parallelism\": {}, \"hardware\": {}, \"rustc\": {}, \"rayon_num_threads\": {}}},\n",
             js(std::env::consts::OS),
@@ -427,12 +536,13 @@ fn bench(args: &Args) -> std::result::Result<(), String> {
             std::env::var("RAYON_NUM_THREADS").map_or("null".into(), |s| js(&s)),
         );
         o += &format!(
-            "  \"model\": {{\"file\": {}, \"dim\": {}, \"n_layers\": {}, \"n_heads\": {}, \"n_kv_heads\": {}, \"vocab\": {}, \"context\": {}, \"dtype\": \"f32\", \"device\": \"cpu\", \"runtime\": \"candle 0.11.1\"}},\n",
+            "  \"model\": {{\"file\": {}, \"dim\": {}, \"n_layers\": {}, \"n_heads\": {}, \"n_kv_heads\": {}, \"vocab\": {}, \"context\": {}, \"dtype\": \"f32\", \"device\": {}, \"runtime\": \"candle 0.11.1\"}},\n",
             js(&model_path.file_name().unwrap_or_default().to_string_lossy()),
-            cfg.dim, cfg.n_layers, cfg.n_heads, cfg.n_kv_heads, cfg.vocab_size, cfg.seq_len
+            cfg.dim, cfg.n_layers, cfg.n_heads, cfg.n_kv_heads, cfg.vocab_size, cfg.seq_len,
+            device_json(vb.device())
         );
         o += &format!(
-            "  \"config\": {{\"workload\": {}, \"requests\": {n}, \"concurrency\": {conc}, \"gen_tokens\": {gen}, \"warmup\": {warmup}, \"reps\": {reps}, \"block_size\": {bs}, \"kv_blocks\": {blocks}, \"prompt_tokens\": [{}], \"decoding\": \"greedy\", \"batch_per_forward\": 1}},\n",
+            "  \"config\": {{\"workload\": {}, \"requests\": {n}, \"concurrency\": {conc}, \"gen_tokens\": {gen}, \"warmup\": {warmup}, \"reps\": {reps}, \"block_size\": {bs}, \"kv_blocks\": {blocks}, \"kvcachex_attention\": \"{attention}\", \"prompt_tokens\": [{}], \"decoding\": \"greedy\", \"batch_per_forward\": 1}},\n",
             js(&workload),
             prompts.iter().map(|p| p.len().to_string()).collect::<Vec<_>>().join(",")
         );
@@ -471,7 +581,7 @@ fn bench(args: &Args) -> std::result::Result<(), String> {
             .iter()
             .map(|(arm, rep, r)| {
                 format!(
-                    "    {{\"arm\": {}, \"rep\": {rep}, \"wall_ms\": {}, \"ttft_queue_incl_ms\": {}, \"prefill_latency_ms\": {}, \"itl_ms\": {}, \"computed_prompt_tokens\": {}, \"cached_prompt_tokens\": {}, \"peak_kv_in_use_bytes\": {}, \"kv_allocated_bytes\": {}, \"peak_rust_heap_growth_bytes\": {}}}",
+                    "    {{\"arm\": {}, \"rep\": {rep}, \"wall_ms\": {}, \"ttft_queue_incl_ms\": {}, \"prefill_latency_ms\": {}, \"itl_ms\": {}, \"computed_prompt_tokens\": {}, \"cached_prompt_tokens\": {}, \"peak_kv_in_use_bytes\": {}, \"kv_allocated_bytes\": {}, \"peak_rust_heap_growth_bytes\": {}, \"peak_device_mem_growth_bytes\": {}}}",
                     js(arm),
                     jf(r.wall.as_secs_f64() * 1e3),
                     jarr(&r.ttft),
@@ -481,7 +591,8 @@ fn bench(args: &Args) -> std::result::Result<(), String> {
                     r.cached_prompt_tokens,
                     r.peak_kv_in_use,
                     r.kv_allocated,
-                    r.peak_heap_growth
+                    r.peak_heap_growth,
+                    r.peak_device_growth.map_or("null".into(), |b| b.to_string())
                 )
             })
             .collect();

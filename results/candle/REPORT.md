@@ -76,7 +76,7 @@ Relative to `candle-native`: throughput ×0.89 (`kvcachex` without prefix cache 
 * **Noise floor:** on `unique` the two KVCacheX arms do identical work (0 prefix hits) yet their median throughput differs by up to 13%. Throughput differences smaller than that are not meaningful here.
 * **shared-prefix, C=1:** prefix reuse cut prompt tokens computed 1388 → 428 and prefill p50 34.0 → 15.5 ms; peak KV in use 1.78 (native) vs 1.90 MiB. Throughput 193 (native) / 181 (kvcachex) / 205 (kvcachex-prefix) tok/s.
 * **shared-prefix, C=4:** prefix reuse cut prompt tokens computed 1388 → 300 and prefill p50 42.4 → 17.3 ms; peak KV in use 7.05 (native) vs 5.06 MiB. Throughput 160 (native) / 150 (kvcachex) / 148 (kvcachex-prefix) tok/s.
-* Without reuse, KVCacheX was between 0.85× and 1.03× native throughput: slower on 3 of 4 configurations (it adds a block-table gather on every step), by amounts comparable to the noise floor.
+* Without reuse, KVCacheX was between 0.85× and 1.03× native throughput: slower on 3 of 4 configurations (it adds a block-table gather on every step), by up to 15%, more than the 13% noise floor.
 * Every arm produced exactly the native cache's greedy tokens in every timed repetition: yes.
 
 ## Caveats
