@@ -79,8 +79,10 @@ lines = [
     "* *KV peak / alloc*: K/V bytes held for live requests at peak, and bytes allocated "
     "(KVCacheX preallocates its whole block pool; Candle allocates on demand);",
     "* *Rust heap peak*: peak Rust heap growth during the run (global allocator), **not process RSS**"
-    + ("; *device mem peak*: driver-reported GPU memory in use (cuMemGetInfo, sampled once per step, includes "
-       "Candle activations and allocator pools) above the pre-run level." if CUDA else "."),
+    + ("; *Rust heap peak* is host memory only. No per-arm device-memory figure is shown: the old "
+       "`peak_device_mem_growth` column read 0.0 MiB for every arm (pool and allocator caches exist before the "
+       "baseline sample) and was removed; schema-2 files carry `device_wide_used_max_bytes`, a device-wide "
+       "cuMemGetInfo sample that is context only." if CUDA else "."),
     "",
     f"Hardware: {(env.get('hardware') or env['arch']).strip().rstrip(';')} ({env['os']}/{env['arch']}), "
     f"{env.get('rustc') or 'rustc ?'}, RAYON_NUM_THREADS={env.get('rayon_num_threads')}.",
@@ -98,7 +100,7 @@ for d in data:
         f"{c['kv_blocks']} blocks.",
         "",
         "| arm | tok/s | TTFT queue-incl. p50 / p95 (ms) | prefill p50 / p95 (ms) | ITL p50 / p99 (ms) | prompt tokens computed / cached | KV peak / alloc (MiB) | "
-        + ("device mem peak (MiB)" if CUDA else "Rust heap peak (MiB)") + " | outputs = native |",
+        + "Rust heap peak (MiB) | outputs = native |",
         "|---|---:|---:|---:|---:|---:|---:|---:|:---:|",
     ]
     for a in ARMS:
@@ -109,7 +111,7 @@ for d in data:
             f"| {f(m['itl_p50_ms'], 2)} / {f(m['itl_p99_ms'], 2)} "
             f"| {m['computed_prompt_tokens']:.0f} / {m['cached_prompt_tokens']:.0f} "
             f"| {f(m['peak_kv_in_use_bytes'] / MiB, 2)} / {f(m['kv_allocated_bytes'] / MiB, 2)} "
-            f"| {f((m.get('peak_device_mem_growth_bytes') if CUDA else m['peak_rust_heap_growth_bytes']) / MiB) if (m.get('peak_device_mem_growth_bytes') if CUDA else m['peak_rust_heap_growth_bytes']) is not None else 'n/a'} "
+            f"| {f(m['peak_rust_heap_growth_bytes'] / MiB)} "
             f"| {'yes' if m['outputs_identical_to_native'] else '**NO**'} |"
         )
     k = d["kvcachex_counters"]["kvcachex-prefix"]

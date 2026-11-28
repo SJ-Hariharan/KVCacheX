@@ -28,6 +28,11 @@ standalone = ["cudarc/dynamic-loading", "cudarc/cuda-12000"]
 # (libnvrtc from the CUDA toolkit) at run time; nothing CUDA-specific at build time.
 gpu-tests = ["standalone"]
 
+[[bin]]
+# Attention-kernel microbenchmark (Benchmark B in GPU_VALIDATION.md).
+name = "kvx-attn-bench"
+required-features = ["standalone"]
+
 [dependencies]
 cudarc = { version = "=0.19.10", default-features = false, features = ["std", "driver", "nvrtc"] }
 

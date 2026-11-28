@@ -43,14 +43,60 @@ impl Args {
     }
 }
 
+const COMMON: [&str; 4] = ["model", "tokenizer", "device", "attention"];
+const GENERATE: [&str; 3] = ["engine", "prompt", "steps"];
+const BENCH: [&str; 8] = [
+    "workload",
+    "requests",
+    "concurrency",
+    "gen",
+    "warmup",
+    "reps",
+    "block-size",
+    "json",
+];
+
+/// Rejects unknown `--flags`, a flag without a value and stray words (typos must not silently
+/// fall back to defaults). `--help`/`-h` is handled by the caller.
+fn validate(argv: &[String], known: &[&str]) -> std::result::Result<(), String> {
+    let mut i = 1;
+    while i < argv.len() {
+        let a = &argv[i];
+        let key = a
+            .strip_prefix("--")
+            .ok_or_else(|| format!("unexpected argument '{a}'"))?;
+        if !known.contains(&key) && !COMMON.contains(&key) {
+            return Err(format!("unknown option '--{key}'\n{USAGE}"));
+        }
+        if argv.get(i + 1).is_none_or(|v| v.starts_with("--")) {
+            return Err(format!("--{key} needs a value"));
+        }
+        i += 2;
+    }
+    Ok(())
+}
+
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let cmd = argv.first().cloned().unwrap_or_default();
+    if argv.iter().any(|a| a == "--help" || a == "-h") || matches!(cmd.as_str(), "help" | "") {
+        println!("{USAGE}");
+        return;
+    }
+    let known: &[&str] = match cmd.as_str() {
+        "generate" => &GENERATE,
+        "bench" => &BENCH,
+        _ => &[],
+    };
+    if let Err(e) = validate(&argv, known) {
+        eprintln!("error: {e}");
+        std::process::exit(2);
+    }
     let args = Args(argv);
     let r = match cmd.as_str() {
         "generate" => generate(&args),
         "bench" => bench(&args),
-        _ => Err(USAGE.to_string()),
+        other => Err(format!("unknown command '{other}'\n{USAGE}")),
     };
     if let Err(e) = r {
         eprintln!("error: {e}");
@@ -286,8 +332,13 @@ struct RunResult {
     peak_kv_in_use: usize,
     kv_allocated: usize,
     peak_heap_growth: usize,
-    /// CUDA only: peak driver-reported device memory above the pre-run level, sampled per step.
-    peak_device_growth: Option<usize>,
+    /// CUDA only: the largest **device-wide** used memory (`cuMemGetInfo`: total - free) seen
+    /// after any step. Includes the preallocated KV pool, Candle's/cudarc's allocator caches and
+    /// other processes on the GPU, so it is context, not a per-arm KV-memory measurement.
+    /// (It replaces `peak_device_mem_growth`, which read 0.0 MiB for every arm: the pool and
+    /// allocator pools exist before the baseline sample and transient buffers are released by
+    /// the time a step's sample is taken.)
+    device_used_max: Option<usize>,
 }
 
 /// Closed-loop run: all requests arrive at t=0; up to `conc` are in flight; each step decodes
@@ -351,7 +402,7 @@ fn run(e: &mut dyn Engine, prompts: &[Vec<u32>], conc: usize, gen: usize) -> Res
         }
     }
     r.wall = t0.elapsed();
-    r.peak_device_growth = dev_peak.zip(dev_base).map(|(p, b)| p.saturating_sub(b));
+    r.device_used_max = dev_peak;
     // Candle's native cache allocates on demand (its peak allocation is its peak use);
     // KVCacheX preallocates its whole block pool.
     r.kv_allocated = e.kv_bytes_allocated().max(r.peak_kv_in_use);
@@ -366,6 +417,21 @@ fn pct(v: &[f64], p: f64) -> f64 {
         return f64::NAN;
     }
     s[((p / 100.0) * (s.len() - 1) as f64).round() as usize]
+}
+
+/// Interquartile range (linear interpolation) across repetitions.
+fn iqr(v: &[f64]) -> f64 {
+    if v.is_empty() {
+        return f64::NAN;
+    }
+    let mut s = v.to_vec();
+    s.sort_by(|a, b| a.total_cmp(b));
+    let q = |p: f64| {
+        let x = p * (s.len() - 1) as f64;
+        let (lo, hi) = (x.floor() as usize, x.ceil() as usize);
+        s[lo] + (s[hi] - s[lo]) * (x - lo as f64)
+    };
+    q(0.75) - q(0.25)
 }
 
 fn median(v: &[f64]) -> f64 {
@@ -388,6 +454,11 @@ fn jarr(v: &[f64]) -> String {
 }
 
 fn bench(args: &Args) -> std::result::Result<(), String> {
+    if let Some(path) = args.get("json") {
+        if std::path::Path::new(path).exists() {
+            return Err(format!("{path} exists; refusing to overwrite an earlier result"));
+        }
+    }
     let (cfg, vb, tok, model_path) = load(args)?;
     let workload = args.str("workload", "shared-prefix");
     let n = args.num("requests", 16)?;
@@ -494,8 +565,23 @@ fn bench(args: &Args) -> std::result::Result<(), String> {
             ("kv_allocated_bytes", m(&|r| r.kv_allocated as f64)),
             ("peak_rust_heap_growth_bytes", m(&|r| r.peak_heap_growth as f64)),
             (
-                "peak_device_mem_growth_bytes",
-                m(&|r| r.peak_device_growth.map_or(f64::NAN, |b| b as f64)),
+                "device_wide_used_max_bytes",
+                m(&|r| r.device_used_max.map_or(f64::NAN, |b| b as f64)),
+            ),
+            (
+                "wall_ms_iqr",
+                iqr(&rs.iter().map(|r| r.wall.as_secs_f64() * 1e3).collect::<Vec<_>>()),
+            ),
+            (
+                "throughput_tok_s_iqr",
+                iqr(&rs
+                    .iter()
+                    .map(|r| gen_tokens / r.wall.as_secs_f64())
+                    .collect::<Vec<_>>()),
+            ),
+            (
+                "itl_p50_ms_iqr",
+                iqr(&rs.iter().map(|r| pct(&r.itl, 50.0)).collect::<Vec<_>>()),
             ),
         ]
     };
@@ -524,8 +610,8 @@ fn bench(args: &Args) -> std::result::Result<(), String> {
 
     if let Some(path) = args.get("json") {
         let mut o = String::from("{\n");
-        o += "  \"schema\": \"kvx-candle-bench/1\",\n";
-        o += "  \"method\": \"Reference integration (device: see model.device). Closed-loop interleaved workload in one process: all requests arrive at t=0, up to `concurrency` are in flight, and each step runs one model forward per in-flight request (batch size 1, round-robin). Not batched execution and not an inference server. throughput_tok_s = generated tokens / wall time of this workload. ttft_queue_incl = time from t=0 to a request's first token, including waiting behind earlier prompts; prefill_latency = duration of that request's own prefill forward. peak_rust_heap_growth = peak Rust heap bytes above the pre-run level (global allocator), not process RSS. KV bytes: native = sum of Candle cache tensors; KVCacheX = whole blocks in use (16-token granularity) and its preallocated pool. peak_device_mem_growth (CUDA only) = driver-reported device memory in use (cuMemGetInfo, includes Candle activations and allocator pools) sampled after each step, minus the pre-run level.\",\n";
+        o += "  \"schema\": \"kvx-candle-bench/2\",\n";
+        o += "  \"method\": \"Reference integration (device: see model.device). Closed-loop interleaved workload in one process: all requests arrive at t=0, up to `concurrency` are in flight, and each step runs one model forward per in-flight request (batch size 1, round-robin). Not batched execution and not an inference server. throughput_tok_s = generated tokens / wall time of this workload. ttft_queue_incl = time from t=0 to a request's first token, including waiting behind earlier prompts; prefill_latency = duration of that request's own prefill forward. peak_rust_heap_growth = peak Rust heap bytes above the pre-run level (global allocator), not process RSS. KV bytes: native = sum of Candle cache tensors; KVCacheX = whole blocks in use (16-token granularity) and its preallocated pool. device_wide_used_max (CUDA only) = largest device-wide used memory (cuMemGetInfo total - free) sampled after each step: it includes the preallocated KV pool, allocator caches and other processes, so it is context only and NOT a KV-memory comparison between arms (schema 1's peak_device_mem_growth read 0 for every arm and was removed). *_iqr = interquartile range across repetitions.\",\n";
         o += &format!(
             "  \"environment\": {{\"os\": {}, \"arch\": {}, \"available_parallelism\": {}, \"hardware\": {}, \"rustc\": {}, \"rayon_num_threads\": {}}},\n",
             js(std::env::consts::OS),
@@ -581,7 +667,7 @@ fn bench(args: &Args) -> std::result::Result<(), String> {
             .iter()
             .map(|(arm, rep, r)| {
                 format!(
-                    "    {{\"arm\": {}, \"rep\": {rep}, \"wall_ms\": {}, \"ttft_queue_incl_ms\": {}, \"prefill_latency_ms\": {}, \"itl_ms\": {}, \"computed_prompt_tokens\": {}, \"cached_prompt_tokens\": {}, \"peak_kv_in_use_bytes\": {}, \"kv_allocated_bytes\": {}, \"peak_rust_heap_growth_bytes\": {}, \"peak_device_mem_growth_bytes\": {}}}",
+                    "    {{\"arm\": {}, \"rep\": {rep}, \"wall_ms\": {}, \"ttft_queue_incl_ms\": {}, \"prefill_latency_ms\": {}, \"itl_ms\": {}, \"computed_prompt_tokens\": {}, \"cached_prompt_tokens\": {}, \"peak_kv_in_use_bytes\": {}, \"kv_allocated_bytes\": {}, \"peak_rust_heap_growth_bytes\": {}, \"device_wide_used_max_bytes\": {}}}",
                     js(arm),
                     jf(r.wall.as_secs_f64() * 1e3),
                     jarr(&r.ttft),
@@ -592,7 +678,7 @@ fn bench(args: &Args) -> std::result::Result<(), String> {
                     r.peak_kv_in_use,
                     r.kv_allocated,
                     r.peak_heap_growth,
-                    r.peak_device_growth.map_or("null".into(), |b| b.to_string())
+                    r.device_used_max.map_or("null".into(), |b| b.to_string())
                 )
             })
             .collect();

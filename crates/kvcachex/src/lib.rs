@@ -45,6 +45,10 @@ mod shared;
 mod stats;
 pub mod storage;
 
+/// The exact `cudarc` (=0.19.10) the CUDA backend is built on, for callers that need its device
+/// buffer types (`CudaSlice`, `CudaView`) without adding a second, possibly different, version.
+#[cfg(feature = "cuda-api")]
+pub use cudarc;
 pub use error::CacheError;
 pub use geometry::{DType, ModelGeometry};
 pub use manager::{Admission, BlockCopy, CacheConfig, CacheManager, SeqId};
