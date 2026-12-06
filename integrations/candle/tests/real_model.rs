@@ -62,6 +62,17 @@ fn check(model: &str, tok: &str) {
     let (kt2, _) = greedy(&mut paged, 1, &ids, 64);
     assert_eq!(nt, kt2);
     assert!(paged.stats().counters.prefix_hit_tokens > 0);
+    // KVCacheX's CPU paged attention (block-table walk, no gather): same greedy text; logits
+    // differ only by summation order (the quality report measured max |diff| 4e-5).
+    paged.set_paged_attention(true);
+    let (kt3, kl3) = greedy(&mut paged, 2, &ids, 64);
+    assert_eq!(nt, kt3, "paged attention: greedy continuation differs");
+    let d = nl
+        .iter()
+        .zip(&kl3)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0f32, f32::max);
+    assert!(d < 1e-3, "paged attention: prefill logits differ by {d}");
     let mut all = ids.clone();
     all.extend(&nt);
     println!("{model}: {}", tokenizer.decode(&all));

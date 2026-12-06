@@ -1,6 +1,6 @@
 # Progress
 
-_Last updated: 2026-11-28 (GPU-validation release prepared: fixes, GPU suites, runbook; awaiting an independent GPU run)_
+_Last updated: 2026-12-01 (branch `kvx/coherent-system`: storage formats, identity, CPU paged attention, int8 KV, host tier; CPU-verified, no GPU run)_
 
 ## Done (milestone 1: core engine + measurement)
 - Environment: Apple M1 (4P+4E), 8 GB, macOS 15.5, Rust 1.99.1, Python 3.15 (no numpy), **no CUDA** → CPU-first (ADR-0003).
@@ -109,6 +109,19 @@ _Last updated: 2026-11-28 (GPU-validation release prepared: fixes, GPU suites, r
 - Local checks pass (fmt, clippy `-D warnings` incl. all features and the kernel crate standalone, 65/0/0, 54/0/1,
   Candle CPU 7/0/1 + real model 1/0/0). The Candle `cuda` feature compiles only where `nvcc` exists (Kaggle).
 
+## Done (coherent-system pass, 2026-12-01): CPU-verified only, uncommitted on `kvx/coherent-system`
+- Research review: `docs/research.md`. Design decisions: ADR-0007.
+- Library: `StorageFormat` f32/f16/bf16 (checked RNE, exhaustive tests); `QuantizedKvStorage` int8 + f32 residual;
+  `PagedKvCache::attend` (CPU paged attention, online softmax, GQA/MQA, window); `identity` (exact interning);
+  `offload` host tier (evictions reported by the manager, restored under the original cid).
+- Tests: 73 lib unit tests (both hash modes), 2 new host-tier property suites (mutation check: K/V swap on restore
+  is caught), a new `AppendKnown` op in the harness, and a CUDA host-tier property test (written; fails without
+  a GPU, as designed).
+- Bug found by the benchmark's invariant check, then fixed: duplicate tier keys when identical decoded content is
+  re-registered under a new cid. Regression test added. The property harness did not hit it in 512 cases.
+- Candle: CPU paged attention, KV formats, host tier, `quality` command, `tests/kv_variants.rs`; the CUDA feature
+  type-checks (stand-in nvcc). Results: `results/candle-kv-variants/`.
+
 ## Key measurements
 - Paged vs contiguous: 0.36–0.65× steps to drain; waste 24–65% → 0.3–3%.
 - Prefix caching on shared system prompts: 0.17× steps; prefill 492k → 72k tokens.
@@ -127,7 +140,10 @@ _Last updated: 2026-11-28 (GPU-validation release prepared: fixes, GPU suites, r
 3. Keep CI green (ci.yml on ubuntu-latest and macos-latest; cuda-compile.yml in the CUDA container).
 4. Cascading invalidation of unreachable cached children, and measuring the cache-capacity gain.
 5. Eviction policy experiment: LRU vs. depth-aware/frequency-aware (only with a workload where LRU demonstrably loses).
-6. CPU swap/offload tier behind `KvStorage` (copy cost measured with the real CPU backend).
+6. ~~CPU offload tier~~ done on the CPU (2026-12-01). Next: run the CUDA host-tier test on a GPU, then pinned
+   vs pageable host memory and asynchronous prefetch, measured.
+7. GPU kernels for f16/bf16 pages (and int8 with dequantization fused into attention), validated against
+   `PagedKvCache::attend`.
 
 An external MiniInfer adapter (in the MiniInfer repository, CPU/f32, pinned to `3ad9f1e`) already uses
 `PagedKvCache`; integration work there is out of scope for this repository's current phase.

@@ -341,6 +341,17 @@ proptest! {
             PagedKvCache::with_storage(cfg, storage(g, cfg.block_size, cfg.num_blocks)).unwrap()
         });
     }
+
+    /// Host offload tier over device storage: evicted blocks go device-to-host, restores go
+    /// host-to-device, and every restored position must read back exactly.
+    #[test]
+    fn random_ops_on_device_with_host_tier_match_model(ops in prop::collection::vec(common::op(), 1..60)) {
+        common::run(ops, 8, true, |g, cfg| {
+            let mut c = PagedKvCache::with_storage(cfg, storage(g, cfg.block_size, cfg.num_blocks)).unwrap();
+            c.enable_host_tier(6).unwrap();
+            c
+        });
+    }
 }
 
 #[test]

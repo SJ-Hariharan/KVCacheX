@@ -21,7 +21,10 @@
 use candle_core::{DType, Device, IndexOp, Module, Result, Tensor, D};
 use candle_nn::{embedding, linear_no_bias as linear, rms_norm, Embedding, Linear, RmsNorm, VarBuilder};
 use candle_transformers::models::llama2_c::{Cache, Config};
-use kvcachex::{geometry::ModelGeometry, CpuKvStorage, KvStorage, PagedKvCache, SeqId};
+use kvcachex::{
+    geometry::ModelGeometry, AttentionParams, CpuKvStorage, KvStorage, PagedKvCache, QuantizedKvStorage,
+    SeqId,
+};
 
 /// Moves K/V between Candle tensors and a KVCacheX cache.
 pub trait KvTensors {
@@ -94,10 +97,39 @@ impl<S: KvStorage> KvState<S> {
     }
 }
 
+/// Storage backends whose values live in host memory: the CPU reference path runs on any of
+/// them (`f32`/`f16`/`bf16` [`CpuKvStorage`], int8 [`QuantizedKvStorage`]).
+pub trait HostKv: KvStorage {}
+impl HostKv for CpuKvStorage {}
+impl HostKv for QuantizedKvStorage {}
+
 /// Host-memory K/V (the CPU reference path).
-impl KvTensors for KvState<CpuKvStorage> {
+impl<S: HostKv> KvTensors for KvState<S> {
     fn computed(&self, seq: SeqId) -> Result<usize> {
         computed_of(&self.cache, seq)
+    }
+
+    /// With paged attention on: KVCacheX's CPU reference paged attention
+    /// (`PagedKvCache::attend`), reading K/V through the block table one block at a time.
+    fn attend(&mut self, seq: SeqId, q: &Tensor, index_pos: usize, layer: u32) -> Result<Option<Tensor>> {
+        if !self.paged_attention {
+            return Ok(None);
+        }
+        let (b, n, nh, hd) = q.dims4()?;
+        let l = self.cache.storage().layout();
+        let p = AttentionParams {
+            num_heads: nh,
+            num_kv_heads: l.width / hd,
+            head_dim: hd,
+            scale: 1.0 / (hd as f32).sqrt(),
+            window: None,
+        };
+        let qv = q.flatten_all()?.to_vec1::<f32>()?;
+        let mut out = vec![0f32; qv.len()];
+        self.cache
+            .attend(seq, layer, index_pos, &qv, &mut out, &p)
+            .map_err(kvx)?;
+        Ok(Some(Tensor::from_vec(out, (b, n, nh, hd), q.device())?))
     }
 
     fn write(&mut self, seq: SeqId, start: usize, layer: u32, k: &Tensor, v: &Tensor) -> Result<()> {

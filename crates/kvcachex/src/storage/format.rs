@@ -1,0 +1,305 @@
+//! Physical element formats for stored K/V and checked conversions between them.
+//!
+//! The storage API exchanges `f32` values with callers ([`super::KvStorage`]); a backend may hold
+//! them in a narrower **physical** format. Conversions are IEEE 754 round-to-nearest-even, written
+//! out here (no dependency) and tested exhaustively over all 65,536 half-precision bit patterns.
+//!
+//! *Checked* means: a finite `f32` that would overflow to infinity in the target format is
+//! rejected ([`encode_checked`]) instead of silently becoming `inf`. Values below the smallest
+//! subnormal round to (signed) zero as IEEE requires; that loss is precision, not an error.
+//! Non-finite inputs (`NaN`, `±inf`) are stored as non-finite values, exactly as `f32` storage
+//! would keep them.
+//!
+//! Quantized formats are deliberately **not** variants of [`StorageFormat`]: they need scales,
+//! grouping and a residual policy, and live in [`super::quant`].
+
+use std::fmt;
+
+/// Element format in which a backend physically stores K/V values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum StorageFormat {
+    /// IEEE binary32: exact, the reference format.
+    #[default]
+    F32,
+    /// IEEE binary16 (10-bit mantissa, max 65504).
+    F16,
+    /// bfloat16 (8-bit exponent like f32, 7-bit mantissa).
+    BF16,
+}
+
+impl StorageFormat {
+    pub const ALL: [StorageFormat; 3] = [StorageFormat::F32, StorageFormat::F16, StorageFormat::BF16];
+
+    pub const fn bytes_per_elem(self) -> usize {
+        match self {
+            StorageFormat::F32 => 4,
+            StorageFormat::F16 | StorageFormat::BF16 => 2,
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "f32" | "fp32" | "float32" => Some(StorageFormat::F32),
+            "f16" | "fp16" | "float16" | "half" => Some(StorageFormat::F16),
+            "bf16" | "bfloat16" => Some(StorageFormat::BF16),
+            _ => None,
+        }
+    }
+
+    /// The matching estimate dtype, so `kvx estimate` and real pools agree.
+    pub const fn dtype(self) -> crate::DType {
+        match self {
+            StorageFormat::F32 => crate::DType::F32,
+            StorageFormat::F16 => crate::DType::F16,
+            StorageFormat::BF16 => crate::DType::BF16,
+        }
+    }
+}
+
+impl fmt::Display for StorageFormat {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            StorageFormat::F32 => "f32",
+            StorageFormat::F16 => "f16",
+            StorageFormat::BF16 => "bf16",
+        })
+    }
+}
+
+/// `f32` → binary16 bits, round to nearest even. Finite values too large become `±inf`.
+pub fn f32_to_f16_bits(x: f32) -> u16 {
+    let b = x.to_bits();
+    let sign = ((b >> 16) & 0x8000) as u16;
+    let exp = ((b >> 23) & 0xff) as i32;
+    let man = b & 0x007f_ffff;
+    if exp == 0xff {
+        // inf stays inf; NaN stays a quiet NaN (top mantissa bit forced so it cannot become inf).
+        return if man == 0 {
+            sign | 0x7c00
+        } else {
+            sign | 0x7e00 | (man >> 13) as u16
+        };
+    }
+    let e = exp - 127 + 15;
+    if e >= 0x1f {
+        return sign | 0x7c00;
+    }
+    if e <= 0 {
+        // Subnormal (or zero) result: value = m16 * 2^-24 with m16 = m * 2^(e - 14).
+        if e < -10 {
+            return sign;
+        }
+        let m = man | 0x0080_0000;
+        let shift = (14 - e) as u32; // 14..=24
+        let q = m >> shift;
+        let rem = m & ((1u32 << shift) - 1);
+        let half = 1u32 << (shift - 1);
+        let r = if rem > half || (rem == half && q & 1 == 1) {
+            q + 1
+        } else {
+            q
+        };
+        return sign | r as u16; // r may carry into the smallest normal: still correct
+    }
+    let mut h = ((e as u32) << 10) | (man >> 13);
+    let rem = man & 0x1fff;
+    if rem > 0x1000 || (rem == 0x1000 && h & 1 == 1) {
+        h += 1; // a carry into the exponent is correct, up to and including inf
+    }
+    sign | h as u16
+}
+
+/// binary16 bits → `f32` (exact).
+pub fn f16_bits_to_f32(h: u16) -> f32 {
+    let sign = ((h & 0x8000) as u32) << 16;
+    let exp = ((h >> 10) & 0x1f) as u32;
+    let man = (h & 0x3ff) as u32;
+    let bits = if exp == 0 {
+        if man == 0 {
+            sign
+        } else {
+            let (mut e, mut m) = (127 - 15 + 1, man);
+            while m & 0x400 == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            sign | (e << 23) | ((m & 0x3ff) << 13)
+        }
+    } else if exp == 0x1f {
+        sign | 0x7f80_0000 | (man << 13)
+    } else {
+        sign | ((exp + 112) << 23) | (man << 13)
+    };
+    f32::from_bits(bits)
+}
+
+/// `f32` → bfloat16 bits, round to nearest even. Finite values too large become `±inf`.
+pub fn f32_to_bf16_bits(x: f32) -> u16 {
+    let b = x.to_bits();
+    if x.is_nan() {
+        return ((b >> 16) as u16) | 0x0040;
+    }
+    let lsb = (b >> 16) & 1;
+    (b.wrapping_add(0x7fff + lsb) >> 16) as u16
+}
+
+/// bfloat16 bits → `f32` (exact).
+pub fn bf16_bits_to_f32(h: u16) -> f32 {
+    f32::from_bits((h as u32) << 16)
+}
+
+/// A finite value that the target format cannot represent (it would overflow to infinity).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Unrepresentable {
+    pub index: usize,
+    pub value: f32,
+    pub format: StorageFormat,
+}
+
+/// Encodes `src` into 16-bit `dst` for `format` (F16 or BF16), refusing finite values that would
+/// overflow. On error nothing has been written to `dst`.
+///
+/// # Panics
+/// If `format` is `F32` or the lengths differ (internal callers check both).
+pub fn encode_checked(format: StorageFormat, src: &[f32], dst: &mut [u16]) -> Result<(), Unrepresentable> {
+    assert_eq!(src.len(), dst.len());
+    let enc: fn(f32) -> u16 = match format {
+        StorageFormat::F16 => f32_to_f16_bits,
+        StorageFormat::BF16 => f32_to_bf16_bits,
+        StorageFormat::F32 => panic!("encode_checked: f32 needs no encoding"),
+    };
+    // Validate first, so a rejected write leaves the destination untouched.
+    let limit = match format {
+        StorageFormat::F16 => 65520.0f32, // values >= this round to inf in binary16
+        _ => f32::MAX,                    // bf16: only values rounding past f32::MAX's bf16 neighbour
+    };
+    for (i, &x) in src.iter().enumerate() {
+        let overflow = match format {
+            StorageFormat::F16 => x.is_finite() && x.abs() >= limit,
+            _ => x.is_finite() && f32_to_bf16_bits(x) & 0x7fff == 0x7f80,
+        };
+        if overflow {
+            return Err(Unrepresentable {
+                index: i,
+                value: x,
+                format,
+            });
+        }
+    }
+    for (d, &s) in dst.iter_mut().zip(src) {
+        *d = enc(s);
+    }
+    Ok(())
+}
+
+/// Decodes 16-bit `src` of `format` (F16 or BF16) into `dst`.
+pub fn decode(format: StorageFormat, src: &[u16], dst: &mut [f32]) {
+    assert_eq!(src.len(), dst.len());
+    match format {
+        StorageFormat::F16 => {
+            for (d, &s) in dst.iter_mut().zip(src) {
+                *d = f16_bits_to_f32(s);
+            }
+        }
+        StorageFormat::BF16 => {
+            for (d, &s) in dst.iter_mut().zip(src) {
+                *d = bf16_bits_to_f32(s);
+            }
+        }
+        StorageFormat::F32 => panic!("decode: f32 needs no decoding"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn is_nan16(h: u16) -> bool {
+        h & 0x7c00 == 0x7c00 && h & 0x3ff != 0
+    }
+
+    #[test]
+    fn f16_round_trips_every_bit_pattern() {
+        for h in 0..=u16::MAX {
+            let x = f16_bits_to_f32(h);
+            let back = f32_to_f16_bits(x);
+            if is_nan16(h) {
+                assert!(x.is_nan() && is_nan16(back), "{h:#06x}");
+            } else {
+                assert_eq!(back, h, "{h:#06x} -> {x:e}");
+            }
+        }
+    }
+
+    #[test]
+    fn bf16_round_trips_every_bit_pattern() {
+        for h in 0..=u16::MAX {
+            let x = bf16_bits_to_f32(h);
+            let back = f32_to_bf16_bits(x);
+            if x.is_nan() {
+                assert!(f32::from_bits((back as u32) << 16).is_nan(), "{h:#06x}");
+            } else {
+                assert_eq!(back, h, "{h:#06x}");
+            }
+        }
+    }
+
+    /// Midpoints between adjacent representable values are exact in f32 for both formats,
+    /// so round-to-nearest-even can be checked exhaustively: the tie goes to the even
+    /// neighbour, and one f32 ulp either side goes to the nearer one.
+    fn check_midpoints(dec: fn(u16) -> f32, enc: fn(f32) -> u16, max_finite: u16) {
+        for h in 0..max_finite {
+            for sign in [0u16, 0x8000] {
+                let (lo, hi) = (h | sign, (h + 1) | sign);
+                let (a, b) = (dec(lo) as f64, dec(hi) as f64);
+                let mid = ((a + b) / 2.0) as f32;
+                assert_eq!(mid as f64, (a + b) / 2.0, "midpoint of {lo:#06x} not exact");
+                let even = if lo & 1 == 0 { lo } else { hi };
+                assert_eq!(enc(mid), even, "tie at {lo:#06x}");
+                let toward_zero = f32::from_bits(mid.to_bits() - 1);
+                let away = f32::from_bits(mid.to_bits() + 1);
+                if mid != 0.0 {
+                    assert_eq!(enc(toward_zero), lo, "below tie at {lo:#06x}");
+                    assert_eq!(enc(away), hi, "above tie at {lo:#06x}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn f16_rounds_to_nearest_even_everywhere() {
+        check_midpoints(f16_bits_to_f32, f32_to_f16_bits, 0x7bff);
+    }
+
+    #[test]
+    fn bf16_rounds_to_nearest_even_everywhere() {
+        check_midpoints(bf16_bits_to_f32, f32_to_bf16_bits, 0x7f7f);
+    }
+
+    #[test]
+    fn specials_and_overflow() {
+        assert_eq!(f32_to_f16_bits(f32::INFINITY), 0x7c00);
+        assert_eq!(f32_to_f16_bits(f32::NEG_INFINITY), 0xfc00);
+        assert!(is_nan16(f32_to_f16_bits(f32::NAN)));
+        // A NaN whose payload sits only in the low 13 bits must not turn into inf.
+        assert!(is_nan16(f32_to_f16_bits(f32::from_bits(0x7f80_0001))));
+        assert_eq!(f32_to_f16_bits(65504.0), 0x7bff);
+        assert_eq!(f32_to_f16_bits(65519.99), 0x7bff);
+        assert_eq!(f32_to_f16_bits(65520.0), 0x7c00);
+        assert_eq!(f32_to_f16_bits(-0.0), 0x8000);
+        assert_eq!(f32_to_f16_bits(1e-9), 0);
+        assert_eq!(f32_to_bf16_bits(f32::MAX), 0x7f80); // rounds up to inf
+        assert!(bf16_bits_to_f32(f32_to_bf16_bits(f32::NAN)).is_nan());
+
+        let mut d = [7u16; 3];
+        let e = encode_checked(StorageFormat::F16, &[1.0, 7e4, 2.0], &mut d).unwrap_err();
+        assert_eq!(
+            (e.index, d),
+            (1, [7, 7, 7]),
+            "rejected write leaves dst untouched"
+        );
+        assert!(encode_checked(StorageFormat::F16, &[65504.0, f32::INFINITY, f32::NAN], &mut d).is_ok());
+        assert!(encode_checked(StorageFormat::BF16, &[f32::MAX], &mut d[..1]).is_err());
+        assert!(encode_checked(StorageFormat::BF16, &[3.0e38], &mut d[..1]).is_ok());
+    }
+}

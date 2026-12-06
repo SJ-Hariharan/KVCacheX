@@ -42,6 +42,8 @@ pub enum CacheError {
     Storage(StorageError),
     /// An earlier fatal storage error poisoned the cache; its contents cannot be trusted.
     Poisoned(StorageError),
+    /// Cache identity check failed ([`crate::identity`]).
+    Identity(crate::identity::IdentityError),
     /// Storage shape does not match the cache configuration.
     StorageMismatch {
         storage_block_size: usize,
@@ -78,6 +80,7 @@ impl fmt::Display for CacheError {
             }
             CacheError::Storage(e) => write!(f, "storage: {e}"),
             CacheError::Poisoned(e) => write!(f, "cache poisoned by earlier storage failure: {e}"),
+            CacheError::Identity(e) => write!(f, "identity: {e}"),
             CacheError::StorageMismatch {
                 storage_block_size,
                 storage_blocks,

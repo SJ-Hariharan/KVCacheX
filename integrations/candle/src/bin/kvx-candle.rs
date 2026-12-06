@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use candle_core::{Device, Result};
 use candle_nn::VarBuilder;
 use candle_transformers::models::llama2_c::Config;
-use kvcachex::CacheConfig;
+use kvcachex::{CacheConfig, KvStorage, StorageFormat};
 use kvcachex_candle::weights::load_checkpoint_on;
 use kvcachex_candle::{argmax, Engine, KvxEngine, NativeEngine, Tokenizer};
 use peak_alloc::PeakAlloc;
@@ -43,9 +43,19 @@ impl Args {
     }
 }
 
-const COMMON: [&str; 4] = ["model", "tokenizer", "device", "attention"];
+const COMMON: [&str; 7] = [
+    "model",
+    "tokenizer",
+    "device",
+    "attention",
+    "kv-format",
+    "residual-blocks",
+    "host-tier",
+];
+const QUALITY: [&str; 3] = ["gen", "json", "block-size"];
 const GENERATE: [&str; 3] = ["engine", "prompt", "steps"];
-const BENCH: [&str; 8] = [
+const BENCH: [&str; 9] = [
+    "kv-blocks",
     "workload",
     "requests",
     "concurrency",
@@ -86,6 +96,7 @@ fn main() {
     let known: &[&str] = match cmd.as_str() {
         "generate" => &GENERATE,
         "bench" => &BENCH,
+        "quality" => &QUALITY,
         _ => &[],
     };
     if let Err(e) = validate(&argv, known) {
@@ -96,6 +107,7 @@ fn main() {
     let r = match cmd.as_str() {
         "generate" => generate(&args),
         "bench" => bench(&args),
+        "quality" => quality(&args),
         other => Err(format!("unknown command '{other}'\n{USAGE}")),
     };
     if let Err(e) = r {
@@ -106,16 +118,70 @@ fn main() {
 
 const USAGE: &str = "usage:
   kvx-candle generate [--engine candle-native|kvcachex|kvcachex-prefix] [--prompt TEXT] [--steps N]
-  kvx-candle bench [--workload shared-prefix|unique] [--requests N] [--concurrency C] [--gen N]
-                   [--warmup N] [--reps N] [--block-size N] [--json PATH]
-common: [--model PATH] [--tokenizer PATH] [--device cpu|cuda] [--attention paged|gather]\n        (defaults: models/stories15M.bin, models/tokenizer.bin, cpu; cuda needs --features cuda;\n        --attention picks how KVCacheX's CUDA engine reads K/V: in place through the block table\n        (paged, default) or gathered into a dense buffer (gather); the CPU engine always gathers)";
+  kvx-candle bench [--workload shared-prefix|unique|revisit] [--requests N] [--concurrency C] [--gen N]
+                   [--warmup N] [--reps N] [--block-size N] [--kv-blocks N|min] [--json PATH]
+  kvx-candle quality [--gen N] [--block-size N] [--json PATH]
+common: [--model PATH] [--tokenizer PATH] [--device cpu|cuda] [--attention paged|gather]
+        [--kv-format f32|f16|bf16|int8] [--residual-blocks N] [--host-tier BLOCKS]
+  defaults: models/stories15M.bin, models/tokenizer.bin, cpu, f32, no host tier; cuda needs
+  --features cuda. --attention: how KVCacheX's engine reads K/V: in place through the block
+  table (paged: the CUDA kernel, or KVCacheX's CPU reference) or gathered into a dense buffer
+  for Candle's attention (gather). Default: paged on CUDA, gather on CPU. --kv-format other
+  than f32 is CPU only; int8 keeps --residual-blocks (default 1) full-precision blocks.
+  quality: teacher-forced logit error, greedy agreement and perplexity of every KV variant
+  against Candle's native cache on fixed TinyStories-style prompts (CPU).";
 
-/// `--attention`: `true` for paged attention (the default), `false` for gather + dense attention.
+/// `--attention`: `true` for paged attention, `false` for gather + dense attention. The default
+/// is paged on CUDA and gather on the CPU (the CPU default predates the CPU paged path, and the
+/// recorded CPU benchmarks used gather).
 fn parse_attention(args: &Args) -> std::result::Result<bool, String> {
-    match args.str("attention", "paged").as_str() {
+    let default = if args.str("device", "cpu") == "cuda" {
+        "paged"
+    } else {
+        "gather"
+    };
+    match args.str("attention", default).as_str() {
         "paged" => Ok(true),
         "gather" => Ok(false),
         other => Err(format!("unknown --attention {other} (paged|gather)")),
+    }
+}
+
+/// KV storage options shared by every KVCacheX engine a command builds.
+#[derive(Debug, Clone)]
+struct KvOpts {
+    paged: bool,
+    format: String,
+    residual: u32,
+    host_tier: usize,
+}
+
+impl KvOpts {
+    fn parse(args: &Args) -> std::result::Result<Self, String> {
+        let format = args.str("kv-format", "f32");
+        if format != "int8" && StorageFormat::parse(&format).is_none() {
+            return Err(format!("unknown --kv-format {format} (f32|f16|bf16|int8)"));
+        }
+        Ok(KvOpts {
+            paged: parse_attention(args)?,
+            format,
+            residual: args.num("residual-blocks", 1)? as u32,
+            host_tier: args.num("host-tier", 0)?,
+        })
+    }
+
+    /// Label for reports, e.g. `f32/gather` or `int8(r=1)/paged/host=64`.
+    fn label(&self) -> String {
+        let mut l = if self.format == "int8" {
+            format!("int8(r={})", self.residual)
+        } else {
+            self.format.clone()
+        };
+        l += if self.paged { "/paged" } else { "/gather" };
+        if self.host_tier > 0 {
+            l += &format!("/host={}", self.host_tier);
+        }
+        l
     }
 }
 
@@ -192,7 +258,7 @@ fn make_engine(
     cfg: &Config,
     blocks: u32,
     bs: u32,
-    paged: bool,
+    opts: &KvOpts,
 ) -> Result<Box<dyn Engine>> {
     Ok(match arm {
         "candle-native" => Box::new(NativeEngine::new(vb.clone(), cfg.clone())?),
@@ -202,27 +268,125 @@ fn make_engine(
                 num_blocks: blocks,
                 enable_prefix_caching: arm == "kvcachex-prefix",
             };
-            kvx_engine(vb, cfg, kv, paged)?
+            kvx_engine(vb, cfg, kv, opts)?
         }
         _ => return Err(candle_core::Error::Msg(format!("unknown engine {arm}"))),
     })
 }
 
-/// A KVCacheX engine on the device of `vb`: host storage on the CPU, device storage on CUDA.
+fn msg(m: String) -> candle_core::Error {
+    candle_core::Error::Msg(m)
+}
+
+fn configure<S: KvStorage>(mut e: KvxEngine<S>, opts: &KvOpts) -> Result<KvxEngine<S>> {
+    e.set_paged_attention(opts.paged);
+    if opts.host_tier > 0 {
+        e.cache_mut()
+            .enable_host_tier(opts.host_tier)
+            .map_err(|x| msg(x.to_string()))?;
+    }
+    Ok(e)
+}
+
+/// A KVCacheX engine on the device of `vb` (host storage on the CPU, device storage on CUDA),
+/// passed to `f`. Generic so callers can read engine-specific counters afterwards.
+fn with_kvx_engine<R>(
+    vb: &VarBuilder<'static>,
+    cfg: &Config,
+    kv: CacheConfig,
+    opts: &KvOpts,
+    f: &mut dyn FnMut(&mut dyn KvxDyn) -> Result<R>,
+) -> Result<R> {
+    #[cfg(feature = "cuda")]
+    if vb.device().is_cuda() {
+        if opts.format != "f32" {
+            return Err(msg(format!(
+                "--kv-format {} is CPU only (CUDA storage is f32)",
+                opts.format
+            )));
+        }
+        let mut e = configure(KvxEngine::new_cuda(vb.clone(), cfg.clone(), kv)?, opts)?;
+        return f(&mut e);
+    }
+    let (vb, cfg) = (vb.clone(), cfg.clone());
+    match opts.format.as_str() {
+        "int8" => f(&mut configure(
+            KvxEngine::quantized(vb, cfg, kv, opts.residual)?,
+            opts,
+        )?),
+        other => {
+            let fmt = StorageFormat::parse(other).ok_or_else(|| msg(format!("bad format {other}")))?;
+            f(&mut configure(KvxEngine::with_format(vb, cfg, kv, fmt)?, opts)?)
+        }
+    }
+}
+
+/// A KVCacheX engine behind `dyn`, with the cache-level views the commands report.
+trait KvxDyn: Engine {
+    fn stats_dyn(&self) -> kvcachex::CacheStats;
+    fn check(&self) -> std::result::Result<(), String>;
+    fn tier_dyn(&self) -> Option<kvcachex::offload::TierStats>;
+    fn storage_bytes_dyn(&self) -> usize;
+    fn slots_dyn(&self) -> usize;
+}
+
+impl<S: KvStorage> KvxDyn for KvxEngine<S>
+where
+    kvcachex_candle::KvState<S>: kvcachex_candle::KvTensors,
+{
+    fn stats_dyn(&self) -> kvcachex::CacheStats {
+        self.stats()
+    }
+    fn check(&self) -> std::result::Result<(), String> {
+        self.cache().manager().check_invariants()?;
+        if let Some(t) = self.cache().host_tier() {
+            t.check_invariants()?;
+        }
+        Ok(())
+    }
+    fn tier_dyn(&self) -> Option<kvcachex::offload::TierStats> {
+        self.cache().host_tier().map(|t| t.stats())
+    }
+    fn storage_bytes_dyn(&self) -> usize {
+        self.cache().storage().storage_bytes()
+    }
+    fn slots_dyn(&self) -> usize {
+        let l = self.cache().storage().layout();
+        l.num_blocks * l.block_size
+    }
+}
+
+/// A boxed KVCacheX engine (for the timed loops, which only need [`Engine`]).
 fn kvx_engine(
     vb: &VarBuilder<'static>,
     cfg: &Config,
     kv: CacheConfig,
-    paged: bool,
+    opts: &KvOpts,
 ) -> Result<Box<dyn Engine>> {
     #[cfg(feature = "cuda")]
     if vb.device().is_cuda() {
-        let mut e = KvxEngine::new_cuda(vb.clone(), cfg.clone(), kv)?;
-        e.set_paged_attention(paged);
-        return Ok(Box::new(e));
+        if opts.format != "f32" {
+            return Err(msg(format!(
+                "--kv-format {} is CPU only (CUDA storage is f32)",
+                opts.format
+            )));
+        }
+        return Ok(Box::new(configure(
+            KvxEngine::new_cuda(vb.clone(), cfg.clone(), kv)?,
+            opts,
+        )?));
     }
-    let _ = paged; // the CPU engine always gathers
-    Ok(Box::new(KvxEngine::new(vb.clone(), cfg.clone(), kv)?))
+    let (vb, cfg) = (vb.clone(), cfg.clone());
+    Ok(match opts.format.as_str() {
+        "int8" => Box::new(configure(
+            KvxEngine::quantized(vb, cfg, kv, opts.residual)?,
+            opts,
+        )?),
+        other => {
+            let fmt = StorageFormat::parse(other).ok_or_else(|| msg(format!("bad format {other}")))?;
+            Box::new(configure(KvxEngine::with_format(vb, cfg, kv, fmt)?, opts)?)
+        }
+    })
 }
 
 /// Untimed run that returns the KVCacheX counters (cache metadata; same on every device).
@@ -233,21 +397,14 @@ fn counters_run(
     prompts: &[Vec<u32>],
     conc: usize,
     gen: usize,
-    paged: bool,
-) -> std::result::Result<kvcachex::CacheStats, String> {
-    #[cfg(feature = "cuda")]
-    if vb.device().is_cuda() {
-        let mut e = KvxEngine::new_cuda(vb.clone(), cfg.clone(), kv).map_err(err)?;
-        e.set_paged_attention(paged);
-        run(&mut e, prompts, conc, gen).map_err(err)?;
-        e.cache().manager().check_invariants()?;
-        return Ok(e.stats());
-    }
-    let _ = paged;
-    let mut e = KvxEngine::new(vb.clone(), cfg.clone(), kv).map_err(err)?;
-    run(&mut e, prompts, conc, gen).map_err(err)?;
-    e.cache().manager().check_invariants()?;
-    Ok(e.stats())
+    opts: &KvOpts,
+) -> std::result::Result<(kvcachex::CacheStats, Option<kvcachex::offload::TierStats>), String> {
+    with_kvx_engine(vb, cfg, kv, opts, &mut |e| {
+        run(e, prompts, conc, gen)?;
+        e.check().map_err(msg)?;
+        Ok((e.stats_dyn(), e.tier_dyn()))
+    })
+    .map_err(err)
 }
 
 fn generate(args: &Args) -> std::result::Result<(), String> {
@@ -262,7 +419,8 @@ fn generate(args: &Args) -> std::result::Result<(), String> {
         ));
     }
     let blocks = (cfg.seq_len as u32).div_ceil(16) + 1;
-    let mut e = make_engine(&arm, &vb, &cfg, blocks, 16, parse_attention(args)?).map_err(err)?;
+    let opts = KvOpts::parse(args)?;
+    let mut e = make_engine(&arm, &vb, &cfg, blocks, 16, &opts).map_err(err)?;
     let t0 = Instant::now();
     let (mut logits, _) = e.prefill(0, &prompt).map_err(err)?;
     let ttft = t0.elapsed();
@@ -303,10 +461,16 @@ const THINGS: [&str; 8] = [
 
 /// Prompt trace. `shared-prefix`: one long shared opening plus a short request-specific line
 /// (like a shared system prompt). `unique`: every prompt starts differently, so a prefix cache
-/// can only match by accident.
+/// can only match by accident. `revisit`: six `unique` prompts repeated round-robin.
 fn trace(workload: &str, n: usize, tok: &Tokenizer) -> std::result::Result<Vec<Vec<u32>>, String> {
     (0..n)
         .map(|i| {
+            // `revisit`: six distinct `unique` prompts, requested round-robin (returning users /
+            // multi-turn reuse after other traffic): reuse is possible only if the cache kept them.
+            let (workload, i) = match workload {
+                "revisit" => ("unique", i % 6),
+                w => (w, i),
+            };
             let (name, thing) = (NAMES[i % 8], THINGS[(i / 8 + i) % 8]);
             let text = match workload {
                 "shared-prefix" => format!("{SYSTEM} {name} asked about {thing}."),
@@ -467,13 +631,8 @@ fn bench(args: &Args) -> std::result::Result<(), String> {
     let warmup = args.num("warmup", 1)?;
     let reps = args.num("reps", 5)?.max(1);
     let bs = args.num("block-size", 16)? as u32;
-    let paged = parse_attention(args)?;
-    // What KVCacheX's engine actually ran: paged attention exists only on CUDA.
-    let attention = if paged && vb.device().is_cuda() {
-        "paged"
-    } else {
-        "gather"
-    };
+    let opts = KvOpts::parse(args)?;
+    let attention = if opts.paged { "paged" } else { "gather" };
     let prompts = trace(&workload, n, &tok)?;
     let max_prompt = prompts.iter().map(Vec::len).max().unwrap_or(0);
     if max_prompt + gen > cfg.seq_len {
@@ -484,7 +643,18 @@ fn bench(args: &Args) -> std::result::Result<(), String> {
     }
     // Pool: room for `conc` sequences at full length, plus one sequence's worth of cached blocks.
     let per_seq = ((max_prompt + gen) as u32).div_ceil(bs);
-    let blocks = per_seq * (conc as u32 + 1);
+    // Default: room for `conc` full sequences plus one sequence of cached blocks. `min`: exactly
+    // `conc` full sequences, so no released block stays cached for long (memory pressure).
+    let blocks = match args.get("kv-blocks") {
+        Some("min") => per_seq * conc as u32,
+        Some(_) => args.num("kv-blocks", 0)? as u32,
+        None => per_seq * (conc as u32 + 1),
+    };
+    if blocks < per_seq * conc as u32 {
+        return Err(format!(
+            "--kv-blocks {blocks} cannot hold {conc} sequences of {per_seq} blocks"
+        ));
+    }
 
     eprintln!(
         "bench: {workload}, {n} requests (prompt {}..{} tokens), gen {gen}, concurrency {conc}, \
@@ -498,7 +668,7 @@ fn bench(args: &Args) -> std::result::Result<(), String> {
         // Rotate the arm order every repetition so no arm always runs first.
         for k in 0..ARMS.len() {
             let arm = ARMS[(rep + k) % ARMS.len()];
-            let mut e = make_engine(arm, &vb, &cfg, blocks, bs, paged).map_err(err)?;
+            let mut e = make_engine(arm, &vb, &cfg, blocks, bs, &opts).map_err(err)?;
             let r = run(e.as_mut(), &prompts, conc, gen).map_err(err)?;
             drop(e);
             if rep >= warmup {
@@ -521,7 +691,7 @@ fn bench(args: &Args) -> std::result::Result<(), String> {
             num_blocks: blocks,
             enable_prefix_caching: arm == "kvcachex-prefix",
         };
-        counters.push((arm, counters_run(&vb, &cfg, kv, &prompts, conc, gen, paged)?));
+        counters.push((arm, counters_run(&vb, &cfg, kv, &prompts, conc, gen, &opts)?));
     }
 
     // Correctness: every arm's greedy outputs vs the native arm's, per repetition.
@@ -628,8 +798,9 @@ fn bench(args: &Args) -> std::result::Result<(), String> {
             device_json(vb.device())
         );
         o += &format!(
-            "  \"config\": {{\"workload\": {}, \"requests\": {n}, \"concurrency\": {conc}, \"gen_tokens\": {gen}, \"warmup\": {warmup}, \"reps\": {reps}, \"block_size\": {bs}, \"kv_blocks\": {blocks}, \"kvcachex_attention\": \"{attention}\", \"prompt_tokens\": [{}], \"decoding\": \"greedy\", \"batch_per_forward\": 1}},\n",
+            "  \"config\": {{\"workload\": {}, \"requests\": {n}, \"concurrency\": {conc}, \"gen_tokens\": {gen}, \"warmup\": {warmup}, \"reps\": {reps}, \"block_size\": {bs}, \"kv_blocks\": {blocks}, \"kvcachex_attention\": \"{attention}\", \"kvcachex_kv\": {}, \"prompt_tokens\": [{}], \"decoding\": \"greedy\", \"batch_per_forward\": 1}},\n",
             js(&workload),
+            js(&opts.label()),
             prompts.iter().map(|p| p.len().to_string()).collect::<Vec<_>>().join(",")
         );
         o += "  \"summary_median\": {\n";
@@ -652,10 +823,18 @@ fn bench(args: &Args) -> std::result::Result<(), String> {
         o += "\n  },\n  \"kvcachex_counters\": {\n";
         let cs: Vec<String> = counters
             .iter()
-            .map(|(arm, s)| {
+            .map(|(arm, (s, tier))| {
                 let c = &s.counters;
+                let tier = tier.map_or("null".to_string(), |t| {
+                    format!(
+                        "{{\"capacity_blocks\": {}, \"offloaded_blocks\": {}, \"offload_bytes\": {}, \"offload_ns\": {}, \"restored_blocks\": {}, \"restored_tokens\": {}, \"restore_bytes\": {}, \"restore_ns\": {}, \"host_evictions\": {}, \"offload_failures\": {}, \"restore_failures\": {}}}",
+                        t.capacity_blocks, t.offloaded_blocks, t.offload_bytes, t.offload_ns, t.restored_blocks,
+                        t.restored_tokens, t.restore_bytes, t.restore_ns, t.host_evictions, t.offload_failures,
+                        t.restore_failures
+                    )
+                });
                 format!(
-                    "    {}: {{\"prefix_query_blocks\": {}, \"prefix_hit_blocks\": {}, \"prefix_hit_tokens\": {}, \"prefix_revived_blocks\": {}, \"evictions\": {}, \"cow_copies\": {}, \"blocks_allocated\": {}, \"peak_used_blocks\": {}, \"total_blocks\": {}}}",
+                    "    {}: {{\"prefix_query_blocks\": {}, \"prefix_hit_blocks\": {}, \"prefix_hit_tokens\": {}, \"prefix_revived_blocks\": {}, \"evictions\": {}, \"cow_copies\": {}, \"blocks_allocated\": {}, \"peak_used_blocks\": {}, \"total_blocks\": {}, \"host_tier\": {tier}}}",
                     js(arm), c.prefix_query_blocks, c.prefix_hit_blocks, c.prefix_hit_tokens, c.prefix_revived_blocks,
                     c.evictions, c.cow_copies, c.blocks_allocated, s.peak_used_blocks, s.total_blocks
                 )
@@ -701,6 +880,249 @@ fn bench(args: &Args) -> std::result::Result<(), String> {
     }
     if identical.iter().any(|(_, same)| !same) {
         return Err("an arm's outputs differ from the native cache's outputs".into());
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------- quality
+
+/// Held-out text for teacher-forced perplexity (written for this benchmark, TinyStories style).
+const EVAL_TEXT: &str = "Once upon a time, there was a little girl named Lucy. She had a small red \
+    wagon that she loved very much. Every day, Lucy pulled her wagon to the park and filled it with \
+    leaves, sticks and pretty stones. One day, she saw a sad puppy sitting under a tree. The puppy \
+    was cold and hungry. Lucy put the puppy in her wagon and took it home. Her mom gave the puppy \
+    some warm milk and a soft blanket. The puppy wagged its tail and licked Lucy's face. Lucy was \
+    very happy. She named the puppy Max, and they played together every day after that.";
+
+#[derive(Debug, Default, Clone)]
+struct Quality {
+    label: String,
+    max_abs: f64,
+    sum_abs: f64,
+    n_logits: usize,
+    kl_sum: f64,
+    top1_agree: usize,
+    steps: usize,
+    greedy_match_prefix: usize,
+    greedy_match_total: usize,
+    greedy_tokens: usize,
+    nll: f64,
+    nll_tokens: usize,
+    bytes_per_slot: f64,
+    wall_s: f64,
+    prefix_hit_tokens: u64,
+}
+
+fn log_softmax(x: &[f32]) -> Vec<f64> {
+    let m = x.iter().cloned().fold(f32::NEG_INFINITY, f32::max) as f64;
+    let z: f64 = x.iter().map(|&v| (v as f64 - m).exp()).sum::<f64>().ln() + m;
+    x.iter().map(|&v| v as f64 - z).collect()
+}
+
+fn compare(q: &mut Quality, want: &[f32], got: &[f32]) {
+    for (a, b) in want.iter().zip(got) {
+        let d = (*a as f64 - *b as f64).abs();
+        q.max_abs = q.max_abs.max(d);
+        q.sum_abs += d;
+    }
+    q.n_logits += want.len();
+    let (lp, lq) = (log_softmax(want), log_softmax(got));
+    q.kl_sum += lp.iter().zip(&lq).map(|(p, q)| p.exp() * (p - q)).sum::<f64>();
+    q.top1_agree += (argmax(want) == argmax(got)) as usize;
+    q.steps += 1;
+}
+
+/// Teacher-forced NLL of `text` (token by token through decode, so every step reads the cache).
+fn nll(e: &mut dyn Engine, id: usize, text: &[u32]) -> Result<(f64, usize)> {
+    let (mut logits, _) = e.prefill(id, &text[..1])?;
+    let mut total = 0.0;
+    for &t in &text[1..] {
+        total -= log_softmax(&logits)[t as usize];
+        logits = e.decode(id, t)?;
+    }
+    e.finish(id)?;
+    Ok((total, text.len() - 1))
+}
+
+fn quality(args: &Args) -> std::result::Result<(), String> {
+    if let Some(path) = args.get("json") {
+        if std::path::Path::new(path).exists() {
+            return Err(format!("{path} exists; refusing to overwrite an earlier result"));
+        }
+    }
+    let (cfg, vb, tok, model_path) = load(args)?;
+    if vb.device().is_cuda() {
+        return Err("quality runs on the CPU only (the non-f32 formats are CPU backends)".into());
+    }
+    let gen = args.num("gen", 64)?.max(1);
+    let bs = args.num("block-size", 16)? as u32;
+    let mut prompts = trace("shared-prefix", 4, &tok)?;
+    prompts.extend(trace("unique", 4, &tok)?);
+    let eval = tok.encode(EVAL_TEXT, true);
+    let max_len = prompts.iter().map(Vec::len).max().unwrap_or(0).max(eval.len());
+    if max_len + gen > cfg.seq_len {
+        return Err(format!("prompt + gen exceeds the model context {}", cfg.seq_len));
+    }
+    let blocks = ((max_len + gen) as u32).div_ceil(bs) * 4;
+    let kv = CacheConfig {
+        block_size: bs,
+        num_blocks: blocks,
+        enable_prefix_caching: true,
+    };
+
+    // Reference: Candle's native cache. Greedy tokens and every step's logits.
+    let mut native = NativeEngine::new(vb.clone(), cfg.clone()).map_err(err)?;
+    let mut reference: Vec<(Vec<u32>, Vec<Vec<f32>>)> = Vec::new();
+    for (i, p) in prompts.iter().enumerate() {
+        let (mut l, _) = native.prefill(i, p).map_err(err)?;
+        let (mut toks, mut logits) = (Vec::new(), vec![l.clone()]);
+        for _ in 0..gen {
+            let t = argmax(&l);
+            toks.push(t);
+            l = native.decode(i, t).map_err(err)?;
+            logits.push(l.clone());
+        }
+        native.finish(i).map_err(err)?;
+        reference.push((toks, logits));
+    }
+    let (native_nll, nt) = nll(&mut native, 1000, &eval).map_err(err)?;
+    let native_ppl = (native_nll / nt as f64).exp();
+
+    let variant = |format: &str, residual: u32, paged: bool| KvOpts {
+        paged,
+        format: format.into(),
+        residual,
+        host_tier: 0,
+    };
+    let variants = [
+        variant("f32", 0, false),
+        variant("f32", 0, true),
+        variant("f16", 0, true),
+        variant("bf16", 0, true),
+        variant("int8", 1, true),
+        variant("int8", 0, true),
+    ];
+    let mut out = Vec::new();
+    for opts in &variants {
+        let t0 = Instant::now();
+        let q = with_kvx_engine(&vb, &cfg, kv, opts, &mut |e| {
+            let mut q = Quality {
+                label: opts.label(),
+                ..Quality::default()
+            };
+            for (i, p) in prompts.iter().enumerate() {
+                let (toks, logits) = &reference[i];
+                // Teacher-forced: feed the native greedy tokens, compare every step's logits.
+                let (l, _) = e.prefill(i, p)?;
+                compare(&mut q, &logits[0], &l);
+                for (k, &t) in toks.iter().enumerate() {
+                    let l = e.decode(i, t)?;
+                    compare(&mut q, &logits[k + 1], &l);
+                }
+                e.finish(i)?;
+                // Free-running greedy: how long the variant's own output stays identical.
+                let id = 100 + i;
+                let (mut l, _) = e.prefill(id, p)?;
+                let mut diverged = false;
+                for &t in toks.iter() {
+                    let mine = argmax(&l);
+                    if mine == t {
+                        q.greedy_match_total += 1;
+                        if !diverged {
+                            q.greedy_match_prefix += 1;
+                        }
+                    } else {
+                        diverged = true;
+                    }
+                    l = e.decode(id, mine)?;
+                }
+                q.greedy_tokens += toks.len();
+                e.finish(id)?;
+            }
+            let (s, n) = nll(e, 1000, &eval)?;
+            q.nll = s;
+            q.nll_tokens = n;
+            q.bytes_per_slot = e.storage_bytes_dyn() as f64 / e.slots_dyn() as f64;
+            q.prefix_hit_tokens = e.stats_dyn().counters.prefix_hit_tokens;
+            e.check().map_err(msg)?;
+            Ok(q)
+        })
+        .map_err(err)?;
+        let mut q = q;
+        q.wall_s = t0.elapsed().as_secs_f64();
+        out.push(q);
+    }
+
+    // Report.
+    let f32_bytes = out[0].bytes_per_slot;
+    println!(
+        "## KV format quality vs Candle's native cache ({}, {} prompts, {gen} greedy tokens each)\n",
+        model_path
+            .file_name()
+            .map_or("?".into(), |f| f.to_string_lossy().into_owned()),
+        prompts.len()
+    );
+    println!(
+        "Native eval perplexity: {native_ppl:.4} ({nt} tokens). Teacher-forced metrics compare each \
+         step's logits on the native greedy tokens; greedy = the variant's own free-running output.\n"
+    );
+    println!("| KV variant | bytes/slot | vs f32 | max abs logit err | mean abs err | mean KL | top-1 agree | greedy identical prefix | greedy match | eval ppl | Δppl |");
+    println!("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
+    for q in &out {
+        let ppl = (q.nll / q.nll_tokens as f64).exp();
+        println!(
+            "| {} | {:.0} | {:.3}x | {:.3e} | {:.3e} | {:.3e} | {}/{} | {}/{} | {}/{} | {:.4} | {:+.4} |",
+            q.label,
+            q.bytes_per_slot,
+            q.bytes_per_slot / f32_bytes,
+            q.max_abs,
+            q.sum_abs / q.n_logits as f64,
+            q.kl_sum / q.steps as f64,
+            q.top1_agree,
+            q.steps,
+            q.greedy_match_prefix,
+            q.greedy_tokens,
+            q.greedy_match_total,
+            q.greedy_tokens,
+            ppl,
+            ppl - native_ppl
+        );
+    }
+    if let Some(path) = args.get("json") {
+        let mut o = String::from("{\n");
+        o += &format!(
+            "  \"command\": \"quality\",\n  \"model\": {},\n  \"device\": {},\n  \"gen_tokens\": {gen},\n  \"block_size\": {bs},\n  \"kv_blocks\": {blocks},\n  \"prompts\": {},\n  \"eval_tokens\": {nt},\n  \"native_eval_ppl\": {},\n  \"variants\": [\n",
+            js(&model_path.display().to_string()),
+            device_json(vb.device()),
+            prompts.len(),
+            jf(native_ppl)
+        );
+        let rows: Vec<String> = out
+            .iter()
+            .map(|q| {
+                format!(
+                    "    {{\"kv\": {}, \"bytes_per_slot\": {}, \"max_abs_logit_err\": {}, \"mean_abs_logit_err\": {}, \"mean_kl\": {}, \"top1_agree\": {}, \"steps\": {}, \"greedy_identical_prefix\": {}, \"greedy_match\": {}, \"greedy_tokens\": {}, \"eval_nll\": {}, \"eval_tokens\": {}, \"prefix_hit_tokens\": {}, \"wall_s_indicative\": {}}}",
+                    js(&q.label),
+                    jf(q.bytes_per_slot),
+                    jf(q.max_abs),
+                    jf(q.sum_abs / q.n_logits as f64),
+                    jf(q.kl_sum / q.steps as f64),
+                    q.top1_agree,
+                    q.steps,
+                    q.greedy_match_prefix,
+                    q.greedy_match_total,
+                    q.greedy_tokens,
+                    jf(q.nll),
+                    q.nll_tokens,
+                    q.prefix_hit_tokens,
+                    jf(q.wall_s)
+                )
+            })
+            .collect();
+        o += &rows.join(",\n");
+        o += "\n  ]\n}\n";
+        std::fs::write(path, o).map_err(err)?;
+        eprintln!("wrote {path}");
     }
     Ok(())
 }

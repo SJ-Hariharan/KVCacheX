@@ -69,6 +69,19 @@ pub struct BlockCopy {
     pub slots: u32,
 }
 
+/// Content of a cached block that allocation evicted, reported (when
+/// [`CacheManager::set_record_evictions`] is on) so an offload tier can copy it out before the
+/// block is overwritten.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvictedBlock {
+    /// The block that held the content (its storage still holds it until the new owner writes).
+    pub block: BlockId,
+    pub namespace: u64,
+    pub parent_cid: u64,
+    pub cid: u64,
+    pub tokens: Vec<u32>,
+}
+
 /// Result of admitting a new sequence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Admission {
@@ -103,6 +116,8 @@ pub struct CacheManager {
     next_seq: u64,
     peak_used: u32,
     counters: Counters,
+    record_evictions: bool,
+    evicted: Vec<EvictedBlock>,
 }
 
 impl CacheManager {
@@ -114,6 +129,8 @@ impl CacheManager {
             next_seq: 1,
             peak_used: 0,
             counters: Counters::default(),
+            record_evictions: false,
+            evicted: Vec::new(),
         }
     }
 
@@ -154,7 +171,75 @@ impl CacheManager {
         if fresh.evicted {
             self.counters.evictions += 1;
         }
+        if let (true, Some((namespace, parent_cid, cid))) = (self.record_evictions, fresh.evicted_tag) {
+            self.evicted.push(EvictedBlock {
+                block: fresh.id,
+                namespace,
+                parent_cid,
+                cid,
+                tokens: self.pool.stale_tokens(fresh.id.index()).to_vec(),
+            });
+        }
         fresh.id
+    }
+
+    /// Records evicted content for [`Self::take_evictions`] (off by default).
+    pub fn set_record_evictions(&mut self, on: bool) {
+        self.record_evictions = on;
+        if !on {
+            self.evicted.clear();
+        }
+    }
+
+    /// Evictions since the last call. The storage of each listed block still holds the evicted
+    /// content until the block's new owner writes to it, so drain this **right after** the call
+    /// that allocated and before any write or copy-on-write copy.
+    pub fn take_evictions(&mut self) -> Vec<EvictedBlock> {
+        std::mem::take(&mut self.evicted)
+    }
+
+    /// Content id of the last published block of `seq` (the parent for its next full block),
+    /// and how many leading blocks are published.
+    pub fn prefix_chain(&self, seq: SeqId) -> Result<(u64, usize), CacheError> {
+        let s = self.seq(seq)?;
+        Ok((s.last_cid, s.published_blocks))
+    }
+
+    /// Marks the next `cids.len()` full blocks of `seq` as computed and publishes them with the
+    /// given content ids. For restoring blocks whose K/V the caller has just written from an
+    /// offload tier entry with that cid, whose parent is the sequence's current chain end.
+    ///
+    /// Requires `computed == published_blocks * block_size` (nothing computed past the chain)
+    /// and the blocks to be full prompt blocks. On `Err` nothing changed.
+    pub fn publish_restored(&mut self, seq: SeqId, cids: &[u64]) -> Result<(), CacheError> {
+        let bs = self.bs();
+        let s = self.seq(seq)?;
+        let first = s.published_blocks;
+        let end = (first + cids.len()) * bs;
+        if !self.cfg.enable_prefix_caching || s.computed != first * bs || end > s.tokens.len() {
+            return Err(CacheError::InvalidComputed {
+                seq,
+                requested: end,
+                computed: s.computed,
+                len: s.tokens.len(),
+            });
+        }
+        let s = self.seqs.get_mut(&seq.0).expect("checked");
+        for (i, &cid) in cids.iter().enumerate() {
+            let b = first + i;
+            let idx = s.blocks[b].index();
+            debug_assert_eq!(self.pool.ref_count(idx), 1, "restore target must be exclusive");
+            let toks = &s.tokens[b * bs..(b + 1) * bs];
+            s.last_cid = self
+                .pool
+                .register_with_cid(idx, s.namespace, s.last_cid, toks, cid);
+            if self.pool.is_cached(idx) {
+                self.counters.blocks_registered += 1;
+            }
+            s.published_blocks += 1;
+        }
+        s.computed = end;
+        Ok(())
     }
 
     /// Number of blocks a prompt of `prompt` tokens would take from the free queue right now,

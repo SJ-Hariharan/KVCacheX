@@ -10,8 +10,10 @@
 //!
 //! # Contract (see ADR-0005)
 //!
-//! * Layout of one block (row-major): `[layer][K=0|V=1][slot][kv_head * head_dim]`, `f32`
-//!   elements whatever [`crate::DType`] the geometry names (dtype affects estimates only).
+//! * Layout of one block (row-major): `[layer][K=0|V=1][slot][kv_head * head_dim]`. The API
+//!   exchanges `f32`; a backend stores elements in its [`StorageFormat`] (`f32`, `f16` or
+//!   `bf16`, see [`format`]) or, for [`quant::QuantizedKvStorage`], as packed int8 plus scales.
+//!   [`KvStorage::storage_bytes`] reports the bytes actually held.
 //! * Writes and reads cover `n >= 1` *consecutive slots of one block and one layer*, which are
 //!   contiguous in this layout. A backend can move them with one transfer per K/V plane.
 //! * Reads copy into caller buffers (`read_slots_into`). Borrowed access to stored values exists
@@ -27,14 +29,20 @@
 mod cpu;
 #[cfg(feature = "cuda-api")]
 pub mod cuda;
+pub mod format;
+pub mod quant;
 
 use std::fmt;
 use std::sync::OnceLock;
 
 pub use cpu::CpuKvStorage;
+pub use format::StorageFormat;
 
 use crate::error::CacheError;
 use crate::geometry::ModelGeometry;
+use crate::identity::{
+    IdentityError, ModelIdentity, NamespaceRegistry, RequestIdentity, REGISTRY_NAMESPACE_BASE,
+};
 use crate::manager::{Admission, BlockCopy, CacheConfig, CacheManager, SeqId};
 use crate::pool::BlockId;
 
@@ -70,6 +78,18 @@ pub enum StorageError {
     /// The device or driver reported an error (allocation, copy, synchronization).
     /// The backend's state should be treated as lost.
     Device(String),
+    /// A finite value cannot be stored in the backend's format (it would overflow to infinity).
+    /// Nothing was written.
+    Unrepresentable {
+        what: &'static str,
+        index: usize,
+        /// The rejected value's `f32` bits (`f32::from_bits` to recover it).
+        value_bits: u32,
+        format: StorageFormat,
+    },
+    /// The backend does not support this operation or configuration (for example a borrowed
+    /// `f32` read from `f16` storage, or a non-`f32` format on the CUDA backend).
+    Unsupported(String),
 }
 
 impl StorageError {
@@ -91,6 +111,17 @@ impl fmt::Display for StorageError {
             StorageError::SizeOverflow => f.write_str("storage size overflows usize"),
             StorageError::Unavailable(m) => write!(f, "storage device unavailable: {m}"),
             StorageError::Device(m) => write!(f, "device error: {m}"),
+            StorageError::Unrepresentable {
+                what,
+                index,
+                value_bits,
+                format,
+            } => write!(
+                f,
+                "{what}[{index}] = {:e} overflows {format} storage",
+                f32::from_bits(*value_bits)
+            ),
+            StorageError::Unsupported(m) => write!(f, "unsupported: {m}"),
         }
     }
 }
@@ -106,6 +137,18 @@ pub trait KvStorage {
     /// Elements of K (or V) for one token in one layer (`num_kv_heads * head_dim`).
     fn token_width(&self) -> usize {
         self.layout().width
+    }
+
+    /// Physical element format of stored values. Quantized backends report the format of their
+    /// full-precision residual and describe themselves through their own API.
+    fn format(&self) -> StorageFormat {
+        StorageFormat::F32
+    }
+
+    /// Bytes this backend holds for K/V (payload plus any scales and residual buffers),
+    /// excluding small fixed-size metadata. Defaults to the `f32` size of the layout.
+    fn storage_bytes(&self) -> usize {
+        self.layout().total_bytes().unwrap_or(usize::MAX)
     }
 
     /// Stores K and V for `n = k.len() / token_width` consecutive slots starting at `slot` in
@@ -285,19 +328,30 @@ impl BlockLayout {
 /// than serving possibly corrupt KV. Metadata accessors keep working for diagnosis.
 #[derive(Debug)]
 pub struct PagedKvCache<S: KvStorage = CpuKvStorage> {
-    manager: CacheManager,
-    storage: S,
+    pub(crate) manager: CacheManager,
+    pub(crate) storage: S,
     /// Set once, never cleared. A `OnceLock` so `&self` reads can poison on fatal errors.
     poisoned: OnceLock<StorageError>,
+    /// Optional host offload tier ([`crate::offload`]).
+    pub(crate) host: Option<crate::offload::HostTier>,
+    /// Optional identity registry ([`crate::identity`]).
+    registry: Option<NamespaceRegistry>,
 }
 
 impl PagedKvCache<CpuKvStorage> {
     pub fn new_cpu(geom: &ModelGeometry, cfg: CacheConfig) -> Self {
-        PagedKvCache {
-            storage: CpuKvStorage::new(geom, cfg.block_size, cfg.num_blocks),
-            manager: CacheManager::new(cfg),
-            poisoned: OnceLock::new(),
-        }
+        Self::with_storage(cfg, CpuKvStorage::new(geom, cfg.block_size, cfg.num_blocks))
+            .expect("storage built for this config")
+    }
+
+    /// Host cache storing values in `format` (`f32`, `f16` or `bf16`).
+    pub fn new_cpu_with_format(
+        geom: &ModelGeometry,
+        cfg: CacheConfig,
+        format: StorageFormat,
+    ) -> Result<Self, CacheError> {
+        let st = CpuKvStorage::try_with_format(geom, cfg.block_size, cfg.num_blocks, format)?;
+        Self::with_storage(cfg, st)
     }
 
     /// Zero-copy view of a position's K and V (host storage only).
@@ -325,7 +379,45 @@ impl<S: KvStorage> PagedKvCache<S> {
             manager: CacheManager::new(cfg),
             storage,
             poisoned: OnceLock::new(),
+            host: None,
+            registry: None,
         })
+    }
+
+    /// Binds the cache to one model identity ([`crate::identity`]). From then on, use
+    /// [`Self::create_sequence_as`]; raw namespaces at or above
+    /// [`crate::identity::REGISTRY_NAMESPACE_BASE`] are refused so they cannot alias interned ones.
+    /// The identity's layer count and `num_kv_heads * head_dim` must match the storage layout.
+    pub fn set_identity(&mut self, model: ModelIdentity) -> Result<(), CacheError> {
+        let l = self.storage.layout();
+        let width = model.num_kv_heads as usize * model.head_dim as usize;
+        if model.num_layers as usize != l.layers || width != l.width {
+            return Err(CacheError::Identity(IdentityError::GeometryMismatch(format!(
+                "identity has {} layers x width {width}, storage has {} x {}",
+                model.num_layers, l.layers, l.width
+            ))));
+        }
+        self.registry = Some(NamespaceRegistry::new(model));
+        Ok(())
+    }
+
+    pub fn identity(&self) -> Option<&NamespaceRegistry> {
+        self.registry.as_ref()
+    }
+
+    /// Admits a sequence for a request identity: KV is shared only with requests whose
+    /// [`RequestIdentity`] is equal. Requires [`Self::set_identity`].
+    pub fn create_sequence_as(
+        &mut self,
+        req: &RequestIdentity,
+        prompt: &[u32],
+    ) -> Result<Admission, CacheError> {
+        let reg = self
+            .registry
+            .as_mut()
+            .ok_or(CacheError::Identity(IdentityError::ModelMismatch))?;
+        let ns = reg.namespace(req).map_err(CacheError::Identity)?;
+        self.admit(ns, prompt)
     }
 
     pub fn manager(&self) -> &CacheManager {
@@ -339,7 +431,7 @@ impl<S: KvStorage> PagedKvCache<S> {
         self.poisoned.get()
     }
 
-    fn check_poison(&self) -> Result<(), CacheError> {
+    pub(crate) fn check_poison(&self) -> Result<(), CacheError> {
         match self.poisoned.get() {
             Some(e) => Err(CacheError::Poisoned(e.clone())),
             None => Ok(()),
@@ -352,7 +444,7 @@ impl<S: KvStorage> PagedKvCache<S> {
     }
 
     /// Maps a storage result; a fatal error poisons the cache.
-    fn storage_result<T>(&self, r: Result<T, StorageError>) -> Result<T, CacheError> {
+    pub(crate) fn storage_result<T>(&self, r: Result<T, StorageError>) -> Result<T, CacheError> {
         r.map_err(|e| {
             if e.is_fatal() {
                 self.set_poison(&e);
@@ -370,9 +462,22 @@ impl<S: KvStorage> PagedKvCache<S> {
         })
     }
 
+    /// Admits a sequence in a raw `namespace` (see [`CacheConfig`]). With a host tier, evicted
+    /// blocks are offloaded and further prefix blocks restored from the tier; `cached_tokens`
+    /// then counts both primary hits and restored tokens.
     pub fn create_sequence(&mut self, namespace: u64, prompt: &[u32]) -> Result<Admission, CacheError> {
+        if self.registry.is_some() && namespace >= REGISTRY_NAMESPACE_BASE {
+            return Err(CacheError::Identity(IdentityError::ReservedNamespace(namespace)));
+        }
+        self.admit(namespace, prompt)
+    }
+
+    fn admit(&mut self, namespace: u64, prompt: &[u32]) -> Result<Admission, CacheError> {
         self.check_poison()?;
-        self.manager.create_sequence(namespace, prompt)
+        let mut adm = self.manager.create_sequence(namespace, prompt)?;
+        self.offload_evicted()?;
+        adm.cached_tokens += self.restore_from_host(&adm, namespace)?;
+        Ok(adm)
     }
 
     /// Reserves slots for `tokens` and performs any copy-on-write block copies in storage.
@@ -382,7 +487,10 @@ impl<S: KvStorage> PagedKvCache<S> {
     /// poisons the cache, whether or not the storage reports it as fatal.
     pub fn append_tokens(&mut self, seq: SeqId, tokens: &[u32]) -> Result<(), CacheError> {
         self.check_poison()?;
-        for c in self.manager.append_tokens(seq, tokens)? {
+        let copies = self.manager.append_tokens(seq, tokens)?;
+        // Evicted blocks may be copy targets: offload their old contents first.
+        self.offload_evicted()?;
+        for c in copies {
             if let Err(e) = self.storage.copy_block(c) {
                 self.set_poison(&e);
                 return Err(CacheError::Storage(e));
@@ -513,7 +621,11 @@ impl<S: KvStorage> PagedKvCache<S> {
         self.manager.release(seq)
     }
 
+    /// Drops cached content from free primary blocks and the whole host tier.
     pub fn clear_prefix_cache(&mut self) -> u32 {
+        if let Some(h) = self.host.as_mut() {
+            h.clear();
+        }
         self.manager.clear_prefix_cache()
     }
 

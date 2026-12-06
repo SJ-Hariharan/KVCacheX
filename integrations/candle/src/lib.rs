@@ -13,5 +13,5 @@ pub mod tokenizer;
 pub mod weights;
 
 pub use engine::{argmax, Engine, KvxEngine, NativeEngine, Prefill};
-pub use model::{KvState, PagedLlama};
+pub use model::{HostKv, KvState, KvTensors, PagedLlama};
 pub use tokenizer::Tokenizer;

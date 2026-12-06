@@ -25,7 +25,12 @@ else following [GPU_VALIDATION.md](GPU_VALIDATION.md). Nothing is independently 
 
 | component | status | evidence |
 |---|---|---|
-| memory geometry (MHA / GQA / MQA; dtype sizes) | implemented | CPU-verified. Dtypes size **estimates only**: storage is always f32 |
+| memory geometry (MHA / GQA / MQA; dtype sizes) | implemented | CPU-verified (estimates; real pools report `storage_bytes`) |
+| storage formats: f32 / f16 / bf16 on the CPU (checked round-to-nearest-even conversions, exact byte accounting) | implemented | CPU-verified (exhaustive over all 65,536 half patterns); CUDA storage is f32 only |
+| int8 KV (`QuantizedKvStorage`: per-token-per-head absmax, f32 residual for unsealed blocks) | implemented, CPU reference | CPU-verified; quality vs native on stories15M in [results/candle-kv-variants/](results/candle-kv-variants/QUALITY.md). Not KIVI; no GPU kernel |
+| cache identity (`ModelIdentity` + exactly interned `RequestIdentity`: tenant, adapter, salt) | implemented | CPU-verified; see [docs/security.md](docs/security.md) |
+| CPU paged attention (`PagedKvCache::attend`: causal prefill/decode, GQA/MQA, sliding window, block-table walk) | implemented, reference (untuned) | CPU-verified vs a dense f64 reference and, end to end, vs Candle's native cache (greedy text identical on stories15M) |
+| host offload tier (evicted prefix blocks copied to bounded host memory, restored under their content id) | implemented, synchronous | CPU-verified (model-based tests incl. a mutation check); over CUDA storage: compiled, GPU test written, **never run on a GPU** |
 | block pool: ref counts, generation-checked handles, clean-first free/LRU queue | implemented | CPU-verified (unit + model-based property tests) |
 | sequence lifecycle: create / append / mark_computed / fork (COW) / release | implemented | CPU-verified; failure-atomic `OutOfBlocks` |
 | exact prefix cache (token-verified, collision-proof), LRU eviction | implemented | CPU-verified, incl. forced-collision (`degenerate-hash`) mode |
@@ -36,7 +41,7 @@ else following [GPU_VALIDATION.md](GPU_VALIDATION.md). Nothing is independently 
 | Candle integration, CUDA (KVCacheX K/V on Candle's stream, paged attention) | implemented | compiled; GPU, author (T4): tokens identical to Candle's CUDA cache |
 | thread-safe wrapper (`Mutex`) | implemented | stress-tested; does **not** scale with threads (single-owner by design) |
 | contiguous baseline, scheduler simulator, metadata benchmarks | implemented | CPU-verified; simulator deterministic per seed |
-| f16/bf16/fp8 storage, CPU offload, KV quantization, H2O/StreamingLLM, batching across sequences | **not implemented** | — |
+| f16/bf16/int8 on CUDA, fp8, async/pinned transfers, disk tier, priority eviction, H2O/StreamingLLM eviction, batching across sequences | **not implemented** | — |
 
 KVCacheX is a **KV-cache memory manager**, not an inference engine: it has no scheduler for real compute, no
 continuous batching and no server. An external adapter in the separate MiniInfer project uses `PagedKvCache`
@@ -204,10 +209,63 @@ fn main() -> Result<(), CacheError> {
 }
 ```
 
+## Formats, identity, paged attention and offload
+
+This example also runs as a doctest:
+
+```rust
+use kvcachex::identity::{ModelIdentity, PositionEncoding, RequestIdentity};
+use kvcachex::{geometry::ModelGeometry, AttentionParams, CacheConfig, PagedKvCache, StorageFormat};
+
+fn main() -> Result<(), kvcachex::CacheError> {
+    let geom = ModelGeometry::preset("tiny").unwrap();
+    let cfg = CacheConfig { block_size: 16, num_blocks: 64, enable_prefix_caching: true };
+    // Half the bytes of f32; writes are rounded to nearest even and checked for overflow.
+    let mut cache = PagedKvCache::new_cpu_with_format(&geom, cfg, StorageFormat::F16)?;
+    cache.enable_host_tier(256)?;                       // evicted prefixes go to host memory
+    cache.set_identity(ModelIdentity {
+        model: "tiny".into(),
+        weights_revision: "sha256:0123".into(),
+        num_layers: geom.num_layers,
+        num_query_heads: geom.num_query_heads,
+        num_kv_heads: geom.num_kv_heads,
+        head_dim: geom.head_dim,
+        kv_format: "f16".into(),
+        position: PositionEncoding::rope(10_000.0, geom.head_dim),
+        attention_window: None,
+        tokenizer: "tiny-tok@1".into(),
+    })?;
+    let alice = RequestIdentity { tenant: "alice".into(), ..Default::default() };
+
+    let prompt: Vec<u32> = (0..20).collect();
+    let a = cache.create_sequence_as(&alice, &prompt)?;
+    let w = (geom.num_kv_heads * geom.head_dim) as usize;
+    for layer in 0..geom.num_layers {                   // prefill: write all K/V of one layer at once
+        let kv = vec![0.5f32; prompt.len() * w];
+        cache.write_range(a.seq, 0, layer, &kv, &kv)?;
+    }
+    cache.mark_computed(a.seq, prompt.len())?;
+
+    // Paged attention for the last position, reading K/V through the block table.
+    let p = AttentionParams::for_geometry(&geom);
+    let q = vec![0.1f32; p.num_heads * p.head_dim];
+    let mut out = vec![0f32; q.len()];
+    cache.attend(a.seq, 0, prompt.len() - 1, &q, &mut out, &p)?;
+    assert!((out[0] - 0.5).abs() < 1e-3);               // all V are 0.5 (exact in f16)
+    let (primary, host) = cache.bytes_by_tier();
+    assert!(primary > 0 && host > 0);
+    Ok(())
+}
+```
+
 ## Documentation
 * [GPU_VALIDATION.md](GPU_VALIDATION.md): GPU test and benchmark runbook (for whoever has an NVIDIA GPU)
 * [KVCacheX_IMPLEMENTATION_REPORT.md](KVCacheX_IMPLEMENTATION_REPORT.md): what the GPU-validation release changed and verified
 * [docs/design.md](docs/design.md): problem, research survey with citations, architecture, invariants
+* [docs/research.md](docs/research.md): sources checked 2026-12-01 (vLLM, FlashInfer, KIVI, TensorRT-LLM, LMCache) and what was taken from each
+* [docs/security.md](docs/security.md): threat note on cache sharing, namespaces and tenants
+* [docs/windows-nvidia.md](docs/windows-nvidia.md): Windows + NVIDIA validation in PowerShell (instructions only, never run)
+* [results/candle-kv-variants/](results/candle-kv-variants/REPORT.md): KV formats, CPU paged attention and host offload on stories15M (CPU)
 * [docs/adr/](docs/adr): architecture decision records
 * [docs/benchmarking.md](docs/benchmarking.md): methodology, what is and is not measured
 * [integrations/candle](integrations/candle/README.md): Candle reference integration, tests and benchmark

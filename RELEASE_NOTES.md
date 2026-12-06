@@ -1,3 +1,44 @@
+# Unreleased: storage formats, cache identity, CPU paged attention, int8 KV, host tier (branch `kvx/coherent-system`)
+
+Builds on the GPU-validation release below. Design record: [ADR-0007](docs/adr/0007-formats-identity-cpu-attention-offload.md).
+Report with commands and results: [KVCacheX_COHERENT_SYSTEM_REPORT.md](KVCacheX_COHERENT_SYSTEM_REPORT.md).
+**Everything new is CPU-verified only. No GPU ran this branch.**
+
+**Added**
+- `StorageFormat` (f32/f16/bf16) for `CpuKvStorage` (`try_with_format`, `PagedKvCache::new_cpu_with_format`),
+  with checked round-to-nearest-even conversions in `storage::format`. Tests are exhaustive over every half bit
+  pattern and every rounding midpoint. Writes that would overflow are rejected with nothing written.
+  `KvStorage::format()` and `KvStorage::storage_bytes()` give exact byte accounting.
+- `QuantizedKvStorage`: packed int8 with one f32 absmax scale per (token, head), K and V alike, plus a bounded
+  f32 residual for unsealed (newest) blocks. Non-finite inputs are rejected. CPU reference only; not KIVI.
+- `kvcachex::attention`: `PagedKvCache::attend`, CPU paged causal attention (prefill and decode, GQA/MQA,
+  sliding window) that walks the block table with an online softmax. Tested against a dense f64 reference on
+  f32, f16, bf16 and int8 storage, at block boundaries, and with shared prefixes and COW forks.
+- `kvcachex::identity`: `ModelIdentity`, `RequestIdentity` and the exact `NamespaceRegistry`;
+  `PagedKvCache::set_identity` / `create_sequence_as`. Raw namespaces ≥ 2^63 are refused once an identity is set.
+- `kvcachex::offload`: a host tier (`PagedKvCache::enable_host_tier`, `bytes_by_tier`, `TierStats`). The
+  manager APIs behind it are `set_record_evictions`, `take_evictions`, `prefix_chain` and `publish_restored`.
+- Candle integration: CPU paged attention (`--attention paged`), `--kv-format f32|f16|bf16|int8`,
+  `--residual-blocks`, `--host-tier`, `bench --kv-blocks N|min`, a `revisit` workload, and a `quality` command.
+  New tests in `tests/kv_variants.rs`; the real-model test also checks CPU paged attention.
+- `scripts/kv_variants_bench.sh` and `scripts/kv_variants_report.py`, generating `results/candle-kv-variants/`.
+- Docs: `docs/research.md`, `docs/security.md`, `docs/windows-nvidia.md` (never run), and
+  `scripts/run_lab_validation.ps1`, and `scripts/kv_variants_revisit_bench.ps1` for native Windows lab runs.
+
+**Fixed during this work**
+- The host tier could orphan an entry when identical content was registered again under a new content id
+  (two requests decoding the same tokens). The kvx-candle benchmark's invariant check found it. The newer copy
+  now replaces the entry, with a regression test.
+
+**Migration**
+- `StorageError` has new variants `Unrepresentable { what, index, value_bits, format }` and `Unsupported(String)`.
+  `CacheError` has `Identity(IdentityError)`. Exhaustive `match`es outside the crate need new arms. All three
+  enums keep `PartialEq + Eq`.
+- `KvStorage` has two new methods with default implementations, so existing backends compile unchanged.
+- `kvx-candle --attention` now defaults to `gather` on the CPU (unchanged behaviour) and `paged` on CUDA. On
+  the CPU, `--attention paged` used to be accepted and ignored; it now selects KVCacheX's CPU paged attention.
+- The bench JSON adds `config.kvcachex_kv` and `kvcachex_counters.*.host_tier`.
+
 # Unreleased: GPU-validation release (branch `kvx/gpu-validation-release`)
 
 Commits the Candle CUDA / paged-attention milestone below (until now uncommitted), fixes the correctness

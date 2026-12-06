@@ -1,0 +1,19 @@
+{
+  "command": "quality",
+  "model": "/Users/hariharan/Desktop/claude/kvcachex/integrations/candle/models/stories15M.bin",
+  "device": {"kind": "cpu"},
+  "gen_tokens": 64,
+  "block_size": 16,
+  "kv_blocks": 52,
+  "prompts": 8,
+  "eval_tokens": 138,
+  "native_eval_ppl": 2.9942,
+  "variants": [
+    {"kv": "f32/gather", "bytes_per_slot": 13824.0000, "max_abs_logit_err": 0.0000, "mean_abs_logit_err": 0.0000, "mean_kl": 0.0000, "top1_agree": 520, "steps": 520, "greedy_identical_prefix": 512, "greedy_match": 512, "greedy_tokens": 512, "eval_nll": 151.3436, "eval_tokens": 138, "prefix_hit_tokens": 896, "wall_s_indicative": 3.8612},
+    {"kv": "f32/paged", "bytes_per_slot": 13824.0000, "max_abs_logit_err": 0.0000, "mean_abs_logit_err": 0.0000, "mean_kl": 0.0000, "top1_agree": 520, "steps": 520, "greedy_identical_prefix": 512, "greedy_match": 512, "greedy_tokens": 512, "eval_nll": 151.3435, "eval_tokens": 138, "prefix_hit_tokens": 896, "wall_s_indicative": 3.7764},
+    {"kv": "f16/paged", "bytes_per_slot": 6912.0000, "max_abs_logit_err": 0.0104, "mean_abs_logit_err": 0.0010, "mean_kl": 0.0000, "top1_agree": 520, "steps": 520, "greedy_identical_prefix": 512, "greedy_match": 512, "greedy_tokens": 512, "eval_nll": 151.3627, "eval_tokens": 138, "prefix_hit_tokens": 896, "wall_s_indicative": 4.1575},
+    {"kv": "bf16/paged", "bytes_per_slot": 6912.0000, "max_abs_logit_err": 0.1321, "mean_abs_logit_err": 0.0080, "mean_kl": 0.0000, "top1_agree": 520, "steps": 520, "greedy_identical_prefix": 512, "greedy_match": 512, "greedy_tokens": 512, "eval_nll": 151.3910, "eval_tokens": 138, "prefix_hit_tokens": 896, "wall_s_indicative": 3.8249},
+    {"kv": "int8(r=1)/paged", "bytes_per_slot": 4009.8462, "max_abs_logit_err": 0.2784, "mean_abs_logit_err": 0.0146, "mean_kl": 0.0001, "top1_agree": 518, "steps": 520, "greedy_identical_prefix": 387, "greedy_match": 391, "greedy_tokens": 512, "eval_nll": 151.0979, "eval_tokens": 138, "prefix_hit_tokens": 896, "wall_s_indicative": 3.7982},
+    {"kv": "int8(r=0)/paged", "bytes_per_slot": 3744.0000, "max_abs_logit_err": 0.3379, "mean_abs_logit_err": 0.0238, "mean_kl": 0.0002, "top1_agree": 518, "steps": 520, "greedy_identical_prefix": 419, "greedy_match": 420, "greedy_tokens": 512, "eval_nll": 151.1802, "eval_tokens": 138, "prefix_hit_tokens": 896, "wall_s_indicative": 4.1404}
+  ]
+}

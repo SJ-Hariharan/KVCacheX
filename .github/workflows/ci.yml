@@ -125,7 +125,8 @@ jobs:
         shell: bash
         run: |
           bash -n scripts/run_gpu_validation.sh
-          python3 -m py_compile scripts/gpu_env.py scripts/gpu_summary.py
+          bash -n scripts/kv_variants_bench.sh scripts/run_lab_validation.sh scripts/kv_variants_revisit_bench.sh
+          python3 -m py_compile scripts/gpu_env.py scripts/gpu_summary.py scripts/kv_variants_report.py
           set +e
           ./scripts/run_gpu_validation.sh --quick; rc=$?
           set -e
