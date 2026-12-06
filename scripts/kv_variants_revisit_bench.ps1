@@ -8,7 +8,8 @@ $envInfo | Set-Content "$Out/environment.txt"
 Push-Location integrations/candle
 try { & cargo build --locked --offline --release --features cuda --bin kvx-candle *> "$root/$Out/logs/build.log"; $buildRc=$LASTEXITCODE } finally { Pop-Location }
 "exit_code=$buildRc" | Add-Content "$Out/logs/build.log"; if ($buildRc -ne 0) { exit $buildRc }
-$bin = (Resolve-Path integrations/candle/target/release/kvx-candle).Path
+$bin = Join-Path $root 'integrations/candle/target/release/kvx-candle.exe'
+if (-not (Test-Path $bin)) { $bin = Join-Path $root 'integrations/candle/target/release/kvx-candle' }
 for ($r=1; $r -le $Reps; $r++) {
   $seq = if ($r % 2) { @(0,64,64,0) } else { @(64,0,0,64) }
   for ($j=0; $j -lt 4; $j++) {
