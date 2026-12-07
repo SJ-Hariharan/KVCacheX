@@ -66,5 +66,6 @@ pub use stats::{CacheStats, Counters};
 pub use storage::cuda::{CudaDeviceInfo, CudaKvStorage};
 pub use storage::quant::{QuantStats, QuantizedKvStorage};
 pub use storage::{
-    BlockLayout, CpuKvStorage, KvStorage, PagedKvCache, Residency, StorageError, StorageFormat,
+    BlockLayout, CpuKvStorage, KvRun, KvStorage, PagedKvCache, Residency, SlotsRef, StorageError,
+    StorageFormat,
 };

@@ -35,7 +35,7 @@ pub mod quant;
 use std::fmt;
 use std::sync::OnceLock;
 
-pub use cpu::CpuKvStorage;
+pub use cpu::{CpuKvStorage, SlotsRef};
 pub use format::StorageFormat;
 
 use crate::error::CacheError;
@@ -338,6 +338,17 @@ pub struct PagedKvCache<S: KvStorage = CpuKvStorage> {
     registry: Option<NamespaceRegistry>,
 }
 
+/// Borrowed K/V of `len` consecutive positions `start..start + len` that share one block
+/// (see [`PagedKvCache::read_runs`]). `k` and `v` hold `len * token_width` stored elements,
+/// position-major (`[position][kv_head][dim]`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KvRun<'a> {
+    pub start: usize,
+    pub len: usize,
+    pub k: SlotsRef<'a>,
+    pub v: SlotsRef<'a>,
+}
+
 impl PagedKvCache<CpuKvStorage> {
     pub fn new_cpu(geom: &ModelGeometry, cfg: CacheConfig) -> Self {
         Self::with_storage(cfg, CpuKvStorage::new(geom, cfg.block_size, cfg.num_blocks))
@@ -352,6 +363,57 @@ impl PagedKvCache<CpuKvStorage> {
     ) -> Result<Self, CacheError> {
         let st = CpuKvStorage::try_with_format(geom, cfg.block_size, cfg.num_blocks, format)?;
         Self::with_storage(cfg, st)
+    }
+
+    /// Zero-copy views of the K/V of positions `range` of `seq` in `layer`, one [`KvRun`] per
+    /// block the range touches, in position order. One block-table walk for the whole range
+    /// (instead of one lookup per position, as [`Self::read`] does), and it works for every host
+    /// format: the runs borrow the stored values (`f32`, or F16/BF16 codes) without decoding.
+    ///
+    /// Every position in `range` must be below the sequence length. As with
+    /// [`Self::read_range_into`], positions that were never written hold stale contents.
+    pub fn read_runs(
+        &self,
+        seq: SeqId,
+        layer: u32,
+        range: std::ops::Range<usize>,
+    ) -> Result<Vec<KvRun<'_>>, CacheError> {
+        self.check_poison()?;
+        if range.start > range.end {
+            return Err(CacheError::Storage(StorageError::OutOfRange {
+                what: "range start (after end)",
+                value: range.start,
+                limit: range.end,
+            }));
+        }
+        let len = self.manager.len(seq)?;
+        if range.end > len {
+            return Err(CacheError::PositionOutOfRange {
+                seq,
+                pos: range.end - 1,
+                len,
+            });
+        }
+        let bs = self.manager.config().block_size as usize;
+        let table = self.manager.block_table(seq)?;
+        let mut runs = Vec::with_capacity(range.len().div_ceil(bs) + 1);
+        let mut pos = range.start;
+        while pos < range.end {
+            let slot = pos % bs;
+            let n = (bs - slot).min(range.end - pos);
+            // Same error handling as `read`: a bad layer is an argument error, not a fault.
+            let (k, v) = self
+                .storage
+                .read_slots_ref(table[pos / bs], slot as u32, layer, n)?;
+            runs.push(KvRun {
+                start: pos,
+                len: n,
+                k,
+                v,
+            });
+            pos += n;
+        }
+        Ok(runs)
     }
 
     /// Zero-copy view of a position's K and V (host storage only).

@@ -76,6 +76,62 @@ impl CpuKvStorage {
     }
 }
 
+/// Borrowed stored values of a run of consecutive slots of one (layer, K or V) plane, in the
+/// storage's own format: `n * token_width` elements, slot-major (`[slot][kv_head][dim]`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SlotsRef<'a> {
+    /// `f32` storage.
+    F32(&'a [f32]),
+    /// 16-bit codes of an F16 or BF16 [`StorageFormat`]; decode with [`format::decode`].
+    Half(&'a [u16], StorageFormat),
+}
+
+impl SlotsRef<'_> {
+    /// Number of stored elements.
+    pub fn len(&self) -> usize {
+        match self {
+            SlotsRef::F32(x) => x.len(),
+            SlotsRef::Half(x, _) => x.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Format of the stored values.
+    pub fn format(&self) -> StorageFormat {
+        match self {
+            SlotsRef::F32(_) => StorageFormat::F32,
+            SlotsRef::Half(_, f) => *f,
+        }
+    }
+}
+
+impl CpuKvStorage {
+    /// Zero-copy view of `n` consecutive slots `slot..slot + n` of one block and layer, in the
+    /// stored format (no decoding, so it works for every host format). The run must lie inside
+    /// the block.
+    pub fn read_slots_ref(
+        &self,
+        block: BlockId,
+        slot: u32,
+        layer: u32,
+        n: usize,
+    ) -> Result<(SlotsRef<'_>, SlotsRef<'_>), StorageError> {
+        let w = self.layout.width;
+        let len = n.checked_mul(w).ok_or(StorageError::SizeOverflow)?;
+        let (k, v, len) = self.layout.slot_range(block, slot, layer, len, len)?;
+        Ok(match &self.data {
+            Buf::F32(d) => (SlotsRef::F32(&d[k..k + len]), SlotsRef::F32(&d[v..v + len])),
+            Buf::Half(d, f) => (
+                SlotsRef::Half(&d[k..k + len], *f),
+                SlotsRef::Half(&d[v..v + len], *f),
+            ),
+        })
+    }
+}
+
 fn put(data: &mut Buf, ko: usize, vo: usize, k: &[f32], v: &[f32]) -> Result<(), StorageError> {
     let n = k.len();
     match data {
