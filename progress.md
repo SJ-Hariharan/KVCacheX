@@ -1,6 +1,17 @@
 # Progress
 
-_Last updated: 2026-12-01 (branch `kvx/coherent-system`: storage formats, identity, CPU paged attention, int8 KV, host tier; CPU-verified, no GPU run)_
+_Last updated: 2026-12-08 (branch `kvx/borrowed-runs` on `kvx/coherent-system`: borrowed block-run reads; CPU-verified, no GPU run)_
+
+## Done (2026-12-08, branch `kvx/borrowed-runs`, commit `05fbe49`)
+- `PagedKvCache::<CpuKvStorage>::read_runs(seq, layer, range) -> Vec<KvRun>`: zero-copy K/V of a position range,
+  one `KvRun` per block, in the stored format (`SlotsRef::F32` or F16/BF16 codes), from one block-table walk.
+  Before, the only borrowed read was `read` (one slot lookup per position, f32 storage only).
+- Consumer and evidence: MiniInfer's CPU paged decode attention (pinned to `05fbe49`); there, slot-lookup time per
+  token fell 12-17x and f16 storage became usable in place (MiniInfer `ENGINEERING_LOG.md`, E25/E26; measured
+  inside MiniInfer under background load, not a KVCacheX benchmark).
+- Tests: `tests/read_runs.rs` (equality with `read_range_into` in all formats, block boundaries, CoW forks,
+  error cases without poisoning); a mutation reading the wrong block fails 2/3. Workspace tests, degenerate-hash
+  mode, fmt, clippy `--all-features -D warnings`: pass.
 
 ## Done (milestone 1: core engine + measurement)
 - Environment: Apple M1 (4P+4E), 8 GB, macOS 15.5, Rust 1.99.1, Python 3.15 (no numpy), **no CUDA** → CPU-first (ADR-0003).
