@@ -48,6 +48,7 @@ impl BlockId {
     pub const fn index(self) -> u32 {
         self.index
     }
+    /// Generation value used to detect reuse of this physical index.
     pub const fn generation(self) -> u32 {
         self.generation
     }
@@ -103,6 +104,7 @@ pub struct BlockPool {
 }
 
 impl BlockPool {
+    /// Creates `num_blocks` blocks, each holding `block_size` token slots.
     pub fn new(num_blocks: u32, block_size: u32) -> Self {
         assert!(block_size > 0, "block_size must be > 0");
         assert!(num_blocks < NIL, "num_blocks must be < u32::MAX");
@@ -136,9 +138,11 @@ impl BlockPool {
         pool
     }
 
+    /// Number of token slots in each block.
     pub fn block_size(&self) -> u32 {
         self.block_size
     }
+    /// Physical block capacity.
     pub fn num_blocks(&self) -> u32 {
         self.meta.len() as u32
     }
@@ -146,6 +150,7 @@ impl BlockPool {
     pub fn num_free(&self) -> u32 {
         self.free_len
     }
+    /// Blocks whose reference count is nonzero.
     pub fn num_used(&self) -> u32 {
         self.num_blocks() - self.free_len
     }
@@ -165,9 +170,11 @@ impl BlockPool {
             .is_some_and(|m| m.generation == id.generation && m.ref_count > 0)
     }
 
+    /// Number of sequence references to a physical block index.
     pub fn ref_count(&self, index: u32) -> u32 {
         self.meta[index as usize].ref_count
     }
+    /// Number of token slots recorded as filled in a physical block.
     pub fn filled(&self, index: u32) -> u32 {
         self.meta[index as usize].filled
     }
@@ -175,6 +182,7 @@ impl BlockPool {
         debug_assert!(filled <= self.block_size);
         self.meta[index as usize].filled = filled;
     }
+    /// Whether the physical block is registered in the prefix index.
     pub fn is_cached(&self, index: u32) -> bool {
         self.meta[index as usize].cached.is_some()
     }

@@ -28,8 +28,10 @@ pub enum StorageFormat {
 }
 
 impl StorageFormat {
+    /// Supported physical formats.
     pub const ALL: [StorageFormat; 3] = [StorageFormat::F32, StorageFormat::F16, StorageFormat::BF16];
 
+    /// Number of bytes per physical element.
     pub const fn bytes_per_elem(self) -> usize {
         match self {
             StorageFormat::F32 => 4,
@@ -37,6 +39,7 @@ impl StorageFormat {
         }
     }
 
+    /// Parses a supported format name, returning `None` for unknown names.
     pub fn parse(s: &str) -> Option<Self> {
         match s.to_ascii_lowercase().as_str() {
             "f32" | "fp32" | "float32" => Some(StorageFormat::F32),
@@ -151,8 +154,11 @@ pub fn bf16_bits_to_f32(h: u16) -> f32 {
 /// A finite value that the target format cannot represent (it would overflow to infinity).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Unrepresentable {
+    /// Index of the input element that would overflow.
     pub index: usize,
+    /// Rejected finite input value.
     pub value: f32,
+    /// Target physical format.
     pub format: StorageFormat,
 }
 

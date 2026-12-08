@@ -3,8 +3,11 @@
 /// Monotonic counters, updated by the manager on every operation.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Counters {
+    /// Sequences successfully created.
     pub sequences_created: u64,
+    /// Sequences released.
     pub sequences_released: u64,
+    /// Sequences forked.
     pub forks: u64,
     /// Blocks handed out fresh (includes copy-on-write targets).
     pub blocks_allocated: u64,
@@ -22,11 +25,14 @@ pub struct Counters {
     pub prefix_hit_tokens: u64,
     /// Prompt tokens submitted.
     pub prompt_tokens: u64,
+    /// Copy-on-write block copies performed.
     pub cow_copies: u64,
+    /// Full blocks added to the prefix index.
     pub blocks_registered: u64,
 }
 
 impl Counters {
+    /// Fraction of queried full blocks found in the prefix cache (zero if none queried).
     pub fn prefix_hit_rate(&self) -> f64 {
         ratio(self.prefix_hit_blocks, self.prefix_query_blocks)
     }
@@ -39,15 +45,21 @@ impl Counters {
 /// Snapshot of pool occupancy.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CacheStats {
+    /// Token slots per physical block.
     pub block_size: u32,
+    /// Physical block capacity.
     pub total_blocks: u32,
+    /// Physical blocks currently referenced by sequences.
     pub used_blocks: u32,
     /// Free blocks (clean + cached).
     pub free_blocks: u32,
     /// Free blocks still holding reusable prefix content.
     pub cached_free_blocks: u32,
+    /// Blocks currently in the prefix index, whether used or free.
     pub registered_blocks: u32,
+    /// Peak simultaneously used physical blocks.
     pub peak_used_blocks: u32,
+    /// Number of live sequences.
     pub live_sequences: usize,
     /// Sum of sequence lengths (shared tokens counted once per sequence).
     pub logical_tokens: u64,
@@ -55,6 +67,7 @@ pub struct CacheStats {
     pub logical_blocks: u64,
     /// Token slots holding data in used blocks (each physical block counted once).
     pub physical_tokens: u64,
+    /// Per-operation counters accumulated by the manager.
     pub counters: Counters,
 }
 
@@ -76,6 +89,7 @@ impl CacheStats {
             self.logical_blocks as f64 / self.used_blocks as f64
         }
     }
+    /// Fraction of physical block capacity currently in use.
     pub fn utilization(&self) -> f64 {
         ratio(self.used_blocks as u64, self.total_blocks as u64)
     }

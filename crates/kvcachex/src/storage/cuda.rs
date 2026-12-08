@@ -39,11 +39,17 @@ use crate::pool::BlockId;
 /// Properties of a CUDA device, as reported by the driver.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CudaDeviceInfo {
+    /// Ordinal used to query this device.
     pub ordinal: usize,
+    /// Number of CUDA devices visible to the driver.
     pub device_count: usize,
+    /// Device name reported by the driver.
     pub name: String,
+    /// Major and minor compute capability.
     pub compute_capability: (i32, i32),
+    /// Total device memory in bytes.
     pub total_mem_bytes: usize,
+    /// Free device memory in bytes at query time.
     pub free_mem_bytes: usize,
 }
 
@@ -265,6 +271,7 @@ impl CudaKvStorage {
         Ok(())
     }
 
+    /// CUDA device ordinal backing this storage.
     pub fn ordinal(&self) -> usize {
         self.ordinal
     }

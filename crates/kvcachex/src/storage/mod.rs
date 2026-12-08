@@ -12,7 +12,7 @@
 //!
 //! * Layout of one block (row-major): `[layer][K=0|V=1][slot][kv_head * head_dim]`. The API
 //!   exchanges `f32`; a backend stores elements in its [`StorageFormat`] (`f32`, `f16` or
-//!   `bf16`, see [`format`]) or, for [`quant::QuantizedKvStorage`], as packed int8 plus scales.
+//!   `bf16`, see [`mod@format`]) or, for [`quant::QuantizedKvStorage`], as packed int8 plus scales.
 //!   [`KvStorage::storage_bytes`] reports the bytes actually held.
 //! * Writes and reads cover `n >= 1` *consecutive slots of one block and one layer*, which are
 //!   contiguous in this layout. A backend can move them with one transfer per K/V plane.
@@ -49,9 +49,11 @@ use crate::pool::BlockId;
 /// Where a backend's KV values live.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Residency {
+    /// Values are stored in host memory.
     Host,
     /// GPU device memory, by CUDA device ordinal.
     CudaDevice {
+        /// CUDA device ordinal holding the values.
         ordinal: usize,
     },
 }
@@ -61,14 +63,20 @@ pub enum Residency {
 pub enum StorageError {
     /// An index or length was outside the storage's shape. Nothing was transferred.
     OutOfRange {
+        /// Name of the invalid index or length.
         what: &'static str,
+        /// Supplied index or length.
         value: usize,
+        /// Exclusive upper bound or expected limit.
         limit: usize,
     },
     /// Buffer length does not match `n_slots * token_width`. Nothing was transferred.
     ShapeMismatch {
+        /// Name of the mismatched buffers.
         what: &'static str,
+        /// Required element count.
         expected: usize,
+        /// Supplied element count.
         got: usize,
     },
     /// Requested storage size overflows `usize`.
@@ -81,10 +89,13 @@ pub enum StorageError {
     /// A finite value cannot be stored in the backend's format (it would overflow to infinity).
     /// Nothing was written.
     Unrepresentable {
+        /// Name of the rejected plane or value set.
         what: &'static str,
+        /// Index within the supplied values.
         index: usize,
         /// The rejected value's `f32` bits (`f32::from_bits` to recover it).
         value_bits: u32,
+        /// Physical format that cannot represent the finite value.
         format: StorageFormat,
     },
     /// The backend does not support this operation or configuration (for example a borrowed
@@ -132,6 +143,7 @@ impl std::error::Error for StorageError {}
 pub trait KvStorage {
     /// Shape of the storage.
     fn layout(&self) -> &BlockLayout;
+    /// Reports whether values reside in host or CUDA device memory.
     fn residency(&self) -> Residency;
 
     /// Elements of K (or V) for one token in one layer (`num_kv_heads * head_dim`).
@@ -187,12 +199,16 @@ pub trait KvStorage {
 pub struct BlockLayout {
     /// `num_kv_heads * head_dim`.
     pub width: usize,
+    /// Transformer layers represented in each physical block.
     pub layers: usize,
+    /// Token slots per physical block.
     pub block_size: usize,
+    /// Number of physical blocks represented.
     pub num_blocks: usize,
 }
 
 impl BlockLayout {
+    /// Builds the element layout from model dimensions and block capacity.
     pub fn new(geom: &ModelGeometry, block_size: u32, num_blocks: u32) -> Self {
         BlockLayout {
             width: geom.kv_elems_per_token_per_layer() as usize,
@@ -229,6 +245,7 @@ impl BlockLayout {
             .ok_or(StorageError::SizeOverflow)
     }
 
+    /// Checks the physical index and returns it as `usize`.
     pub fn check_block(&self, block: BlockId) -> Result<usize, StorageError> {
         let b = block.index() as usize;
         if b >= self.num_blocks {
@@ -343,13 +360,18 @@ pub struct PagedKvCache<S: KvStorage = CpuKvStorage> {
 /// position-major (`[position][kv_head][dim]`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct KvRun<'a> {
+    /// First sequence position in this run.
     pub start: usize,
+    /// Number of consecutive positions in the run.
     pub len: usize,
+    /// Borrowed stored keys for the run.
     pub k: SlotsRef<'a>,
+    /// Borrowed stored values for the run.
     pub v: SlotsRef<'a>,
 }
 
 impl PagedKvCache<CpuKvStorage> {
+    /// Creates a zeroed CPU `f32` cache matching `geom` and `cfg`.
     pub fn new_cpu(geom: &ModelGeometry, cfg: CacheConfig) -> Self {
         Self::with_storage(cfg, CpuKvStorage::new(geom, cfg.block_size, cfg.num_blocks))
             .expect("storage built for this config")
@@ -463,6 +485,7 @@ impl<S: KvStorage> PagedKvCache<S> {
         Ok(())
     }
 
+    /// Returns the bound model identity registry, if configured.
     pub fn identity(&self) -> Option<&NamespaceRegistry> {
         self.registry.as_ref()
     }
@@ -482,9 +505,11 @@ impl<S: KvStorage> PagedKvCache<S> {
         self.admit(ns, prompt)
     }
 
+    /// Returns read-only access to sequence and block metadata.
     pub fn manager(&self) -> &CacheManager {
         &self.manager
     }
+    /// Returns read-only access to the storage backend.
     pub fn storage(&self) -> &S {
         &self.storage
     }
@@ -668,16 +693,19 @@ impl<S: KvStorage> PagedKvCache<S> {
         Ok(())
     }
 
+    /// Records that K/V for the leading `computed` tokens has been written.
     pub fn mark_computed(&mut self, seq: SeqId, computed: usize) -> Result<(), CacheError> {
         self.check_poison()?;
         self.manager.mark_computed(seq, computed)
     }
 
+    /// Forks a fully computed sequence, sharing its blocks until a later write needs a copy.
     pub fn fork(&mut self, seq: SeqId) -> Result<SeqId, CacheError> {
         self.check_poison()?;
         self.manager.fork(seq)
     }
 
+    /// Releases the sequence and decrements its references to physical blocks.
     pub fn release(&mut self, seq: SeqId) -> Result<(), CacheError> {
         self.check_poison()?;
         self.manager.release(seq)

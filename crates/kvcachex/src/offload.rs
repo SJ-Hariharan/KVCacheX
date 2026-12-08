@@ -58,15 +58,23 @@ pub struct TierStats {
     pub offload_dedup: u64,
     /// Entries replaced by a newer copy of the same content under a new content id.
     pub offload_replaced: u64,
+    /// Evicted blocks that could not be copied into the tier.
     pub offload_failures: u64,
+    /// Bytes copied from primary storage into the tier.
     pub offload_bytes: u64,
+    /// Nanoseconds spent copying blocks into the tier.
     pub offload_ns: u64,
     /// Tier lookups during admission.
     pub lookups: u64,
+    /// Blocks successfully copied back into primary storage.
     pub restored_blocks: u64,
+    /// Token slots represented by restored blocks.
     pub restored_tokens: u64,
+    /// Bytes copied from the tier into primary storage.
     pub restore_bytes: u64,
+    /// Nanoseconds spent copying blocks back into primary storage.
     pub restore_ns: u64,
+    /// Restore writes that failed non-fatally.
     pub restore_failures: u64,
     /// Entries dropped from the tier to make room (LRU).
     pub host_evictions: u64,
@@ -106,6 +114,7 @@ pub struct HostTier {
 }
 
 impl HostTier {
+    /// Allocates a bounded tier with fixed `f32` element capacity per block.
     pub fn new(capacity_blocks: usize, block_elems: usize) -> Result<Self, StorageError> {
         let len = capacity_blocks
             .checked_mul(block_elems)
@@ -127,6 +136,7 @@ impl HostTier {
         })
     }
 
+    /// Returns tier counters and current occupancy.
     pub fn stats(&self) -> TierStats {
         TierStats {
             entries: self.index.len(),
@@ -139,10 +149,12 @@ impl HostTier {
         self.data.len() * 4
     }
 
+    /// Maximum number of blocks held by this tier.
     pub fn capacity_blocks(&self) -> usize {
         self.slots.len()
     }
 
+    /// Whether a tier entry currently has this content id.
     pub fn contains_cid(&self, cid: u64) -> bool {
         self.by_cid.contains_key(&cid)
     }
@@ -237,6 +249,7 @@ impl<S: KvStorage> PagedKvCache<S> {
         Ok(())
     }
 
+    /// Returns the configured host tier, if enabled.
     pub fn host_tier(&self) -> Option<&HostTier> {
         self.host.as_ref()
     }

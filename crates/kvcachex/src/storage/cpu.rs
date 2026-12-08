@@ -32,6 +32,7 @@ impl CpuKvStorage {
         Self::try_new(geom, block_size, num_blocks).expect("CPU KV storage size overflows usize")
     }
 
+    /// Allocates zeroed `f32` storage, returning size overflow as `StorageError`.
     pub fn try_new(geom: &ModelGeometry, block_size: u32, num_blocks: u32) -> Result<Self, StorageError> {
         Self::try_with_format(geom, block_size, num_blocks, StorageFormat::F32)
     }
@@ -95,6 +96,7 @@ impl SlotsRef<'_> {
         }
     }
 
+    /// Returns whether the borrowed run contains no elements.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }

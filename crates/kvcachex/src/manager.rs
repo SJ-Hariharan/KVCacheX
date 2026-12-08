@@ -35,6 +35,7 @@ use crate::stats::{CacheStats, Counters};
 pub struct SeqId(u64);
 
 impl SeqId {
+    /// Returns the opaque integer representation of this handle.
     pub const fn raw(self) -> u64 {
         self.0
     }
@@ -56,14 +57,18 @@ impl fmt::Display for SeqId {
 pub struct CacheConfig {
     /// Token slots per block.
     pub block_size: u32,
+    /// Number of physical blocks in the manager.
     pub num_blocks: u32,
+    /// Whether full computed prompt blocks are indexed for reuse.
     pub enable_prefix_caching: bool,
 }
 
 /// A block copy the storage layer must perform before the next write (copy-on-write).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BlockCopy {
+    /// Source physical block.
     pub src: BlockId,
+    /// Destination physical block.
     pub dst: BlockId,
     /// Number of leading token slots to copy.
     pub slots: u32,
@@ -76,15 +81,20 @@ pub struct BlockCopy {
 pub struct EvictedBlock {
     /// The block that held the content (its storage still holds it until the new owner writes).
     pub block: BlockId,
+    /// Namespace used to index the evicted prefix.
     pub namespace: u64,
+    /// Content id of the preceding block in the prefix chain.
     pub parent_cid: u64,
+    /// Content id assigned to this block.
     pub cid: u64,
+    /// Token ids recorded for exact prefix matching.
     pub tokens: Vec<u32>,
 }
 
 /// Result of admitting a new sequence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Admission {
+    /// Handle for the admitted sequence.
     pub seq: SeqId,
     /// Leading prompt tokens whose KV is already present (prefix-cache hits).
     /// The engine needs to compute only positions `cached_tokens..prompt_len`. If the
@@ -121,6 +131,7 @@ pub struct CacheManager {
 }
 
 impl CacheManager {
+    /// Creates an empty manager with the given block size and capacity.
     pub fn new(cfg: CacheConfig) -> Self {
         CacheManager {
             cfg,
@@ -134,18 +145,23 @@ impl CacheManager {
         }
     }
 
+    /// Returns this manager's immutable configuration.
     pub fn config(&self) -> CacheConfig {
         self.cfg
     }
+    /// Returns read-only access to physical block metadata.
     pub fn pool(&self) -> &BlockPool {
         &self.pool
     }
+    /// Number of currently unreferenced blocks, including cached blocks.
     pub fn num_free_blocks(&self) -> u32 {
         self.pool.num_free()
     }
+    /// Returns accumulated operation counters.
     pub fn counters(&self) -> &Counters {
         &self.counters
     }
+    /// Number of live sequences.
     pub fn num_sequences(&self) -> usize {
         self.seqs.len()
     }
@@ -452,15 +468,19 @@ impl CacheManager {
         Ok(())
     }
 
+    /// Returns the physical blocks mapping sequence token ranges to storage.
     pub fn block_table(&self, seq: SeqId) -> Result<&[BlockId], CacheError> {
         Ok(&self.seq(seq)?.blocks)
     }
+    /// Returns the sequence length in tokens.
     pub fn len(&self, seq: SeqId) -> Result<usize, CacheError> {
         Ok(self.seq(seq)?.tokens.len())
     }
+    /// Returns the leading token count whose K/V has been computed.
     pub fn computed(&self, seq: SeqId) -> Result<usize, CacheError> {
         Ok(self.seq(seq)?.computed)
     }
+    /// Returns the sequence's token ids in position order.
     pub fn tokens(&self, seq: SeqId) -> Result<&[u32], CacheError> {
         Ok(&self.seq(seq)?.tokens)
     }
@@ -494,6 +514,7 @@ impl CacheManager {
         self.pool.clear_cached_free()
     }
 
+    /// Builds a point-in-time cache statistics snapshot.
     pub fn stats(&self) -> CacheStats {
         let mut logical_tokens = 0u64;
         let mut logical_blocks = 0u64;

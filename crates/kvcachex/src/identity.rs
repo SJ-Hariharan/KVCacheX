@@ -38,8 +38,11 @@ pub enum PositionEncoding {
     /// `scaling` names any scaling scheme with its parameters (e.g. `"llama3:8.0:1.0:4.0:8192"`),
     /// `rotary_dims` is how many dims are rotated (`head_dim` for full rotation).
     Rope {
+        /// Bit representation of the RoPE base as an `f64`.
         theta_bits: u64,
+        /// Optional scaling scheme name and parameters.
         scaling: Option<String>,
+        /// Number of dimensions rotated per head.
         rotary_dims: u32,
     },
     /// No position information in K (ALiBi, or position added elsewhere).
@@ -49,6 +52,7 @@ pub enum PositionEncoding {
 }
 
 impl PositionEncoding {
+    /// Describes unscaled RoPE with the supplied base and rotated dimensions.
     pub fn rope(theta: f64, rotary_dims: u32) -> Self {
         PositionEncoding::Rope {
             theta_bits: theta.to_bits(),
@@ -65,12 +69,17 @@ pub struct ModelIdentity {
     pub model: String,
     /// Exact weight revision (commit hash or file checksum), not a mutable tag like `main`.
     pub weights_revision: String,
+    /// Transformer layer count.
     pub num_layers: u32,
+    /// Query head count.
     pub num_query_heads: u32,
+    /// Key/value head count.
     pub num_kv_heads: u32,
+    /// Elements per head.
     pub head_dim: u32,
     /// Stored KV format, e.g. `"f32"`, `"f16"`, `"int8-absmax-token-head"`.
     pub kv_format: String,
+    /// Position encoding that affects cached keys.
     pub position: PositionEncoding,
     /// Sliding attention window, if any (`None` = full causal).
     pub attention_window: Option<u32>,
@@ -150,6 +159,7 @@ pub struct NamespaceRegistry {
 }
 
 impl NamespaceRegistry {
+    /// Creates an empty registry scoped to one model identity.
     pub fn new(model: ModelIdentity) -> Self {
         NamespaceRegistry {
             model,
@@ -158,6 +168,7 @@ impl NamespaceRegistry {
         }
     }
 
+    /// Model identity to which this registry is bound.
     pub fn model(&self) -> &ModelIdentity {
         &self.model
     }
@@ -167,6 +178,7 @@ impl NamespaceRegistry {
         self.map.len()
     }
 
+    /// Returns whether no request identities have been interned.
     pub fn is_empty(&self) -> bool {
         self.map.is_empty()
     }

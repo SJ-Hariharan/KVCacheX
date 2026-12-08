@@ -33,6 +33,8 @@
 //! m.check_invariants().unwrap();
 //! ```
 
+#![warn(missing_docs)]
+
 // Compile and run the README's Rust examples as doctests (never part of a normal build).
 #[cfg(doctest)]
 #[doc = include_str!("../../../README.md")]

@@ -24,8 +24,11 @@ use crate::storage::{KvStorage, PagedKvCache, StorageError};
 /// Shape and options of one attention call.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AttentionParams {
+    /// Number of query heads.
     pub num_heads: usize,
+    /// Number of stored key/value heads; divides `num_heads`.
     pub num_kv_heads: usize,
+    /// Elements per head vector.
     pub head_dim: usize,
     /// Score scale, usually `1 / sqrt(head_dim)`.
     pub scale: f32,

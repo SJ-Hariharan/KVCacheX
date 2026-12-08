@@ -76,6 +76,7 @@ pub struct QuantizedKvStorage {
 }
 
 impl QuantizedKvStorage {
+    /// Allocates packed int8 storage and up to `residual_blocks` full-precision staging blocks.
     pub fn new(
         geom: &ModelGeometry,
         block_size: u32,
@@ -107,6 +108,7 @@ impl QuantizedKvStorage {
         })
     }
 
+    /// Returns quantization counters and current staging occupancy.
     pub fn stats(&self) -> QuantStats {
         QuantStats {
             staged_blocks: self.stage_owner.iter().filter(|&&b| b != NIL).count(),
@@ -114,6 +116,7 @@ impl QuantizedKvStorage {
         }
     }
 
+    /// Maximum number of blocks simultaneously held in full-precision staging.
     pub fn residual_blocks(&self) -> usize {
         self.stage_owner.len()
     }

@@ -9,33 +9,48 @@ pub enum CacheError {
     /// Not enough free blocks. `needed` counts blocks the operation must take from the free
     /// queue (fresh blocks plus cached free blocks it would revive).
     OutOfBlocks {
+        /// Blocks required by the failed operation.
         needed: u32,
+        /// Blocks available to that operation.
         available: u32,
     },
+    /// The sequence handle does not identify a live sequence.
     UnknownSequence(SeqId),
     /// `mark_computed` went backwards or past the sequence length.
     InvalidComputed {
+        /// Affected sequence.
         seq: SeqId,
+        /// Requested computed-token count.
         requested: usize,
+        /// Previously recorded computed-token count.
         computed: usize,
+        /// Current sequence length in tokens.
         len: usize,
     },
     /// `fork` requires all tokens of the parent to be computed, so the child never shares
     /// a block that is still being written.
     NotFullyComputed {
+        /// Parent sequence that could not be forked.
         seq: SeqId,
+        /// Number of computed tokens.
         computed: usize,
+        /// Sequence length in tokens.
         len: usize,
     },
     /// Position is outside the sequence.
     PositionOutOfRange {
+        /// Affected sequence.
         seq: SeqId,
+        /// Requested token position.
         pos: usize,
+        /// Sequence length in tokens.
         len: usize,
     },
     /// Write to a position whose KV is already computed (it may be shared).
     ReadOnlyPosition {
+        /// Affected sequence.
         seq: SeqId,
+        /// Computed token position that cannot be overwritten.
         pos: usize,
     },
     /// The storage backend rejected or failed an operation.
@@ -46,9 +61,13 @@ pub enum CacheError {
     Identity(crate::identity::IdentityError),
     /// Storage shape does not match the cache configuration.
     StorageMismatch {
+        /// Block size reported by storage, in token slots.
         storage_block_size: usize,
+        /// Number of blocks reported by storage.
         storage_blocks: usize,
+        /// Configured block size, in token slots.
         config_block_size: usize,
+        /// Configured block count.
         config_blocks: usize,
     },
 }

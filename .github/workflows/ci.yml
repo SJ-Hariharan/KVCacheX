@@ -55,6 +55,11 @@ jobs:
         run: cargo clippy --locked --all-targets --all-features -- -D warnings
       - name: Tests (workspace, release)
         run: cargo test --locked --workspace --release
+      - name: Public API docs and CPU engine example
+        run: |
+          RUSTDOCFLAGS="-D warnings" cargo doc --locked -p kvcachex --no-deps
+          RUSTDOCFLAGS="-D warnings" cargo doc --locked -p kvcachex --no-deps --features cuda
+          cargo run --locked --release -p kvcachex --example engine_loop
       - name: Tests (degenerate hash, every block collides)
         run: cargo test --locked -p kvcachex --release --features degenerate-hash
       - name: CUDA backend fails clearly without a GPU (compile + negative test)
