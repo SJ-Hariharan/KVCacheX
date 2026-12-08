@@ -27,9 +27,97 @@ use cudarc::nvrtc::{CompileOptions, Ptx};
 
 pub mod reference;
 
-/// CUDA source of the kernel.
+/// CUDA source of the reference kernel ([`Algorithm::Reference`]).
 pub const KERNEL_SRC: &str = include_str!("kernel.cu");
 const KERNEL_NAME: &str = "kvx_paged_attention_f32";
+/// CUDA source of the split-K kernels ([`Algorithm::SplitK`]).
+pub const SPLITK_SRC: &str = include_str!("kernel_splitk.cu");
+const SPLITK_NAME: &str = "kvx_paged_attention_splitk_f32";
+const COMBINE_NAME: &str = "kvx_splitk_combine_f32";
+/// Must equal `KVX_SK_MAX_HPB` in `kernel_splitk.cu`.
+pub const SPLITK_MAX_HEADS_PER_BLOCK: usize = 4;
+/// Largest head_dim the split-K kernel supports (`KVX_SK_MAX_HEAD_DIM`).
+pub const SPLITK_MAX_HEAD_DIM: usize = 256;
+/// Most attended positions one split-K call accepts (2^31): keeps every position index and
+/// loop increment in the kernel far from u32 wrap-around (Codex review, task 03, P2).
+pub const SPLITK_MAX_POSITIONS: usize = 1 << 31;
+/// Smallest automatic split (positions per thread block) when the split is chosen automatically.
+pub const SPLITK_MIN_CHUNK: usize = 64;
+
+/// Which kernel [`PagedAttention::forward`] launches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Algorithm {
+    /// `kernel.cu`: one thread block per (query, head), one score per position in shared memory,
+    /// at most [`MAX_CONTEXT`] positions. The oracle the other algorithms are tested against.
+    #[default]
+    Reference,
+    /// `kernel_splitk.cu`: positions split across thread blocks, online softmax per warp,
+    /// coalesced K/V rows, one block per group of query heads sharing a kv head, and a combine
+    /// kernel when there is more than one split. No context ceiling. EXPERIMENTAL: validated
+    /// against the reference only where a GPU run says so (see `tests/kernel_gpu.rs`).
+    SplitK,
+}
+
+impl Algorithm {
+    /// Parses `reference` or `splitk` (as used by benchmark flags and `KVX_PAGED_ALGO`).
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "reference" | "ref" => Some(Self::Reference),
+            "splitk" | "split-k" => Some(Self::SplitK),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Reference => "reference",
+            Self::SplitK => "splitk",
+        }
+    }
+}
+
+/// How a split-K launch divides work: `hpb` query heads per thread block (a divisor of
+/// `n_heads / kv_heads`, at most [`SPLITK_MAX_HEADS_PER_BLOCK`]) and `splits` chunks of `chunk`
+/// positions (the last may be shorter; for earlier causal queries, later chunks may be empty).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SplitPlan {
+    pub hpb: usize,
+    pub chunk: usize,
+    pub splits: usize,
+}
+
+/// Chooses a [`SplitPlan`]. With `chunk_override` the chunk is that many positions (clamped to
+/// `1 ..= positions`). Otherwise the positions are split until about four thread blocks per SM
+/// exist, but never into chunks shorter than [`SPLITK_MIN_CHUNK`]. Pure, so it is unit-tested
+/// without a GPU.
+pub fn plan_split_k(
+    n: usize,
+    n_heads: usize,
+    kv_heads: usize,
+    positions: usize,
+    sms: usize,
+    chunk_override: Option<usize>,
+) -> SplitPlan {
+    let group = (n_heads / kv_heads.max(1)).max(1);
+    let hpb = (1..=SPLITK_MAX_HEADS_PER_BLOCK.min(group))
+        .rev()
+        .find(|h| group.is_multiple_of(*h))
+        .unwrap_or(1);
+    let positions = positions.max(1);
+    let chunk = match chunk_override {
+        Some(c) => c.clamp(1, positions),
+        None => {
+            let base = (n * (n_heads / hpb)).max(1);
+            let wanted = (4 * sms.max(1)).div_ceil(base).max(1);
+            positions.div_ceil(wanted).max(SPLITK_MIN_CHUNK).min(positions)
+        }
+    };
+    SplitPlan {
+        hpb,
+        chunk,
+        splits: positions.div_ceil(chunk),
+    }
+}
 /// Must equal `KVX_THREADS` in `kernel.cu`.
 const THREADS: u32 = 128;
 /// Shared memory the kernel may use for scores without opting in to more (48 KiB on every GPU
@@ -139,29 +227,29 @@ pub struct Query<'a> {
     pub scale: f32,
 }
 
-/// PTX per target architecture, compiled once per process.
-static PTX_CACHE: Mutex<Vec<(String, Ptx)>> = Mutex::new(Vec::new());
+/// PTX per (source, target architecture), compiled once per process.
+static PTX_CACHE: Mutex<Vec<(&'static str, String, Ptx)>> = Mutex::new(Vec::new());
 
-fn ptx_for(arch: &str) -> Result<Ptx, Error> {
+fn ptx_for(src: &'static str, arch: &str) -> Result<Ptx, Error> {
     let mut cache = PTX_CACHE.lock().map_err(|_| invalid("PTX cache lock poisoned"))?;
-    if let Some((_, p)) = cache.iter().find(|(a, _)| a == arch) {
+    if let Some((_, _, p)) = cache.iter().find(|(s, a, _)| std::ptr::eq(*s, src) && a == arch) {
         return Ok(p.clone());
     }
     let opts = CompileOptions {
         options: vec![format!("--gpu-architecture={arch}")],
         ..Default::default()
     };
-    let ptx = cudarc::nvrtc::compile_ptx_with_opts(KERNEL_SRC, opts)
+    let ptx = cudarc::nvrtc::compile_ptx_with_opts(src, opts)
         .map_err(|e| Error::Compile(format!("{arch}: {e:?}")))?;
-    cache.push((arch.to_string(), ptx.clone()));
+    cache.push((src, arch.to_string(), ptx.clone()));
     Ok(ptx)
 }
 
 /// Compiles for the device's own virtual architecture, falling back to older ones that are not
 /// newer than the device. Returns the PTX and the architecture it targets.
-fn ptx_for_device(major: i32, minor: i32) -> Result<(Ptx, String), Error> {
+fn ptx_for_device(src: &'static str, major: i32, minor: i32) -> Result<(Ptx, String), Error> {
     let own = format!("compute_{major}{minor}");
-    let first_err = match ptx_for(&own) {
+    let first_err = match ptx_for(src, &own) {
         Ok(p) => return Ok((p, own)),
         Err(e) => e,
     };
@@ -170,7 +258,7 @@ fn ptx_for_device(major: i32, minor: i32) -> Result<(Ptx, String), Error> {
             continue;
         }
         let arch = format!("compute_{ma}{mi}");
-        if let Ok(p) = ptx_for(&arch) {
+        if let Ok(p) = ptx_for(src, &arch) {
             return Ok((p, arch));
         }
     }
@@ -180,7 +268,16 @@ fn ptx_for_device(major: i32, minor: i32) -> Result<(Ptx, String), Error> {
 /// The compiled kernel plus a device copy of the most recent block table, on one stream.
 pub struct PagedAttention {
     stream: Arc<CudaStream>,
+    algorithm: Algorithm,
     func: CudaFunction,
+    /// Split-K only: the combine kernel.
+    combine: Option<CudaFunction>,
+    sms: usize,
+    chunk_override: Option<usize>,
+    /// Split-K partials, grown on demand: (m, l) pairs and accumulators.
+    part_ml: Option<CudaSlice<f32>>,
+    part_acc: Option<CudaSlice<f32>>,
+    last_plan: Option<SplitPlan>,
     arch: String,
     table: Option<CudaSlice<u32>>,
     /// Host copy of what `table` currently holds (its first `uploaded.len()` entries).
@@ -193,6 +290,7 @@ impl std::fmt::Debug for PagedAttention {
         f.debug_struct("PagedAttention")
             .field("table_capacity", &self.table.as_ref().map(CudaSlice::len))
             .field("uploads", &self.uploads)
+            .field("algorithm", &self.algorithm)
             .field("arch", &self.arch)
             .finish_non_exhaustive()
     }
@@ -202,14 +300,39 @@ impl PagedAttention {
     /// Compiles (once per process and architecture) and loads the kernel for the device of
     /// `stream`. Launches go to `stream`, so they are ordered with the caller's other work on it.
     pub fn new(stream: Arc<CudaStream>) -> Result<Self, Error> {
+        Self::with_algorithm(stream, Algorithm::Reference)
+    }
+
+    /// Like [`Self::new`], launching `algorithm`'s kernel.
+    pub fn with_algorithm(stream: Arc<CudaStream>, algorithm: Algorithm) -> Result<Self, Error> {
         let ctx = stream.context().clone();
         let (major, minor) = ctx.compute_capability()?;
-        let (ptx, arch) = ptx_for_device(major, minor)?;
+        let src = match algorithm {
+            Algorithm::Reference => KERNEL_SRC,
+            Algorithm::SplitK => SPLITK_SRC,
+        };
+        let (ptx, arch) = ptx_for_device(src, major, minor)?;
         let module = ctx.load_module(ptx)?;
-        let func = module.load_function(KERNEL_NAME)?;
+        let (func, combine) = match algorithm {
+            Algorithm::Reference => (module.load_function(KERNEL_NAME)?, None),
+            Algorithm::SplitK => (
+                module.load_function(SPLITK_NAME)?,
+                Some(module.load_function(COMBINE_NAME)?),
+            ),
+        };
+        let sms = ctx
+            .attribute(cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)?
+            .max(1) as usize;
         Ok(Self {
             stream,
+            algorithm,
             func,
+            combine,
+            sms,
+            chunk_override: None,
+            part_ml: None,
+            part_acc: None,
+            last_plan: None,
             arch,
             table: None,
             uploaded: Vec::new(),
@@ -226,6 +349,27 @@ impl PagedAttention {
     /// The stream launches are queued on.
     pub fn stream(&self) -> &Arc<CudaStream> {
         &self.stream
+    }
+
+    /// The kernel this object launches.
+    pub fn algorithm(&self) -> Algorithm {
+        self.algorithm
+    }
+
+    /// Split-K only: fixes the positions per split (benchmark sweeps); `None` restores the
+    /// automatic choice of [`plan_split_k`].
+    pub fn set_split_chunk(&mut self, chunk: Option<usize>) {
+        self.chunk_override = chunk.filter(|&c| c > 0);
+    }
+
+    /// Split-K only: the plan of the most recent launch.
+    pub fn last_plan(&self) -> Option<SplitPlan> {
+        self.last_plan
+    }
+
+    /// Streaming multiprocessors of the device (used by the automatic split).
+    pub fn sm_count(&self) -> usize {
+        self.sms
     }
 
     /// Number of block-table uploads so far (a table equal to the previous one is not re-sent).
@@ -296,10 +440,21 @@ impl PagedAttention {
                 layout.num_blocks
             )));
         }
-        if positions > MAX_CONTEXT {
+        if self.algorithm == Algorithm::Reference && positions > MAX_CONTEXT {
             return Err(invalid(format!(
                 "{positions} positions exceed the kernel's limit of {MAX_CONTEXT} \
                  (one f32 score per position in {MAX_SHARED_BYTES} bytes of shared memory)"
+            )));
+        }
+        if self.algorithm == Algorithm::SplitK && positions > SPLITK_MAX_POSITIONS {
+            return Err(invalid(format!(
+                "{positions} positions exceed the split-K kernel's limit of {SPLITK_MAX_POSITIONS}"
+            )));
+        }
+        if self.algorithm == Algorithm::SplitK && layout.head_dim > SPLITK_MAX_HEAD_DIM {
+            return Err(invalid(format!(
+                "head_dim {} exceeds the split-K kernel's limit of {SPLITK_MAX_HEAD_DIM}",
+                layout.head_dim
             )));
         }
         let shared = positions * 4;
@@ -346,6 +501,34 @@ impl PagedAttention {
             .as_ref()
             .ok_or_else(|| invalid("block table buffer missing"))?;
 
+        if self.algorithm == Algorithm::SplitK {
+            let plan = plan_split_k(
+                n,
+                query.n_heads,
+                layout.kv_heads,
+                positions,
+                self.sms,
+                self.chunk_override,
+            );
+            return self.launch_split_k(
+                plan,
+                SplitArgs {
+                    n,
+                    n_heads,
+                    kv_heads,
+                    head_dim,
+                    block_size,
+                    block_elems,
+                    plane,
+                    layer,
+                    index_pos,
+                    scale,
+                },
+                pool,
+                q,
+                out,
+            );
+        }
         let cfg = LaunchConfig {
             grid_dim: (grid as u32, 1, 1),
             block_dim: (THREADS, 1, 1),
@@ -378,5 +561,188 @@ impl PagedAttention {
         #[allow(unsafe_code)]
         let _timing_events = unsafe { launch.launch(cfg) }?;
         Ok(())
+    }
+
+    /// Split-K launch: the attention kernel over `plan.splits` chunks, then (with more than one
+    /// split) the combine kernel. Arguments were validated by [`Self::forward`].
+    fn launch_split_k(
+        &mut self,
+        plan: SplitPlan,
+        a: SplitArgs,
+        pool: &CudaSlice<f32>,
+        q: &CudaView<'_, f32>,
+        out: &mut CudaViewMut<'_, f32>,
+    ) -> Result<(), Error> {
+        let as_u32 =
+            |x: usize, what: &str| u32::try_from(x).map_err(|_| invalid(format!("{what} {x} exceeds u32")));
+        let rows = a.n * a.n_heads as usize;
+        let groups = a.n * (a.n_heads as usize / plan.hpb);
+        let grid_x = as_u32(groups, "thread blocks")?;
+        if grid_x > i32::MAX as u32 || plan.splits > 65_535 || rows > i32::MAX as usize {
+            return Err(invalid(format!("split-K grid too large: {plan:?}, {rows} rows")));
+        }
+        let ml_len = rows
+            .checked_mul(plan.splits)
+            .and_then(|x| x.checked_mul(2))
+            .ok_or_else(|| invalid("split-K partials overflow"))?;
+        let acc_len = rows
+            .checked_mul(plan.splits)
+            .and_then(|x| x.checked_mul(a.head_dim as usize))
+            .ok_or_else(|| invalid("split-K partials overflow"))?;
+        if self.part_ml.as_ref().is_none_or(|b| b.len() < ml_len) {
+            self.part_ml = Some(self.stream.alloc_zeros::<f32>(ml_len.max(2))?);
+        }
+        if self.part_acc.as_ref().is_none_or(|b| b.len() < acc_len) {
+            self.part_acc = Some(self.stream.alloc_zeros::<f32>(acc_len.max(1))?);
+        }
+        let (hpb, chunk, splits) = (
+            as_u32(plan.hpb, "hpb")?,
+            as_u32(plan.chunk, "chunk")?,
+            as_u32(plan.splits, "splits")?,
+        );
+        let table = self
+            .table
+            .as_ref()
+            .ok_or_else(|| invalid("block table buffer missing"))?;
+        let part_ml = self
+            .part_ml
+            .as_mut()
+            .ok_or_else(|| invalid("split-K buffer missing"))?;
+        let part_acc = self
+            .part_acc
+            .as_mut()
+            .ok_or_else(|| invalid("split-K buffer missing"))?;
+        let cfg = LaunchConfig {
+            grid_dim: (grid_x, splits, 1),
+            block_dim: (THREADS, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut launch = self.stream.launch_builder(&self.func);
+        launch
+            .arg(q)
+            .arg(pool)
+            .arg(table)
+            .arg(&mut *out)
+            .arg(&mut *part_acc)
+            .arg(&mut *part_ml)
+            .arg(&a.n_heads)
+            .arg(&a.kv_heads)
+            .arg(&a.head_dim)
+            .arg(&a.block_size)
+            .arg(&a.block_elems)
+            .arg(&a.plane)
+            .arg(&a.layer)
+            .arg(&a.index_pos)
+            .arg(&hpb)
+            .arg(&chunk)
+            .arg(&splits)
+            .arg(&a.scale);
+        // SAFETY: the arguments match `kvx_paged_attention_splitk_f32` in kernel_splitk.cu in
+        // order and type. `forward` validated the pool size, layer, head counts, head_dim (at
+        // most KVX_SK_MAX_HEAD_DIM) and every table entry for the attended positions, so every
+        // K/V address is in bounds; `plan_split_k` makes hpb a divisor of n_heads / kv_heads that
+        // is at most KVX_SK_MAX_HPB, so every head index is < n_heads; positions are only read for
+        // t < index_pos + i + 1 <= positions; q and out hold n * n_heads * head_dim floats;
+        // part_acc/part_ml hold at least rows * splits * head_dim and rows * splits * 2 floats,
+        // indexed by row < rows and split < splits; shared memory is static; the block has
+        // THREADS = KVX_SK_THREADS threads. cudarc records the buffer reads/writes.
+        #[allow(unsafe_code)]
+        let _timing_events = unsafe { launch.launch(cfg) }?;
+        if plan.splits > 1 {
+            let combine = self
+                .combine
+                .as_ref()
+                .ok_or_else(|| invalid("split-K combine kernel missing"))?;
+            let part_ml = self
+                .part_ml
+                .as_ref()
+                .ok_or_else(|| invalid("split-K buffer missing"))?;
+            let part_acc = self
+                .part_acc
+                .as_ref()
+                .ok_or_else(|| invalid("split-K buffer missing"))?;
+            let cfg = LaunchConfig {
+                grid_dim: (as_u32(rows, "rows")?, 1, 1),
+                block_dim: (THREADS, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            let mut launch = self.stream.launch_builder(combine);
+            launch
+                .arg(part_acc)
+                .arg(part_ml)
+                .arg(&mut *out)
+                .arg(&a.head_dim)
+                .arg(&splits);
+            // SAFETY: the arguments match `kvx_splitk_combine_f32` in order and type. The grid has
+            // one block per row < rows; part_ml/part_acc hold rows * splits * 2 and
+            // rows * splits * head_dim floats, all written by the launch above (every split block
+            // writes its row's partial, empty splits included); out holds rows * head_dim floats.
+            #[allow(unsafe_code)]
+            let _timing_events = unsafe { launch.launch(cfg) }?;
+        }
+        self.last_plan = Some(plan);
+        Ok(())
+    }
+}
+
+/// Validated scalar arguments of one split-K launch.
+#[derive(Debug, Clone, Copy)]
+struct SplitArgs {
+    n: usize,
+    n_heads: u32,
+    kv_heads: u32,
+    head_dim: u32,
+    block_size: u32,
+    block_elems: u64,
+    plane: u64,
+    layer: u32,
+    index_pos: u32,
+    scale: f32,
+}
+
+#[cfg(test)]
+mod plan_tests {
+    use super::*;
+
+    #[test]
+    fn split_plans_cover_every_position_with_valid_head_groups() {
+        for (nh, kvh) in [(4, 4), (15, 5), (32, 8), (8, 1), (6, 2), (32, 1), (12, 4), (9, 3)] {
+            for n in [1, 3, 64] {
+                for positions in [1, 2, 63, 64, 65, 513, 1985, 12_289, 100_000] {
+                    if positions < n {
+                        continue;
+                    }
+                    for sms in [1, 36, 40, 132] {
+                        for over in [None, Some(1), Some(7), Some(usize::MAX)] {
+                            let p = plan_split_k(n, nh, kvh, positions, sms, over);
+                            let g = nh / kvh;
+                            assert!(p.hpb >= 1 && p.hpb <= SPLITK_MAX_HEADS_PER_BLOCK, "{p:?}");
+                            assert!(g % p.hpb == 0 && nh % p.hpb == 0, "{p:?}");
+                            assert!(p.chunk >= 1 && p.chunk <= positions, "{p:?}");
+                            assert!(p.splits * p.chunk >= positions, "{p:?}");
+                            assert!((p.splits - 1) * p.chunk < positions, "{p:?}");
+                            if over.is_none() {
+                                assert!(p.chunk >= SPLITK_MIN_CHUNK.min(positions), "{p:?}");
+                                assert!(p.splits <= 65_535, "{p:?}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn decode_on_a_small_model_is_split_to_fill_the_gpu() {
+        // SmolLM2-360M: 15 heads, 5 kv heads -> 3 heads per block, 5 blocks per query.
+        let p = plan_split_k(1, 15, 5, 2048, 36, None);
+        assert_eq!(p.hpb, 3);
+        assert!(5 * p.splits >= 4 * 36 || p.chunk == SPLITK_MIN_CHUNK, "{p:?}");
+        // Large prefill batches need no split.
+        assert_eq!(plan_split_k(512, 15, 5, 512, 36, None).splits, 1);
+        // Algorithm names round-trip.
+        for a in [Algorithm::Reference, Algorithm::SplitK] {
+            assert_eq!(Algorithm::parse(a.name()), Some(a));
+        }
     }
 }

@@ -162,13 +162,20 @@ really ran on the GPU. The summary additionally fails a step that exits 0 withou
 | benchmark | command | what it measures | timing |
 |---|---|---|---|
 | **A. storage** | `cargo run --locked --release -p kvx --features cuda -- gpu-bench --rounds 5 --json …` | H2D write, D2H read, D2D copy-on-write, device-side write/gather (1 slot and 1 block plane), allocation of the whole pool; Llama-3-8B geometry, f32, 64 blocks of 16 tokens (256 MiB) | wall clock per op including a stream synchronize; 20 warm-up + 200 reps per round, 5 rounds, CUDA/CPU order alternating |
-| **B. attention kernel** | in `integrations/candle`: `cargo run --locked --release -p kvx-paged-attention --features standalone --bin kvx-attn-bench -- --rounds 7 --json …` | the same kernel and data on three layouts: shuffled 16-token blocks (`paged_scattered`), in-order blocks (`paged_sequential`), one contiguous block (`contiguous`); MHA 32/32, GQA 32/8, MQA 32/1; head dim 64/128; context 128 … 12,288; decode and 16-query chunks | CUDA events around 50 back-to-back launches after 10 warm-up launches; 7 rounds with rotated arm order; median and IQR across rounds; every shape/arm checked against the CPU reference first |
+| **B. attention kernel** | in `integrations/candle`: `cargo run --locked --release -p kvx-paged-attention --features standalone --bin kvx-attn-bench -- --rounds 7 --json …` (`--algos reference,splitk` is the default; `--chunk N` fixes the split size) | each kernel (the f32 reference kernel and the experimental split-K kernel, `kernel_splitk.cu`) on three layouts: shuffled 16-token blocks (`paged_scattered`), in-order blocks (`paged_sequential`), one contiguous block (`contiguous`); MHA 32/32, GQA 32/8, MQA 32/1; head dim 64/128; context 128 … 12,288 (32,768 split-K only); SmolLM2 15/5 and Llama-3.2-1B 32/8 decode shapes; decode and 16-query chunks. Optional dense baseline on the same GPU: `python3 scripts/attn_baseline_torch.py --json …` (PyTorch SDPA, f32 and f16) | CUDA events around 50 back-to-back launches after 10 warm-up launches; 7 rounds with rotated (kernel, layout) order; median and IQR across rounds; every shape/kernel/layout checked against the CPU reference first |
 | **C. end to end** | in `integrations/candle`: `cargo run --locked --release --features cuda --bin kvx-candle -- bench --device cuda --attention paged\|gather --workload shared-prefix\|unique --concurrency 1\|4 --reps 5 --json …` | `candle-native` vs `kvcachex` vs `kvcachex-prefix` on stories15M: tokens/s, TTFT (queue-inclusive), prefill latency, inter-token latency, prompt tokens computed vs served from the prefix cache, KV bytes (block bookkeeping), and whether greedy outputs equal Candle's | 1 warm-up + 5 reps per arm, arms interleaved with rotated order in one process; median and IQR |
 
 Fairness notes the owner will apply when reading the results (please do not "fix" them by changing code):
 
-* Benchmark B compares the kernel with **itself** on a dense layout. It measures the cost of block-table
-  traversal, not the benefit of fusion, and it is not a comparison with cuBLAS/cuDNN/FlashAttention.
+* Benchmark B compares each kernel with **itself** on a dense layout (the cost of block-table traversal)
+  and the two kernels with each other on the same layout. It is not a comparison with
+  cuBLAS/cuDNN/FlashAttention; `scripts/attn_baseline_torch.py` gives PyTorch SDPA on dense K/V at the same
+  shapes for that context.
+* The split-K kernel (`Algorithm::SplitK`) is **experimental and has never run on a GPU** as of 2026-12-08.
+  It was checked on the CPU by compiling its CUDA source as C++ with an emulation of threads, barriers and
+  warp shuffles (`integrations/candle/paged-attention/emu/run_emu.sh`), and reviewed independently. Its GPU
+  correctness tests (`splitk_*` in `tests/kernel_gpu.rs`, run by `--quick`) must pass before any timing of it
+  is read.
 * Benchmark C's baseline is Candle's llama2.c example cache (`Tensor::cat` + unfused attention). On a 15M model
   that is launch-bound, so a speed-up there mostly measures kernel fusion. An earlier T4 session measured
   1.30–1.34× in this setup; that number is **not** a general GPU speed-up.

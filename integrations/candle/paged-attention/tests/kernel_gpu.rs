@@ -21,7 +21,7 @@ use kvx_paged_attention::reference::suite::{
 use kvx_paged_attention::reference::{
     compare, dense_attention, pool_elems, pseudo, scatter_into_pool, ErrorStats, Shape, ATOL, RTOL,
 };
-use kvx_paged_attention::{Error, PagedAttention, PoolLayout, Query, MAX_CONTEXT};
+use kvx_paged_attention::{Algorithm, Error, PagedAttention, PoolLayout, Query, MAX_CONTEXT};
 
 fn ordinal() -> usize {
     std::env::var("KVX_CUDA_DEVICE")
@@ -50,6 +50,14 @@ fn gpu() -> Arc<CudaStream> {
 fn kernel(stream: &Arc<CudaStream>) -> PagedAttention {
     PagedAttention::new(stream.clone())
         .unwrap_or_else(|e| panic!("compiling/loading the kernel (NVRTC): {e}"))
+}
+
+/// The split-K kernel, with a fixed chunk (positions per split) or the automatic plan.
+fn splitk(stream: &Arc<CudaStream>, chunk: Option<usize>) -> PagedAttention {
+    let mut k = PagedAttention::with_algorithm(stream.clone(), Algorithm::SplitK)
+        .unwrap_or_else(|e| panic!("compiling/loading the split-K kernels (NVRTC): {e}"));
+    k.set_split_chunk(chunk);
+    k
 }
 
 fn record(test: &str, label: &str, positions: usize, e: &ErrorStats) {
@@ -347,6 +355,11 @@ fn alternating_block_tables_are_never_served_from_a_stale_cache() {
 fn numerical_edge_cases() {
     let stream = gpu();
     let mut k = kernel(&stream);
+    edge_cases(&mut k, &stream);
+}
+
+fn edge_cases(k: &mut PagedAttention, stream: &Arc<CudaStream>) {
+    let stream = stream.clone();
     let base = Case {
         n_heads: 4,
         kv_heads: 2,
@@ -358,7 +371,7 @@ fn numerical_edge_cases() {
         seed: 600,
     };
     // Zero queries: uniform weights, the output is the mean of V.
-    let e = check(&mut k, &stream, "edge", &Case { q_scale: 0.0, ..base });
+    let e = check(k, &stream, "edge", &Case { q_scale: 0.0, ..base });
     assert!(e.ok(), "q = 0: {e:?}");
     // Very large logits (|score| up to ~1e3): softmax must stay finite (max subtraction).
     let x = inputs(&Case {
@@ -366,14 +379,14 @@ fn numerical_edge_cases() {
         ..base
     });
     let pool = stream.clone_htod(&x.host_pool).unwrap();
-    let got = launch(&mut k, &stream, &pool, &x, &x.table, 1.0 / 8.0).unwrap();
+    let got = launch(k, &stream, &pool, &x, &x.table, 1.0 / 8.0).unwrap();
     let want = dense_attention(&x.shape, &x.q, &x.k, &x.v, 1.0 / 8.0);
     let e = compare(&got, &want, 1e-4, 1e-3);
     record("edge", "large logits", x.shape.positions(), &e);
     assert_eq!(e.non_finite, 0, "large logits produced non-finite output");
     assert!(e.ok(), "large logits: {e:?}");
     // Scale 0: uniform weights regardless of q.
-    let got = launch(&mut k, &stream, &pool, &x, &x.table, 0.0).unwrap();
+    let got = launch(k, &stream, &pool, &x, &x.table, 0.0).unwrap();
     let e = compare(
         &got,
         &dense_attention(&x.shape, &x.q, &x.k, &x.v, 0.0),
@@ -398,14 +411,14 @@ fn numerical_edge_cases() {
         &big.v,
     );
     let pool = stream.clone_htod(&host).unwrap();
-    let got = launch(&mut k, &stream, &pool, &big, &big.table, 0.125).unwrap();
+    let got = launch(k, &stream, &pool, &big, &big.table, 0.125).unwrap();
     let want = dense_attention(&big.shape, &big.q, &big.k, &big.v, 0.125);
     let e = compare(&got, &want, 0.0, 1e-4);
     assert_eq!(e.non_finite, 0, "large V produced non-finite output");
     assert!(e.max_rel < 1e-3, "large V: {e:?}");
     // A non-finite scale is rejected before launch.
     assert!(matches!(
-        launch(&mut k, &stream, &pool, &big, &big.table, f32::NAN),
+        launch(k, &stream, &pool, &big, &big.table, f32::NAN),
         Err(Error::Invalid(_))
     ));
 }
@@ -484,4 +497,108 @@ fn invalid_arguments_are_rejected_before_launch() {
     k.forward(&pool, &x.layout, &ok, &q.as_view(), &mut out.as_view_mut())
         .unwrap();
     stream.synchronize().unwrap();
+}
+
+// ---- Split-K kernel (Algorithm::SplitK): the same suites, forced chunkings, beyond the
+// reference kernel's context ceiling, and agreement with the reference kernel. ----
+
+#[test]
+fn splitk_mha_gqa_mqa_and_prefill_for_several_chunkings() {
+    let stream = gpu();
+    for chunk in [None, Some(1), Some(7), Some(64)] {
+        let mut k = splitk(&stream, chunk);
+        let t = format!("splitk_{chunk:?}");
+        assert_all(&mut k, &stream, &format!("{t}_mha_gqa_mqa"), &head_config_sweep());
+        assert_all(
+            &mut k,
+            &stream,
+            &format!("{t}_full_prefill"),
+            &full_prefill_cases(),
+        );
+    }
+}
+
+#[test]
+fn splitk_long_contexts_including_beyond_the_reference_limit() {
+    let stream = gpu();
+    for chunk in [None, Some(512)] {
+        let mut k = splitk(&stream, chunk);
+        assert_all(
+            &mut k,
+            &stream,
+            &format!("splitk_{chunk:?}_long"),
+            &long_context_cases(),
+        );
+    }
+    let mut cases = Vec::new();
+    for (i, len) in [MAX_CONTEXT + 1, 20_000, 65_537].into_iter().enumerate() {
+        for (n_heads, kv_heads, n) in [(15, 5, 1), (8, 2, 2), (32, 8, 1)] {
+            cases.push(Case {
+                n_heads,
+                kv_heads,
+                head_dim: 64,
+                block_size: 16,
+                index_pos: len - n,
+                n,
+                q_scale: 2.0,
+                seed: 700 + i as u32,
+            });
+        }
+    }
+    let mut k = splitk(&stream, None);
+    assert_all(&mut k, &stream, "splitk_beyond_reference_limit", &cases);
+}
+
+#[test]
+fn splitk_numerical_edge_cases() {
+    let stream = gpu();
+    for chunk in [None, Some(5)] {
+        let mut k = splitk(&stream, chunk);
+        edge_cases(&mut k, &stream);
+    }
+}
+
+#[test]
+fn splitk_agrees_with_the_reference_kernel() {
+    // The reference kernel is the oracle: both run on the same inputs and must agree within the
+    // same tolerance used against the CPU reference.
+    let stream = gpu();
+    let mut r = kernel(&stream);
+    let mut s = splitk(&stream, None);
+    let mut worst = 0f64;
+    for c in head_config_sweep().iter().chain(long_context_cases().iter()) {
+        let x = inputs(c);
+        let pool = stream.clone_htod(&x.host_pool).unwrap();
+        let scale = 1.0 / (c.head_dim as f32).sqrt();
+        let a = launch(&mut r, &stream, &pool, &x, &x.table, scale).unwrap();
+        let b = launch(&mut s, &stream, &pool, &x, &x.table, scale).unwrap();
+        let e = compare(&b, &a, atol_for(x.shape.positions()), RTOL);
+        record("splitk_vs_reference", &c.label(), x.shape.positions(), &e);
+        worst = worst.max(e.max_abs);
+        assert!(e.ok(), "{}: split-K vs reference kernel {e:?}", c.label());
+    }
+    println!("splitk_vs_reference: worst max |diff| {worst:e}");
+}
+
+#[test]
+fn splitk_rejects_head_dims_above_its_limit() {
+    let stream = gpu();
+    let mut k = splitk(&stream, None);
+    let c = Case {
+        n_heads: 2,
+        kv_heads: 1,
+        head_dim: kvx_paged_attention::SPLITK_MAX_HEAD_DIM + 8,
+        block_size: 16,
+        index_pos: 3,
+        n: 1,
+        q_scale: 1.0,
+        seed: 800,
+    };
+    let x = inputs(&c);
+    let pool = stream.clone_htod(&x.host_pool).unwrap();
+    let r = launch(&mut k, &stream, &pool, &x, &x.table, 0.1);
+    assert!(
+        matches!(r, Err(Error::Invalid(ref m)) if m.contains("head_dim")),
+        "{r:?}"
+    );
 }

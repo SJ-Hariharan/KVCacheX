@@ -133,6 +133,25 @@ _Last updated: 2026-12-08 (branch `kvx/borrowed-runs` on `kvx/coherent-system`: 
 - Candle: CPU paged attention, KV formats, host tier, `quality` command, `tests/kv_variants.rs`; the CUDA feature
   type-checks (stand-in nvcc). Results: `results/candle-kv-variants/`.
 
+## 2026-12-08: experimental split-K paged-attention kernel (branch `kvx/splitk-attention`)
+- `kernel_splitk.cu` behind `Algorithm::SplitK` (`PagedAttention::with_algorithm`); the reference kernel
+  stays the default and the oracle. Design from reading the reference kernel against the T4 evidence (paged
+  decode slowed sharply with context): a decode call launches only `n_heads` thread blocks (15 for
+  SmolLM2-360M) and its V pass is a serial loop over every position with `head_dim` of 128 threads active,
+  so long decode cannot fill a GPU. Split-K: positions split across blocks (`plan_split_k`: about 4 blocks
+  per SM, chunks of at least 64), online softmax per warp, coalesced K/V row reads, one block per group of
+  up to 4 query heads sharing a kv head (GQA reads each K/V row once), combine kernel when split.
+  No context ceiling (capped at 2^31 positions), head_dim <= 256.
+- Evidence, all without a GPU: the CUDA source compiled as C++ under an emulation of threads, barriers and
+  `__shfl_xor_sync` (`paged-attention/emu/`), 301 cases (MHA/GQA/MQA, head_dim 32-256 incl. 48/80, block
+  sizes 1/4/16/32, boundary lengths, causal prefill and chunked prefill with empty splits, layer offsets,
+  large logits, 13,000 positions) against a float64 dense reference: worst error 3.1e-6 x input magnitude.
+  Codex read-only review (`docs/dev-notes/codex-task-03-*`): no P0/P1; one P2 (u32 wrap of the split end near
+  2^32 positions) fixed. `plan_split_k` unit tests. Clippy with `--features gpu-tests` and the Candle `cuda`
+  feature (stand-in nvcc). **Not run on any GPU: no correctness or speed claim yet.**
+- Benchmark B now times both kernels (`--algos`), adds SmolLM2/Llama-3.2 shapes and 32,768 positions
+  (split-K only); `scripts/attn_baseline_torch.py` times PyTorch SDPA at the same shapes.
+
 ## Key measurements
 - Paged vs contiguous: 0.36–0.65× steps to drain; waste 24–65% → 0.3–3%.
 - Prefix caching on shared system prompts: 0.17× steps; prefill 492k → 72k tokens.
@@ -145,9 +164,10 @@ _Last updated: 2026-12-08 (branch `kvx/borrowed-runs` on `kvx/coherent-system`: 
 1. **Independent GPU validation** of branch `kvx/gpu-validation-release` on a non-author NVIDIA GPU
    (`./scripts/run_gpu_validation.sh --quick`, then `--full`; GPU_VALIDATION.md), results via pull request.
    Then a second session on the same GPU for run-to-run spread.
-2. Read Benchmark B (paged vs contiguous layout, CUDA events) before any kernel work. Only if it shows a
-   measured bottleneck: split-K / online softmax to lift the 12,288-position limit, coalesced K loads, several
-   queries per block. Compare against an optimised dense kernel before claiming anything.
+2. Run `--quick` (includes the split-K GPU tests), then Benchmark B with both kernels and
+   `scripts/attn_baseline_torch.py` on the same GPU. Keep split-K only if it passes and its CUDA-event time
+   beats the reference beyond the IQR at decode shapes; then compare end to end in MiniInfer
+   (`MININFER_KVX_ATTN=splitk`) before changing the default.
 3. Keep CI green (ci.yml on ubuntu-latest and macos-latest; cuda-compile.yml in the CUDA container).
 4. Cascading invalidation of unreachable cached children, and measuring the cache-capacity gain.
 5. Eviction policy experiment: LRU vs. depth-aware/frequency-aware (only with a workload where LRU demonstrably loses).

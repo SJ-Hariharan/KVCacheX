@@ -9,15 +9,20 @@
 //! * `contiguous`: one block holding the whole context, so the kernel never crosses a block:
 //!   the **same kernel on a dense layout**, which isolates the cost of block-table traversal.
 //!
-//! All three arms run the identical kernel, so this measures paging overhead, not kernel fusion.
-//! It does not compare against an optimised dense kernel (cuBLAS/cuDNN/FlashAttention); see
-//! `kvx-candle attn-bench` for Candle's unfused dense attention at the same shapes.
+//! Each layout is timed with every selected kernel (`--algos reference,splitk`): the reference
+//! kernel (`kernel.cu`) and the experimental split-K kernel (`kernel_splitk.cu`). Within one
+//! kernel the layouts measure paging overhead; across kernels, the same layout measures the
+//! kernel design. Contexts above the reference kernel's ceiling are timed for split-K only.
+//! It does not compare against an optimised dense library kernel (cuBLAS/cuDNN/FlashAttention):
+//! `scripts/attn_baseline_torch.py` times PyTorch SDPA at the same shapes on the same GPU, and
+//! `kvx-candle attn-bench` times Candle's unfused dense attention.
 //!
 //! Every (shape, arm) is checked against the CPU reference before it is timed.
 //!
 //! Usage (from `integrations/candle`):
 //!   cargo run --release -p kvx-paged-attention --features standalone --bin kvx-attn-bench -- \
-//!     [--quick] [--rounds 7] [--iters 50] [--warmup 10] [--block-size 16] [--device 0] [--json out.json]
+//!     [--quick] [--rounds 7] [--iters 50] [--warmup 10] [--block-size 16] [--device 0]
+//!     [--algos reference,splitk] [--chunk N] [--json out.json]
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -29,11 +34,13 @@ use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
 use kvx_paged_attention::reference::{
     compare, dense_attention, pool_elems, pseudo, scatter_into_pool, scattered_table, Shape,
 };
-use kvx_paged_attention::{PagedAttention, PoolLayout, Query, MAX_CONTEXT};
+use kvx_paged_attention::{Algorithm, PagedAttention, PoolLayout, Query, MAX_CONTEXT};
 
 const USAGE: &str = "kvx-attn-bench [--quick] [--rounds N] [--iters N] [--warmup N] [--block-size N] \
-[--device N] [--json PATH]";
-const KNOWN: [&str; 7] = [
+[--device N] [--algos reference,splitk] [--chunk N] [--json PATH]";
+const KNOWN: [&str; 9] = [
+    "algos",
+    "chunk",
     "quick",
     "rounds",
     "iters",
@@ -90,7 +97,7 @@ fn shapes(quick: bool) -> Vec<BenchShape> {
     let lens: &[usize] = if quick {
         &[128, 1024, 4096, MAX_CONTEXT]
     } else {
-        &[128, 512, 1024, 2048, 4096, 8192, MAX_CONTEXT]
+        &[128, 512, 1024, 2048, 4096, 8192, MAX_CONTEXT, 32_768]
     };
     let heads: &[(usize, usize)] = if quick {
         &[(32, 8)]
@@ -110,6 +117,22 @@ fn shapes(quick: bool) -> Vec<BenchShape> {
                     n: 1,
                 });
             }
+        }
+    }
+    // The two models MiniInfer runs: SmolLM2-360M (15/5 heads) and Llama-3.2-1B (32/8), d 64.
+    for &(n_heads, kv_heads) in &[(15usize, 5usize), (32, 8)] {
+        for &positions in if quick {
+            &[513usize, 1985][..]
+        } else {
+            &[513usize, 1025, 1985, 4096, 8192, 16_384][..]
+        } {
+            v.push(BenchShape {
+                n_heads,
+                kv_heads,
+                head_dim: 64,
+                positions,
+                n: 1,
+            });
         }
     }
     // Multi-query chunks (prefill-like: 16 queries at the end of the context).
@@ -219,7 +242,21 @@ fn run() -> Result<(), String> {
         .map_err(|_| "the CUDA driver library could not be loaded".to_string())?
         .map_err(|e| format!("CUDA device {ordinal}: {e}"))?;
     let stream = ctx.default_stream();
-    let mut kernel = PagedAttention::new(stream.clone()).map_err(|e| e.to_string())?;
+    let algos = args
+        .0
+        .get("algos")
+        .map_or("reference,splitk", String::as_str)
+        .split(',')
+        .map(|a| Algorithm::parse(a.trim()).ok_or_else(|| format!("--algos: unknown algorithm '{a}'")))
+        .collect::<Result<Vec<_>, _>>()?;
+    let chunk = args.0.get("chunk").map(|_| args.num("chunk", 0)).transpose()?;
+    let mut kernels = Vec::new();
+    for &a in &algos {
+        let mut k = PagedAttention::with_algorithm(stream.clone(), a).map_err(|e| e.to_string())?;
+        k.set_split_chunk(chunk);
+        kernels.push(k);
+    }
+    let kernel = &kernels[0];
     let name = ctx.name().map_err(|e| e.to_string())?;
     let (ma, mi) = ctx.compute_capability().map_err(|e| e.to_string())?;
     eprintln!(
@@ -229,7 +266,7 @@ fn run() -> Result<(), String> {
 
     let mut rows = Vec::new();
     let mut table_md = String::from(
-        "| heads/kv | head_dim | positions | queries | arm | median µs | IQR µs | logical K/V GB/s | max abs err |\n|---|---:|---:|---:|---|---:|---:|---:|---:|\n",
+        "| heads/kv | head_dim | positions | queries | kernel | layout | median µs | IQR µs | logical K/V GB/s | max abs err | split plan |\n|---|---:|---:|---:|---|---|---:|---:|---:|---:|---|\n",
     );
     for (si, s) in shapes(quick).iter().enumerate() {
         let shape = Shape {
@@ -247,14 +284,25 @@ fn run() -> Result<(), String> {
         let scale = 1.0 / (s.head_dim as f32).sqrt();
         let want = dense_attention(&shape, &q_host, &k, &v, scale);
         let arms = build_arms(&stream, s, bs, &k, &v)?;
+        // (kernel, layout) pairs; the reference kernel cannot run past MAX_CONTEXT.
+        let combos: Vec<(usize, usize)> = (0..kernels.len())
+            .filter(|&ki| kernels[ki].algorithm() != Algorithm::Reference || s.positions <= MAX_CONTEXT)
+            .flat_map(|ki| (0..arms.len()).map(move |ai| (ki, ai)))
+            .collect();
+        if combos.is_empty() {
+            continue;
+        }
+        let mut plans = vec![String::new(); combos.len()];
         let q = stream.clone_htod(&q_host).map_err(|e| e.to_string())?;
         let mut out = stream
             .alloc_zeros::<f32>(q_host.len())
             .map_err(|e| e.to_string())?;
-        let mut times: Vec<Vec<f64>> = vec![Vec::new(); arms.len()];
-        let mut errs = vec![0f64; arms.len()];
+        let mut times: Vec<Vec<f64>> = vec![Vec::new(); combos.len()];
+        let mut errs = vec![0f64; combos.len()];
         // Correctness before timing.
-        for (ai, a) in arms.iter().enumerate() {
+        for (ci, &(ki, ai)) in combos.iter().enumerate() {
+            let a = &arms[ai];
+            let kernel = &mut kernels[ki];
             let query = Query {
                 layer: 0,
                 n_heads: s.n_heads,
@@ -266,20 +314,32 @@ fn run() -> Result<(), String> {
                 .forward(&a.pool, &a.layout, &query, &q.as_view(), &mut out.as_view_mut())
                 .map_err(|e| format!("{}: {e}", a.name))?;
             let got = stream.clone_dtoh(&out).map_err(|e| e.to_string())?;
-            let e = compare(&got, &want, 1e-4, 1e-3);
+            let e = compare(
+                &got,
+                &want,
+                1e-4 * (s.positions as f64 / 256.0).sqrt().max(1.0),
+                1e-3,
+            );
             if !e.ok() {
                 return Err(format!(
-                    "{} {s:?}: output does not match the reference: {e:?}",
+                    "{}/{} {s:?}: output does not match the reference: {e:?}",
+                    kernel.algorithm().name(),
                     a.name
                 ));
             }
-            errs[ai] = e.max_abs;
+            errs[ci] = e.max_abs;
+            plans[ci] = kernel
+                .last_plan()
+                .map(|p| format!("hpb {} chunk {} splits {}", p.hpb, p.chunk, p.splits))
+                .unwrap_or_default();
         }
         for round in 0..rounds {
-            // Rotate the arm order every round.
-            for j in 0..arms.len() {
-                let ai = (round + j) % arms.len();
+            // Rotate the (kernel, layout) order every round.
+            for j in 0..combos.len() {
+                let ci = (round + j) % combos.len();
+                let (ki, ai) = combos[ci];
                 let a = &arms[ai];
+                let kernel = &mut kernels[ki];
                 let query = Query {
                     layer: 0,
                     n_heads: s.n_heads,
@@ -304,33 +364,37 @@ fn run() -> Result<(), String> {
                     .record_event(Some(CUevent_flags::CU_EVENT_DEFAULT))
                     .map_err(|e| e.to_string())?;
                 let ms = start.elapsed_ms(&end).map_err(|e| e.to_string())? as f64;
-                times[ai].push(ms * 1e3 / iters as f64);
+                times[ci].push(ms * 1e3 / iters as f64);
             }
         }
         stream.synchronize().map_err(|e| e.to_string())?;
         let kv_bytes = (s.positions * s.kv_heads * s.head_dim * 2 * 4) as f64;
-        for (ai, a) in arms.iter().enumerate() {
-            let t = &times[ai];
+        for (ci, &(ki, ai)) in combos.iter().enumerate() {
+            let a = &arms[ai];
+            let algo = kernels[ki].algorithm().name();
+            let t = &times[ci];
             let (med, q1, q3) = (median(t), quantile(t, 0.25), quantile(t, 0.75));
             let gbs = kv_bytes / (med * 1e3);
             let _ = writeln!(
                 table_md,
-                "| {}/{} | {} | {} | {} | {} | {:.2} | {:.2} | {:.1} | {:.1e} |",
+                "| {}/{} | {} | {} | {} | {} | {} | {:.2} | {:.2} | {:.1} | {:.1e} | {} |",
                 s.n_heads,
                 s.kv_heads,
                 s.head_dim,
                 s.positions,
                 s.n,
+                algo,
                 a.name,
                 med,
                 q3 - q1,
                 gbs,
-                errs[ai]
+                errs[ci],
+                plans[ci]
             );
             rows.push(format!(
-                "    {{\"n_heads\": {}, \"kv_heads\": {}, \"head_dim\": {}, \"positions\": {}, \"queries\": {}, \"arm\": \"{}\", \"block_size\": {}, \"median_us\": {}, \"q1_us\": {}, \"q3_us\": {}, \"logical_kv_bytes\": {}, \"max_abs_err\": {}, \"per_round_us\": [{}]}}",
-                s.n_heads, s.kv_heads, s.head_dim, s.positions, s.n, a.name, a.layout.block_size,
-                jf(med), jf(q1), jf(q3), kv_bytes, jf(errs[ai]),
+                "    {{\"n_heads\": {}, \"kv_heads\": {}, \"head_dim\": {}, \"positions\": {}, \"queries\": {}, \"kernel\": \"{}\", \"arm\": \"{}\", \"block_size\": {}, \"split_plan\": \"{}\", \"median_us\": {}, \"q1_us\": {}, \"q3_us\": {}, \"logical_kv_bytes\": {}, \"max_abs_err\": {}, \"per_round_us\": [{}]}}",
+                s.n_heads, s.kv_heads, s.head_dim, s.positions, s.n, algo, a.name, a.layout.block_size,
+                plans[ci], jf(med), jf(q1), jf(q3), kv_bytes, jf(errs[ci]),
                 t.iter().map(|x| jf(*x)).collect::<Vec<_>>().join(", ")
             ));
         }
@@ -341,9 +405,15 @@ fn run() -> Result<(), String> {
             s.head_dim,
             s.positions,
             s.n,
-            arms.iter()
+            combos
+                .iter()
                 .enumerate()
-                .map(|(i, a)| format!("{} {:.1} µs", a.name, median(&times[i])))
+                .map(|(i, &(ki, ai))| format!(
+                    "{}/{} {:.1} µs",
+                    kernels[ki].algorithm().name(),
+                    arms[ai].name,
+                    median(&times[i])
+                ))
                 .collect::<Vec<_>>()
                 .join(", ")
         );
@@ -351,9 +421,12 @@ fn run() -> Result<(), String> {
     println!("{table_md}");
     if let Some(path) = args.0.get("json") {
         let j = format!(
-            "{{\n  \"kind\": \"attention-kernel microbenchmark (Benchmark B)\",\n  \"device\": {{\"ordinal\": {ordinal}, \"name\": \"{}\", \"compute_capability\": \"{ma}.{mi}\"}},\n  \"kernel_arch\": \"{}\",\n  \"precision\": \"f32\",\n  \"timing\": \"CUDA events around `iters` back-to-back launches on one stream; per-launch mean per round; median and quartiles across rounds; arm order rotated per round\",\n  \"rounds\": {rounds},\n  \"iters\": {iters},\n  \"warmup\": {warmup},\n  \"block_size\": {bs},\n  \"arms\": {{\"paged_scattered\": \"block_size tokens per block, shuffled table\", \"paged_sequential\": \"block_size tokens per block, table in order\", \"contiguous\": \"one block holding the whole context (same kernel, dense layout)\"}},\n  \"note\": \"All arms run the same kernel; differences measure block-table traversal and layout, not kernel fusion. Each launch is one sequence (no cross-sequence batching). Includes the wrapper's host-side validation per launch.\",\n  \"results\": [\n{}\n  ]\n}}\n",
+            "{{\n  \"kind\": \"attention-kernel microbenchmark (Benchmark B)\",\n  \"device\": {{\"ordinal\": {ordinal}, \"name\": \"{}\", \"compute_capability\": \"{ma}.{mi}\"}},\n  \"kernel_arch\": \"{}\",\n  \"kernels\": \"{}\",\n  \"chunk_override\": \"{:?}\",\n  \"sm_count\": {},\n  \"precision\": \"f32\",\n  \"timing\": \"CUDA events around `iters` back-to-back launches on one stream; per-launch mean per round; median and quartiles across rounds; arm order rotated per round\",\n  \"rounds\": {rounds},\n  \"iters\": {iters},\n  \"warmup\": {warmup},\n  \"block_size\": {bs},\n  \"arms\": {{\"paged_scattered\": \"block_size tokens per block, shuffled table\", \"paged_sequential\": \"block_size tokens per block, table in order\", \"contiguous\": \"one block holding the whole context (same kernel, dense layout)\"}},\n  \"note\": \"Within one kernel, layouts differ only in block-table traversal; kernels are compared on the same layout. Each launch is one sequence (no cross-sequence batching). Includes the wrapper's host-side validation per launch.\",\n  \"results\": [\n{}\n  ]\n}}\n",
             name.replace('"', "'"),
-            kernel.ptx_arch(),
+            kernels[0].ptx_arch(),
+            algos.iter().map(|a| a.name()).collect::<Vec<_>>().join(","),
+            chunk,
+            kernels[0].sm_count(),
             rows.join(",\n")
         );
         if let Some(dir) = std::path::Path::new(path).parent() {
