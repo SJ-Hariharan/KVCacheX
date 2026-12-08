@@ -120,13 +120,22 @@ pub fn plan_split_k(
 }
 /// Must equal `KVX_THREADS` in `kernel.cu`.
 const THREADS: u32 = 128;
-/// Shared memory the kernel may use for scores without opting in to more (48 KiB on every GPU
-/// that CUDA 12 supports).
+/// Shared memory a thread block may use without opting in to more (48 KiB on every GPU that
+/// CUDA 12 supports). The limit covers static and dynamic shared memory together.
 const MAX_SHARED_BYTES: usize = 48 * 1024;
+/// Static shared memory `kernel.cu` declares besides the scores: `red[KVX_THREADS]` floats.
+const STATIC_SHARED_BYTES: usize = THREADS as usize * 4;
 /// Longest context (attended positions, `index_pos + n`) one call supports: the kernel keeps one
-/// `f32` score per position in shared memory. Longer contexts are rejected with
-/// [`Error::Invalid`] before launch (no split-K / online softmax yet).
-pub const MAX_CONTEXT: usize = MAX_SHARED_BYTES / 4;
+/// `f32` score per position in dynamic shared memory, next to its static reduction buffer.
+/// Longer contexts are rejected with [`Error::Invalid`] before launch; [`Algorithm::SplitK`] has
+/// no such limit.
+///
+/// (Until 2026-12-08 this was 12288, which ignored the static buffer: the launch at exactly
+/// 12288 positions asked for 49,664 bytes and failed with `CUDA_ERROR_INVALID_VALUE` on a T4.)
+pub const MAX_CONTEXT: usize = (MAX_SHARED_BYTES - STATIC_SHARED_BYTES) / 4;
+// Static + dynamic shared memory at MAX_CONTEXT fits the limit; one more position would not.
+const _: () = assert!(MAX_CONTEXT * 4 + STATIC_SHARED_BYTES <= MAX_SHARED_BYTES);
+const _: () = assert!((MAX_CONTEXT + 1) * 4 + STATIC_SHARED_BYTES > MAX_SHARED_BYTES);
 /// Threads per (query, head) thread block (`KVX_THREADS` in `kernel.cu`).
 pub const THREADS_PER_BLOCK: u32 = THREADS;
 
@@ -703,6 +712,14 @@ struct SplitArgs {
 #[cfg(test)]
 mod plan_tests {
     use super::*;
+
+    #[test]
+    fn reference_launch_at_max_context_fits_the_shared_memory_limit() {
+        // The budget itself is checked at compile time next to MAX_CONTEXT; this ties it to the
+        // kernel source the budget assumes.
+        assert!(KERNEL_SRC.contains("__shared__ float red[KVX_THREADS];"));
+        assert!(KERNEL_SRC.contains("#define KVX_THREADS 128"));
+    }
 
     #[test]
     fn split_plans_cover_every_position_with_valid_head_groups() {
