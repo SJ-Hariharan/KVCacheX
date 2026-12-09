@@ -168,7 +168,7 @@ dependencies = [
 
 [[package]]
 name = "kvcachex"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cudarc",
  "proptest",
@@ -176,7 +176,7 @@ dependencies = [
 
 [[package]]
 name = "kvx"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "kvcachex",
 ]

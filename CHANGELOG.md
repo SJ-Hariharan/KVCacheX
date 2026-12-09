@@ -1,0 +1,55 @@
+# Changelog
+
+Short form. Details, evidence and migration notes are in [RELEASE_NOTES.md](RELEASE_NOTES.md).
+
+## 0.2.0 (release candidate, 2026-12-09; not yet tagged)
+
+### Added
+- Storage formats: `StorageFormat` f32 / f16 / bf16 for CPU storage, with exact byte accounting.
+- `QuantizedKvStorage`: int8 K/V with one f32 scale per (token, head). CPU reference only.
+- CPU paged attention, `PagedKvCache::attend`: prefill and decode, GQA/MQA, sliding window.
+- Cache identity: `ModelIdentity`, `RequestIdentity` and `NamespaceRegistry`, which scope prefix reuse by
+  model, tenant, adapter and salt.
+- Host offload tier: `enable_host_tier`, `bytes_by_tier`, `TierStats`.
+- `PagedKvCache::read_runs`: zero-copy K/V of a position range, one run per block, from a single
+  block-table walk.
+- CUDA paged attention: experimental split-K kernel (`Algorithm::SplitK`, opt-in). It handles contexts
+  beyond the reference kernel's limit.
+- GPU test suites, `scripts/run_gpu_validation.sh`, `GPU_VALIDATION.md`, and a CI job that compiles every
+  CUDA path in a CUDA container.
+- Public API documentation and the `engine_loop` example.
+
+### Fixed
+- Reference attention kernel: `MAX_CONTEXT` now counts static shared memory. It is 12,160 positions
+  (documented as 12,288 before).
+- `PagedKvCache`:
+  - A copy-on-write copy failure poisons the cache even when the backend reports it as non-fatal.
+  - Fatal read errors poison the cache.
+  - Range arithmetic is overflow-checked.
+- Candle integration:
+  - Empty prompts are rejected.
+  - Sequences are released after a failed prefill or decode step.
+- `kvx`: `--help` works and unknown flags are rejected. `DType::Int8` is now separate from `Fp8`.
+- Host tier: re-registering identical content under a new content id no longer orphans an entry.
+
+### Changed
+- `StorageError`, `CacheError`: new variants. Exhaustive matches outside the crate need new arms.
+- `kvx-candle --attention` defaults to `paged` on CUDA (unchanged on the CPU).
+
+### GPU evidence
+- **Kaggle Tesla T4, 2026-12-09, commit `e30eaca`:**
+  - Kernel GPU tests: 14/14, including the split-K tests.
+  - Split-K decode: 2.1–8.1× faster than the reference kernel.
+  - This record was transcribed from notebook output, so it is not a formal record.
+- The formal `run_gpu_validation.sh --full` record is listed in RELEASE_NOTES.md once it is committed.
+- One GPU model only, so split-K stays opt-in.
+
+## 0.1.0 (2026-11-15)
+- Core engine:
+  - block pool;
+  - exact prefix cache;
+  - copy-on-write forks;
+  - failure-atomic admission;
+  - CPU storage and `PagedKvCache`;
+  - optional CUDA storage (`cuda` feature).
+- `kvx` CLI and simulator.

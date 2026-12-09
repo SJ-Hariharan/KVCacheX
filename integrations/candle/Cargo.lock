@@ -782,14 +782,14 @@ dependencies = [
 
 [[package]]
 name = "kvcachex"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cudarc",
 ]
 
 [[package]]
 name = "kvcachex-candle"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "candle-core",
  "candle-nn",
@@ -802,7 +802,7 @@ dependencies = [
 
 [[package]]
 name = "kvx-paged-attention"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cudarc",
  "kvcachex",

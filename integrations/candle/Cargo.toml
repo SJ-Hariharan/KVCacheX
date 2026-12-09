@@ -3,7 +3,7 @@
 # KVCacheX build or its lockfile. Build and test from this directory (see README.md here).
 [package]
 name = "kvcachex-candle"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 publish = false

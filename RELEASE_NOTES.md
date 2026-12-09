@@ -1,3 +1,31 @@
+# KVCacheX 0.2.0 (release candidate, 2026-12-09; not yet tagged)
+
+Branch `kvx/release-v0.2`, PR #2. Short form: [CHANGELOG.md](CHANGELOG.md).
+
+0.2.0 combines the sections below that are marked "Unreleased":
+- the GPU-validation release, with the Candle CUDA path and the paged-attention kernel;
+- storage formats, cache identity, CPU paged attention, int8 KV and the host tier.
+
+It also adds:
+- **`PagedKvCache::read_runs`** (`05fbe49`): borrowed K/V block runs from one block-table walk. MiniInfer's
+  CPU paged decode uses it.
+- **Split-K paged attention** (`38fbc1e`, opt-in): `Algorithm::SplitK` splits each sequence into partitions
+  and merges them with log-sum-exp. It handles contexts beyond the reference kernel's limit. The reference
+  kernel stays the default and the oracle.
+- **Reference-kernel fix** (`e30eaca`): `MAX_CONTEXT` now counts static shared memory, which sets it at
+  12,160 positions. The docs said 12,288, which would fail to launch.
+- **Documentation:** public API docs and the `engine_loop` example (`cda0f25`).
+
+**GPU evidence** (Kaggle Tesla T4, sm_75, CUDA 13.0, driver 580.178.04):
+- **2026-12-09, `e30eaca`, transcribed from notebook output (not a formal record):**
+  - Every validation step exited 0.
+  - Kernel GPU tests passed 14/14.
+  - Benchmark B decode: split-K was 2.1–8.1× faster than the reference kernel.
+  - Record: `results/gpu/kaggle-t4-2026-12-09/README.md`.
+- **Formal `run_gpu_validation.sh --full` record:** pending (T4 run queued 2026-12-09; added here once committed under `results/gpu-validation/`).
+
+**Local checks (M1, 2026-12-09, this commit):** fmt and clippy (all features) clean; workspace tests 106 passed; `degenerate-hash` 87 passed + 1 ignored; Candle integration 14 passed + 1 ignored.
+
 # Unreleased: storage formats, cache identity, CPU paged attention, int8 KV, host tier (branch `kvx/coherent-system`)
 
 Builds on the GPU-validation release below. Design record: [ADR-0007](docs/adr/0007-formats-identity-cpu-attention-offload.md).
