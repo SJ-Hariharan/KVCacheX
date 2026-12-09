@@ -107,7 +107,7 @@ GPU suite, deliberate kernel mistakes (causal off-by-one, missing causal mask, w
 swapped table entries, wrong K/V plane) are detected, and the reference's layout formula equals
 `kvcachex::BlockLayout`. `--features gpu-tests --test kernel_gpu` runs 1,624 kernel cases on the GPU (MHA/GQA/MQA,
 head dims 1–256, block sizes 1–128, lengths around block boundaries, prefill and decode, up to the
-12,288-position maximum, rejection beyond it, shared prefixes, numerical edge cases); unread pool memory is NaN,
+12,160-position maximum, rejection beyond it, shared prefixes, numerical edge cases); unread pool memory is NaN,
 so a wrong read cannot go unnoticed.
 
 ## What the benchmark is, and is not

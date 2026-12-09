@@ -26,7 +26,7 @@ there and in CI. The following parts can only be checked on NVIDIA hardware, and
 | part | what is checked |
 |---|---|
 | CUDA device storage (`CudaKvStorage`) | host↔device and device↔device copies, device-side writes and gathers, copy-on-write block copies, stream ordering, cleanup, error handling. Every value read back is compared with an independently generated expected value. |
-| Paged-attention CUDA kernel (`kvx-paged-attention`) | numerical agreement with an independent CPU reference (f64) for MHA/GQA/MQA, many head sizes, block sizes, sequence lengths around block boundaries, prefill and decode, shared prefixes, up to the maximum supported context (12,288), and rejection beyond it. |
+| Paged-attention CUDA kernel (`kvx-paged-attention`) | numerical agreement with an independent CPU reference (f64) for MHA/GQA/MQA, many head sizes, block sizes, sequence lengths around block boundaries, prefill and decode, shared prefixes, up to the maximum supported context (12,160), and rejection beyond it. |
 | Candle CUDA integration | a real model (`stories15M`, f32) with KVCacheX paged attention on the GPU vs Candle's native CUDA cache, Candle on the CPU, and KVCacheX on the CPU: logits and greedy tokens. |
 | Benchmarks | A: storage transfer latency. B: the attention kernel on paged vs contiguous layouts (CUDA events). C: end-to-end tokens/s, latency, prefill work on the small model. |
 
@@ -74,8 +74,10 @@ So the **"CUDA Version" in the top right of `nvidia-smi` must be ≥ the `releas
 ## 3. Known limitations (expected behaviour, not bugs)
 
 * All K/V storage and the kernel are **f32** only. `kvx estimate --dtype f16` sizes estimates, not storage.
-* The kernel supports at most **12,288 attended positions** per call (one f32 score per position in 48 KiB of
-  shared memory). Longer contexts are rejected with an error before launch; a test checks this.
+* The reference kernel supports at most **12,160 attended positions** per call (one f32 score per position;
+  dynamic plus the 512-byte static reduction buffer must fit in 48 KiB of shared memory; the limit was 12,288
+  until 2026-12-08, which overflowed by 512 bytes and failed the launch on a T4). The split-K kernel has no such
+  limit. Longer contexts are rejected with an error before launch; a test checks this.
 * The kernel is a simple reference design: one thread block per (query, head), one launch per sequence per
   layer, no split-K/online softmax, uncoalesced K reads. It is **not** a tuned production kernel.
 * Storage uses pageable host memory and one CUDA stream.
@@ -162,7 +164,7 @@ really ran on the GPU. The summary additionally fails a step that exits 0 withou
 | benchmark | command | what it measures | timing |
 |---|---|---|---|
 | **A. storage** | `cargo run --locked --release -p kvx --features cuda -- gpu-bench --rounds 5 --json …` | H2D write, D2H read, D2D copy-on-write, device-side write/gather (1 slot and 1 block plane), allocation of the whole pool; Llama-3-8B geometry, f32, 64 blocks of 16 tokens (256 MiB) | wall clock per op including a stream synchronize; 20 warm-up + 200 reps per round, 5 rounds, CUDA/CPU order alternating |
-| **B. attention kernel** | in `integrations/candle`: `cargo run --locked --release -p kvx-paged-attention --features standalone --bin kvx-attn-bench -- --rounds 7 --json …` (`--algos reference,splitk` is the default; `--chunk N` fixes the split size) | each kernel (the f32 reference kernel and the experimental split-K kernel, `kernel_splitk.cu`) on three layouts: shuffled 16-token blocks (`paged_scattered`), in-order blocks (`paged_sequential`), one contiguous block (`contiguous`); MHA 32/32, GQA 32/8, MQA 32/1; head dim 64/128; context 128 … 12,288 (32,768 split-K only); SmolLM2 15/5 and Llama-3.2-1B 32/8 decode shapes; decode and 16-query chunks. Optional dense baseline on the same GPU: `python3 scripts/attn_baseline_torch.py --json …` (PyTorch SDPA, f32 and f16) | CUDA events around 50 back-to-back launches after 10 warm-up launches; 7 rounds with rotated (kernel, layout) order; median and IQR across rounds; every shape/kernel/layout checked against the CPU reference first |
+| **B. attention kernel** | in `integrations/candle`: `cargo run --locked --release -p kvx-paged-attention --features standalone --bin kvx-attn-bench -- --rounds 7 --json …` (`--algos reference,splitk` is the default; `--chunk N` fixes the split size) | each kernel (the f32 reference kernel and the experimental split-K kernel, `kernel_splitk.cu`) on three layouts: shuffled 16-token blocks (`paged_scattered`), in-order blocks (`paged_sequential`), one contiguous block (`contiguous`); MHA 32/32, GQA 32/8, MQA 32/1; head dim 64/128; context 128 … 12,160 (32,768 split-K only); SmolLM2 15/5 and Llama-3.2-1B 32/8 decode shapes; decode and 16-query chunks. Optional dense baseline on the same GPU: `python3 scripts/attn_baseline_torch.py --json …` (PyTorch SDPA, f32 and f16) | CUDA events around 50 back-to-back launches after 10 warm-up launches; 7 rounds with rotated (kernel, layout) order; median and IQR across rounds; every shape/kernel/layout checked against the CPU reference first |
 | **C. end to end** | in `integrations/candle`: `cargo run --locked --release --features cuda --bin kvx-candle -- bench --device cuda --attention paged\|gather --workload shared-prefix\|unique --concurrency 1\|4 --reps 5 --json …` | `candle-native` vs `kvcachex` vs `kvcachex-prefix` on stories15M: tokens/s, TTFT (queue-inclusive), prefill latency, inter-token latency, prompt tokens computed vs served from the prefix cache, KV bytes (block bookkeeping), and whether greedy outputs equal Candle's | 1 warm-up + 5 reps per arm, arms interleaved with rotated order in one process; median and IQR |
 
 Fairness notes the owner will apply when reading the results (please do not "fix" them by changing code):
@@ -171,11 +173,13 @@ Fairness notes the owner will apply when reading the results (please do not "fix
   and the two kernels with each other on the same layout. It is not a comparison with
   cuBLAS/cuDNN/FlashAttention; `scripts/attn_baseline_torch.py` gives PyTorch SDPA on dense K/V at the same
   shapes for that context.
-* The split-K kernel (`Algorithm::SplitK`) is **experimental and has never run on a GPU** as of 2026-12-08.
-  It was checked on the CPU by compiling its CUDA source as C++ with an emulation of threads, barriers and
-  warp shuffles (`integrations/candle/paged-attention/emu/run_emu.sh`), and reviewed independently. Its GPU
-  correctness tests (`splitk_*` in `tests/kernel_gpu.rs`, run by `--quick`) must pass before any timing of it
-  is read.
+* The split-K kernel (`Algorithm::SplitK`) first ran on a GPU on 2026-12-09 (Kaggle T4, sm_75, `e30eaca`):
+  its `splitk_*` correctness tests passed (kernel suite 14/14), and Benchmark B decode ran 2.1–8.1×
+  faster than the reference kernel at 8k–12k positions. These numbers are transcribed; the raw files stayed
+  on the VM ([record](results/gpu/kaggle-t4-2026-12-09/README.md)). One GPU model only, so it stays opt-in in
+  the library (`Algorithm::default()` is the reference kernel, which is also the test oracle). It was first
+  checked on the CPU by compiling its CUDA source as C++ with an emulation of threads, barriers and warp
+  shuffles (`integrations/candle/paged-attention/emu/run_emu.sh`).
 * Benchmark C's baseline is Candle's llama2.c example cache (`Tensor::cat` + unfused attention). On a 15M model
   that is launch-bound, so a speed-up there mostly measures kernel fusion. An earlier T4 session measured
   1.30–1.34× in this setup; that number is **not** a general GPU speed-up.

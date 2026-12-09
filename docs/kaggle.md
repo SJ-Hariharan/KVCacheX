@@ -152,7 +152,7 @@ larger models.
 * Wall-clock timing (the logits copy each step synchronizes the stream); no CUDA-event timing yet.
 * The gather path (now with reused per-layer buffers) stays slower than native on the T4 (0.91–0.95×); paged
   attention is the default. Neither path's per-kernel cost has been isolated with CUDA events.
-* The paged-attention kernel is untuned (one thread block per query and head) and limited to 12,288 attended
-  positions per launch.
+* The paged-attention kernel is untuned (one thread block per query and head) and limited to 12,160 attended
+  positions per launch (the reference kernel; split-K has no limit).
 * CI cannot build the Candle `cuda` feature (no `nvcc` on the runners); only GPU runs exercise it.
 * Kaggle quotas, queues and image contents change over time; the library paths above are what this image needed.

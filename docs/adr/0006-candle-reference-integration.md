@@ -115,7 +115,8 @@ was measured in the step-4 run as `cuda-gather`: 0.91–0.95× native, so reuse 
   positions `index_pos..` it computes causal softmax attention over positions `0 ..= index_pos + i`, with
   grouped-query heads (`kv_head = head / (n_heads / kv_heads)`), reading K and V **in place** from the pool
   through the block table using `BlockLayout`'s addressing. One thread block per (query, head); scores in shared
-  memory (at most 12,288 attended positions per launch). Untuned.
+  memory (at most 12,160 attended positions per launch; 12,288 as first written, corrected 2026-12-08 because
+  the static reduction buffer also counts). Untuned.
 * **`unsafe` boundary (the amendment step 4 called for):** the workspace-wide `unsafe_code = "forbid"` is
   unchanged for `kvcachex`, `kvx` and `kvcachex-candle`. The kernel crate is separate, with `unsafe_code = "deny"`
   and clippy's `undocumented_unsafe_blocks` / `multiple_unsafe_ops_per_block` denied. It contains exactly one

@@ -66,7 +66,7 @@ release: the new GPU tests and benchmarks are compiled and prepared, not yet exe
   existing JSON file.
 - Paged-attention wrapper: non-finite `scale` rejected; the block-table upload cache is cleared before an upload
   (a failed upload can no longer leave a stale cache); NVRTC falls back to an older virtual architecture when it
-  cannot target the GPU's own (reported by `PagedAttention::ptx_arch`). `MAX_CONTEXT` (12,288) is public.
+  cannot target the GPU's own (reported by `PagedAttention::ptx_arch`). `MAX_CONTEXT` (12,160; was 12,288, corrected 2026-12-08) is public.
 
 **Added**
 - GPU suites (fail, never skip, without a GPU): 5 new CUDA storage tests (cross-stream ordering, queued
