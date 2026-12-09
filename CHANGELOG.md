@@ -41,7 +41,9 @@ Short form. Details, evidence and migration notes are in [RELEASE_NOTES.md](RELE
   - Kernel GPU tests: 14/14, including the split-K tests.
   - Split-K decode: 2.1–8.1× faster than the reference kernel.
   - This record was transcribed from notebook output, so it is not a formal record.
-- The formal `run_gpu_validation.sh --full` record is listed in RELEASE_NOTES.md once it is committed.
+- **Kaggle Tesla T4, 2026-12-09, commit `92dd8a0` (formal `run_gpu_validation.sh --full`): PASS.**
+  - Every test step passed; real model greedy tokens 64/64 equal; kernel worst max abs error 2.38e-6.
+  - Record: `results/gpu-validation/tesla-t4-20261209T185215Z-92dd8a05bb03/` (summary files; see RELEASE_NOTES.md).
 - One GPU model only, so split-K stays opt-in.
 
 ## 0.1.0 (2026-11-15)

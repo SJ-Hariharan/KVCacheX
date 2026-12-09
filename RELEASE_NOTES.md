@@ -22,7 +22,16 @@ It also adds:
   - Kernel GPU tests passed 14/14.
   - Benchmark B decode: split-K was 2.1–8.1× faster than the reference kernel.
   - Record: `results/gpu/kaggle-t4-2026-12-09/README.md`.
-- **Formal `run_gpu_validation.sh --full` record:** pending (T4 run queued 2026-12-09; added here once committed under `results/gpu-validation/`).
+- **2026-12-09, `92dd8a0` (this release candidate), formal `run_gpu_validation.sh --full` record: `STATUS: PASS`.**
+  - Record: [`results/gpu-validation/tesla-t4-20261209T185215Z-92dd8a05bb03/`](results/gpu-validation/tesla-t4-20261209T185215Z-92dd8a05bb03/benchmark-summary.md).
+    It holds the six summary files; the raw sample files stayed on the VM (see `TRANSFER.md` there).
+  - Tests, all passed: core CPU 103, CUDA storage 16, kernel reference CPU 10, kernel GPU 14,
+    Candle CPU 14 (+1 ignored), Candle CUDA 8 (+1 ignored), real model 1.
+  - Kernel vs f64 reference: no failing case; worst max abs error 2.38e-6 (large-logit edge case).
+  - Real model (stories15M, f32, 64 steps): greedy tokens equal 64/64 against native CUDA, native CPU and
+    KVCacheX CPU; max abs logit difference 1.2e-5 against native CUDA.
+  - Benchmark C (stories15M, batch 1): paged attention 1.28–1.32× Candle's native cache in tok/s; the gather
+    path 0.91–0.93×. The gain mostly reflects kernel fusion on a launch-bound 15M model, not paging.
 
 **Local checks (M1, 2026-12-09, this commit):** fmt and clippy (all features) clean; workspace tests 106 passed; `degenerate-hash` 87 passed + 1 ignored; Candle integration 14 passed + 1 ignored.
 

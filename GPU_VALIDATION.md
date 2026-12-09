@@ -249,6 +249,12 @@ results/gpu-validation/<gpu>-<UTC time>-<commit>/
   uncommitted.patch       only with --allow-dirty
 ```
 
+Recorded runs in this repository:
+
+| GPU | date (UTC) | commit | mode | status | directory |
+|---|---|---|---|---|---|
+| Tesla T4 (Kaggle) | 2026-12-09 | `92dd8a0` | full | PASS | [`results/gpu-validation/tesla-t4-20261209T185215Z-92dd8a05bb03/`](results/gpu-validation/tesla-t4-20261209T185215Z-92dd8a05bb03/benchmark-summary.md) (summary files only; see its `TRANSFER.md`) |
+
 Open `benchmark-summary.md` and check the status line and the tables. All of these files are small (logs are
 plain cargo output); commit the whole directory. Do **not** commit `target/` or `integrations/candle/models/`.
 

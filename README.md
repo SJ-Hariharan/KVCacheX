@@ -110,6 +110,11 @@ GPU tests and benchmarks run on a real NVIDIA GPU with one command; see [GPU_VAL
 Each run writes a new `results/gpu-validation/<gpu>-<time>-<commit>/` directory (environment, per-step logs and
 exit codes, machine-readable summary, raw benchmark data). Results come back through pull requests.
 
+Recorded runs:
+- Tesla T4 (Kaggle), 2026-12-09, `92dd8a0`, `--full`: **PASS**.
+  See [`results/gpu-validation/tesla-t4-20261209T185215Z-92dd8a05bb03/benchmark-summary.md`](results/gpu-validation/tesla-t4-20261209T185215Z-92dd8a05bb03/benchmark-summary.md).
+  Only the summary files were transferred; see `TRANSFER.md` in that directory.
+
 Optional git hooks run the same checks before your changes leave your machine:
 
 ```bash
