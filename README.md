@@ -30,16 +30,16 @@ else following [GPU_VALIDATION.md](GPU_VALIDATION.md). Nothing is independently 
 | int8 KV (`QuantizedKvStorage`: per-token-per-head absmax, f32 residual for unsealed blocks) | implemented, CPU reference | CPU-verified; quality vs native on stories15M in [results/candle-kv-variants/](results/candle-kv-variants/QUALITY.md). Not KIVI; no GPU kernel |
 | cache identity (`ModelIdentity` + exactly interned `RequestIdentity`: tenant, adapter, salt) | implemented | CPU-verified; see [docs/security.md](docs/security.md) |
 | CPU paged attention (`PagedKvCache::attend`: causal prefill/decode, GQA/MQA, sliding window, block-table walk) | implemented, reference (untuned) | CPU-verified vs a dense f64 reference and, end to end, vs Candle's native cache (greedy text identical on stories15M) |
-| host offload tier (evicted prefix blocks copied to bounded host memory, restored under their content id) | implemented, synchronous | CPU-verified (model-based tests incl. a mutation check); over CUDA storage: compiled, GPU test written, **never run on a GPU** |
+| host offload tier (evicted prefix blocks copied to bounded host memory, restored under their content id) | implemented, synchronous | CPU-verified (model-based tests incl. a mutation check); over CUDA storage: GPU, author (Kaggle T4, formal record: `random_ops_on_device_with_host_tier_match_model` passed in the 16-test CUDA storage suite) |
 | block pool: ref counts, generation-checked handles, clean-first free/LRU queue | implemented | CPU-verified (unit + model-based property tests) |
 | sequence lifecycle: create / append / mark_computed / fork (COW) / release | implemented | CPU-verified; failure-atomic `OutOfBlocks` |
 | exact prefix cache (token-verified, collision-proof), LRU eviction | implemented | CPU-verified, incl. forced-collision (`degenerate-hash`) mode |
 | `PagedKvCache` with CPU storage, checked writes, poisoning after storage failures | implemented | CPU-verified (read-back of every position after random ops; injected-failure tests) |
-| CUDA device storage (`--features cuda`): H2D/D2H/D2D, device write/gather, D2D copy-on-write | implemented | compiled; GPU, author (T4: 9/9 then 10/10 device tests, [results/gpu/](results/gpu/README.md), [results/candle-gpu/](results/candle-gpu/README.md)); the extended suite (15 tests) awaits a GPU run |
+| CUDA device storage (`--features cuda`): H2D/D2H/D2D, device write/gather, D2D copy-on-write | implemented | compiled; GPU, author (T4: 9/9 then 10/10 in earlier runs, [results/gpu/](results/gpu/README.md), [results/candle-gpu/](results/candle-gpu/README.md)); formal suite: 16/16 passed on a Kaggle T4, including the CUDA host-tier property test ([formal record](results/gpu-validation/tesla-t4-20261209T185215Z-92dd8a05bb03/)) |
 | paged-attention CUDA kernel (`integrations/candle/paged-attention`, f32, ≤ 12,160 positions) | implemented, untuned reference kernel; library default and test oracle | CPU reference + harness verified on the CPU; GPU suite (MHA/GQA/MQA, boundaries, max context) **14/14 on a Kaggle T4** (2026-12-09, `e30eaca`; transcribed, raw files not retrieved: [record](results/gpu/kaggle-t4-2026-12-09/README.md)). The previous T4 run found the 12,288-position launch failure fixed in `e30eaca` |
 | split-K paged-attention kernel (`Algorithm::SplitK`: positions split across blocks, online softmax, GQA head grouping, combine kernel; f32, head_dim ≤ 256, no 12,160 ceiling) | implemented, opt-in in the library (MiniInfer's default since 2026-12-09) | `splitk_*` GPU tests pass on a Kaggle T4 (sm_75; one GPU model only); Benchmark B decode 2.1–8.1× faster than the reference kernel at 8k–12k positions, 32,768 positions supported ([record](results/gpu/kaggle-t4-2026-12-09/README.md)); CPU emulation 301 cases (worst 3.1e-6 relative) |
 | Candle integration, CPU (llama2.c `stories15M`, f32) | implemented | CPU-verified: bit-identical to Candle's cache without hits, tokens identical / logits ≤ 1e-4 with hits |
-| Candle integration, CUDA (KVCacheX K/V on Candle's stream, paged attention) | implemented | compiled; GPU, author (T4): tokens identical to Candle's CUDA cache |
+| Candle integration, CUDA (KVCacheX K/V on Candle's stream, paged attention) | implemented | compiled; GPU, author (Kaggle T4, formal record): 8 CUDA tests passed (+1 ignored); real-model test passed, 64/64 greedy tokens equal to Candle's CUDA cache |
 | thread-safe wrapper (`Mutex`) | implemented | stress-tested; does **not** scale with threads (single-owner by design) |
 | contiguous baseline, scheduler simulator, metadata benchmarks | implemented | CPU-verified; simulator deterministic per seed |
 | f16/bf16/int8 on CUDA, fp8, async/pinned transfers, disk tier, priority eviction, H2O/StreamingLLM eviction, batching across sequences | **not implemented** | — |
@@ -52,8 +52,9 @@ continuous batching and no server. An external adapter in the separate MiniInfer
 attention on a 15M-parameter model at context 256, batch 1 ([results/candle-gpu-paged/](results/candle-gpu-paged/README.md)).
 The baseline is Candle's llama2.c example cache (`Tensor::cat`, unfused attention) on a launch-bound model, so
 the gain is mostly kernel fusion, not paging; it is **not** a general GPU speed-up. The same setup with the
-dense-gather path was 0.89–0.95×. The benchmark suite in [GPU_VALIDATION.md](GPU_VALIDATION.md) (storage,
-kernel paged-vs-contiguous with CUDA events, end-to-end) is prepared to answer where paging wins or loses.
+dense-gather path was 0.89–0.95×. The formal T4 run also completed the storage, kernel paged-vs-contiguous
+with CUDA events, and end-to-end benchmarks; its single-session results are in the
+[record](results/gpu-validation/tesla-t4-20261209T185215Z-92dd8a05bb03/benchmark-summary.md).
 
 ## Results (Apple M1, `results/REPORT.md`)
 

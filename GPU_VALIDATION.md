@@ -200,12 +200,12 @@ Exit code 2 means a prerequisite is missing (nothing was tested).
 
 A run **passes** when every step exits 0 and:
 
-* `cuda-storage-tests`: all 15 tests pass (one of them a 24-case property test run on the device);
-* `kernel-gpu-tests`: all 9 tests pass. The `--nocapture` output prints the worst error per test; with inputs in
+* `cuda-storage-tests`: all 16 tests pass (including device-side property tests);
+* `kernel-gpu-tests`: all 14 tests pass. The `--nocapture` output prints the worst error per test; with inputs in
   [-1, 1] the worst absolute errors are expected around 1e-7…1e-5. An element passes when
   `|gpu − ref| ≤ atol + 1e-4·|ref|` with `atol = 1e-5·max(1, √(L/256))` (L = attended positions), and every
   output must be finite (memory the kernel must not read is filled with NaN, so a wrong read shows up);
-* `candle-cuda-tests`: all 8 tests pass (the real-model test is counted as ignored here and runs in the next step); greedy tokens identical to Candle's native cache, logits within 1e-4;
+* `candle-cuda-tests`: all 8 non-ignored tests pass (the real-model test is counted as ignored here and runs in the next step); greedy tokens identical to Candle's native cache, logits within 1e-4;
 * `candle-cuda-real-model`: stories15M greedy tokens identical across native CUDA, native CPU, KVCacheX CPU
   and KVCacheX CUDA (64 steps), max |logit difference| vs native CUDA ≤ 1e-4;
 * benchmarks (`--full`): every benchmark step exits 0 and every Benchmark C arm reports
