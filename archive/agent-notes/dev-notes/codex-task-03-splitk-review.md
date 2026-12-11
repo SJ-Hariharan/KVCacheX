@@ -1,6 +1,6 @@
 # Codex task 03: adversarial review of the split-K paged-attention kernel (read-only)
 
-Assigned by Claude, 2026-12-08. Repository: `/Users/hariharan/Desktop/claude/kvcachex`, branch
+Assigned by Claude, 2026-12-08. Repository: `<workspace>/kvcachex`, branch
 `kvx/splitk-attention` (uncommitted working tree). **Read-only: do not edit any file.** Claude
 owns and is editing these files; write your report only to stdout.
 

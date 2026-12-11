@@ -59,7 +59,8 @@ pub enum Algorithm {
 }
 
 impl Algorithm {
-    /// Parses `reference` or `splitk` (as used by benchmark flags and `KVX_PAGED_ALGO`).
+    /// Parses `reference` or `splitk` (the names used by benchmark flags and by callers' switches;
+    /// KVCacheX itself reads no environment variable).
     pub fn parse(s: &str) -> Option<Self> {
         match s {
             "reference" | "ref" => Some(Self::Reference),

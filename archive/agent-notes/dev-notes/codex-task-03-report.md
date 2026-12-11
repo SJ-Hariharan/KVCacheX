@@ -6,7 +6,7 @@ Claude verified the P2 finding by reading the kernel and fixed it (64-bit split 
 
 ### P2 — Split end can wrap at the `u32` limit
 
-[integrations/candle/paged-attention/src/kernel_splitk.cu](/Users/hariharan/Desktop/claude/kvcachex/integrations/candle/paged-attention/src/kernel_splitk.cu:70)
+[integrations/candle/paged-attention/src/kernel_splitk.cu](<workspace>/kvcachex/integrations/candle/paged-attention/src/kernel_splitk.cu:70)
 
 `start + chunk` is computed as `unsigned int`. A valid call with `positions = UINT32_MAX` and `chunk = 64` makes the final split’s `start + chunk` wrap to zero, so that split processes no positions and attention omits the end of the sequence. This needs a very large pool, but the host accepts `positions` up to the `u32` limit.
 

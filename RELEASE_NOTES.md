@@ -121,7 +121,7 @@ release: the new GPU tests and benchmarks are compiled and prepared, not yet exe
 - `scripts/run_gpu_validation.sh` (single entry point), `scripts/gpu_env.py`, `scripts/gpu_summary.py`,
   `GPU_VALIDATION.md`, a Kaggle notebook pinned to this branch (`notebooks/kvcachex_gpu_validation.ipynb`).
 - CI: `cuda-compile.yml` compiles every CUDA path in NVIDIA's CUDA devel container (no GPU), including Candle's
-  CUDA kernels and `nvcc --ptx` of the paged-attention kernel; the main CI runs the kernel CPU reference tests and
+  CUDA kernels and `nvcc --ptx` of both paged-attention kernel sources (reference and, since 2026-12-11, split-K); the main CI runs the kernel CPU reference tests and
   checks that the kernel GPU tests and the validation script fail clearly without a GPU.
 
 # Candle CUDA path with paged attention (developed 2026-11-16..18, committed in the GPU-validation release)
@@ -330,7 +330,7 @@ behavior changed. The CUDA code is unchanged since the Colab T4 runs (`results/g
 | unsafe | `unsafe_code = "forbid"` workspace-wide, inherited by both crates; no `unsafe` in the code. The one `catch_unwind` (`storage/cuda.rs`) converts cudarc's missing-driver panic to `StorageError::Unavailable` |
 | file writes | `kvx` writes only to paths it is given; `kvx report` deletes only `*.json` in `<out>/raw/` before regenerating |
 | scripts / hooks | `set -eu`; no `eval`, no downloads, no `rm -rf` of a variable path except `package_colab.sh`'s own `mktemp -d` directory |
-| tracked files and full git history | no tokens/keys (GitHub, AWS, OpenAI-style, Slack, Google, private-key patterns), no user email, no `/Users/` or host names, no `.claude/` or `CLAUDE.md`; one author/committer (the GitHub noreply address); no co-author trailers |
+| tracked files and full git history | no tokens/keys (GitHub, AWS, OpenAI-style, Slack, Google, private-key patterns), no user email, no `/Users/` or host names, no `.claude/` or `CLAUDE.md`; one author/committer (the GitHub noreply address); no co-author trailers. (True when this check ran. Later agent notes, now in `archive/agent-notes/`, added local `/Users/...` paths; they were redacted on 2026-12-11, but earlier commits still contain them.) |
 | result records | no IPs, UUIDs, serials or GPU UUIDs; Colab paths are the generic `/content/...` |
 | upload archive (`scripts/package_colab.sh`) | 80 files, identical to the repository's file set; both license files byte-identical; no forbidden paths; secret scan clean |
 

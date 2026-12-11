@@ -45,13 +45,18 @@ jobs:
           rustup toolchain install || rustup show
           rustc --version
           nvcc --version
-      - name: Paged-attention kernel source compiles with nvcc (PTX, several architectures)
+      - name: Paged-attention kernel sources compile with nvcc (PTX, several architectures)
         shell: bash
         run: |
-          # The kernel is compiled at run time by NVRTC; nvcc's front end checks the same source here.
+          # Both kernels are compiled at run time by NVRTC; nvcc's front end checks the same sources here:
+          # kernel.cu (reference) and kernel_splitk.cu (split-K + combine).
+          src=integrations/candle/paged-attention/src
           for arch in compute_60 compute_75 compute_80 compute_90; do
-            nvcc --ptx -arch="$arch" -o "/tmp/kvx_${arch}.ptx" integrations/candle/paged-attention/src/kernel.cu
+            nvcc --ptx -arch="$arch" -o "/tmp/kvx_${arch}.ptx" "$src/kernel.cu"
             grep -q "kvx_paged_attention_f32" "/tmp/kvx_${arch}.ptx"
+            nvcc --ptx -arch="$arch" -o "/tmp/kvx_sk_${arch}.ptx" "$src/kernel_splitk.cu"
+            grep -q "kvx_paged_attention_splitk_f32" "/tmp/kvx_sk_${arch}.ptx"
+            grep -q "kvx_splitk_combine_f32" "/tmp/kvx_sk_${arch}.ptx"
             echo "ok $arch"
           done
       - name: KVCacheX core with the CUDA backend (clippy, all targets)

@@ -1,6 +1,6 @@
 {
   "command": "quality",
-  "model": "/Users/hariharan/Desktop/claude/kvcachex/integrations/candle/models/stories15M.bin",
+  "model": "<workspace>/kvcachex/integrations/candle/models/stories15M.bin",
   "device": {"kind": "cpu"},
   "gen_tokens": 64,
   "block_size": 16,

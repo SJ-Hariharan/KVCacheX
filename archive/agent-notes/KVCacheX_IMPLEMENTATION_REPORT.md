@@ -14,11 +14,11 @@ should do without a device.
 
 | | |
 |---|---|
-| path / remote | `/Users/hariharan/Desktop/claude/kvcachex`, `origin = https://github.com/SJ-Hariharan/KVCacheX.git` |
+| path / remote | `<workspace>/kvcachex`, `origin = https://github.com/SJ-Hariharan/KVCacheX.git` |
 | HEAD / branch | `3ad9f1e` "Add Candle CPU benchmark results, ADR-0006 and docs", `main` (only branch) |
 | working tree | 25 tracked files modified or intent-to-add (+2,747 / −124), 95 untracked files: `docs/kaggle.md`, `notebooks/kvcachex_kaggle.ipynb`, `results/candle-gpu{,-paged}/**` (reports, raw JSON, Kaggle run records, step logs) |
 | ignored | `target/`, `.cargo-home/`, `dist/*.zip` (Colab archives), `integrations/candle/models/` (61 MB checkpoints), `integrations/candle/target/`, `CLAUDE.md`, `.claude/`, `.DS_Store` |
-| baseline backup (outside the repo) | `/Users/hariharan/Desktop/claude/kvcachex-baseline-2026-11-28/`: `HEAD.txt`, `status.txt`, `tracked.patch` (binary diff), `untracked.tar.gz` + `untracked.sha256` (95 files), `tracked-worktree.sha256` |
+| baseline backup (outside the repo) | `<workspace>/kvcachex-baseline-2026-11-28/`: `HEAD.txt`, `status.txt`, `tracked.patch` (binary diff), `untracked.tar.gz` + `untracked.sha256` (95 files), `tracked-worktree.sha256` |
 
 Classification of the uncommitted work: **source** (CUDA device write/gather and `on_stream` in
 `crates/kvcachex/src/storage/{mod,cuda}.rs`; `integrations/candle/src/cuda.rs`; the

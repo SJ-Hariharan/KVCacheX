@@ -16,7 +16,7 @@ Short form. Details, evidence and migration notes are in [RELEASE_NOTES.md](RELE
 - CUDA paged attention: experimental split-K kernel (`Algorithm::SplitK`, opt-in). It handles contexts
   beyond the reference kernel's limit.
 - GPU test suites, `scripts/run_gpu_validation.sh`, `GPU_VALIDATION.md`, and a CI job that compiles every
-  CUDA path in a CUDA container.
+  CUDA path in a CUDA container (both paged-attention kernel sources through `nvcc --ptx`; no kernel is run).
 - Public API documentation and the `engine_loop` example.
 
 ### Fixed
