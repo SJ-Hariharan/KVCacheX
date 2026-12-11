@@ -58,7 +58,7 @@ Each report run deletes the previous `raw/*.json` first, so `raw/` always matche
 Apple M1 has 4 performance and 4 efficiency cores, and macOS does not support pinning threads. Absolute
 latencies varied **up to about 1.7× between runs on different occasions** (for example `create_512` p50
 of 458 ns vs. 792 ns). Compare numbers within one report only. For A/B tests of code changes, we
-interleave builds and compare medians (see `progress.md`, "prefix-hit hash optimization").
+interleave builds and compare medians (see `archive/agent-notes/progress.md`, "prefix-hit hash optimization").
 
 ## GPU storage microbenchmark (`kvx gpu-bench`, feature `cuda`)
 Times **storage operations only** on `CudaKvStorage`, with the same layout on `CpuKvStorage` as a reference:

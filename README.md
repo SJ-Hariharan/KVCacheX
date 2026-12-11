@@ -267,7 +267,7 @@ fn main() -> Result<(), kvcachex::CacheError> {
 
 ## Documentation
 * [GPU_VALIDATION.md](GPU_VALIDATION.md): GPU test and benchmark runbook (for whoever has an NVIDIA GPU)
-* [KVCacheX_IMPLEMENTATION_REPORT.md](KVCacheX_IMPLEMENTATION_REPORT.md): what the GPU-validation release changed and verified
+* [KVCacheX_IMPLEMENTATION_REPORT.md](archive/agent-notes/KVCacheX_IMPLEMENTATION_REPORT.md): what the GPU-validation release changed and verified
 * [docs/design.md](docs/design.md): problem, research survey with citations, architecture, invariants
 * [docs/research.md](docs/research.md): sources checked 2026-12-01 (vLLM, FlashInfer, KIVI, TensorRT-LLM, LMCache) and what was taken from each
 * [docs/security.md](docs/security.md): threat note on cache sharing, namespaces and tenants
@@ -276,7 +276,7 @@ fn main() -> Result<(), kvcachex::CacheError> {
 * [docs/adr/](docs/adr): architecture decision records
 * [docs/benchmarking.md](docs/benchmarking.md): methodology, what is and is not measured
 * [integrations/candle](integrations/candle/README.md): Candle reference integration, tests and benchmark
-* [progress.md](progress.md): status, decisions, next steps
+* [progress.md](archive/agent-notes/progress.md): status, decisions, next steps
 
 ## License
 

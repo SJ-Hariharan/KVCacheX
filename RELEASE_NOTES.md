@@ -38,7 +38,7 @@ It also adds:
 # Unreleased: storage formats, cache identity, CPU paged attention, int8 KV, host tier (branch `kvx/coherent-system`)
 
 Builds on the GPU-validation release below. Design record: [ADR-0007](docs/adr/0007-formats-identity-cpu-attention-offload.md).
-Report with commands and results: [KVCacheX_COHERENT_SYSTEM_REPORT.md](KVCacheX_COHERENT_SYSTEM_REPORT.md).
+Report with commands and results: [KVCacheX_COHERENT_SYSTEM_REPORT.md](archive/agent-notes/KVCacheX_COHERENT_SYSTEM_REPORT.md).
 **Everything new is CPU-verified only. No GPU ran this branch.**
 
 **Added**
@@ -81,7 +81,7 @@ Report with commands and results: [KVCacheX_COHERENT_SYSTEM_REPORT.md](KVCacheX_
 Commits the Candle CUDA / paged-attention milestone below (until now uncommitted), fixes the correctness
 issues found by the 2026-11-27 audit that reproduced, and adds a GPU test and benchmark suite plus a runbook
 so that someone with an NVIDIA GPU can validate it independently. Details, commands and results:
-[KVCacheX_IMPLEMENTATION_REPORT.md](KVCacheX_IMPLEMENTATION_REPORT.md). **No GPU was available for this
+[KVCacheX_IMPLEMENTATION_REPORT.md](archive/agent-notes/KVCacheX_IMPLEMENTATION_REPORT.md). **No GPU was available for this
 release: the new GPU tests and benchmarks are compiled and prepared, not yet executed.**
 
 **Fixed (each with a regression test)**

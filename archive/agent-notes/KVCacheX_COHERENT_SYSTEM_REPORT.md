@@ -109,7 +109,7 @@ measures host-memory copies on unified memory. It does **not** predict PCIe D2H/
 - Migration (RELEASE_NOTES): new enum variants on `StorageError` (`Unrepresentable`, `Unsupported`) and
   `CacheError` (`Identity`); defaulted trait methods. The CPU default of `kvx-candle --attention` is unchanged
   (`gather`).
-- Threat note: [docs/security.md](docs/security.md) covers exact matching, tenant isolation by identity, the
+- Threat note: [docs/security.md](../../docs/security.md) covers exact matching, tenant isolation by identity, the
   prefix-timing side channel (not mitigated: hits are faster by design), and plaintext host-tier memory.
 
 ## 8. Complete vs partial
@@ -134,4 +134,4 @@ cargo test --locked -p kvcachex --release --features cuda --test gpu -- --test-t
 cd integrations/candle && cargo run --locked --release --features cuda --bin kvx-candle -- bench --device cuda --workload revisit --concurrency 4 --requests 24 --kv-blocks min --host-tier 64 --reps 5 --json ../../results/gpu-validation/offload_tier64.json
 ```
 
-On Windows: [docs/windows-nvidia.md](docs/windows-nvidia.md) (PowerShell, instructions only, never run).
+On Windows: [docs/windows-nvidia.md](../../docs/windows-nvidia.md) (PowerShell, instructions only, never run).
