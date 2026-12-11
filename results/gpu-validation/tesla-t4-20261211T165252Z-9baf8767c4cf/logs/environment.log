@@ -1,0 +1,2 @@
+$ (cd /tmp/w/kvcachex && python3 scripts/gpu_env.py /kaggle/working/s18/kvx/tesla-t4-20261211T165252Z-9baf8767c4cf/environment.json --device 0)
+GPUs: [0] Tesla T4 cc 7.5 15360 MiB, [1] Tesla T4 cc 7.5 15360 MiB; driver 580.178.04 (CUDA 13.0); toolkit 13.0; commit 9baf8767c4cf4de1e44db8599f20e99de7c97a61

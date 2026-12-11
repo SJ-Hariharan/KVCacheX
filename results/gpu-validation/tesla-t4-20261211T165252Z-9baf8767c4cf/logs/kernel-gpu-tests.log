@@ -1,0 +1,39 @@
+$ (cd integrations/candle && cargo test --locked --release -p kvx-paged-attention --features gpu-tests --test kernel_gpu -- --test-threads=1 --nocapture)
+   Compiling kvx-paged-attention v0.2.0 (/tmp/w/kvcachex/integrations/candle/paged-attention)
+    Finished `release` profile [optimized + debuginfo] target(s) in 2.09s
+     Running tests/kernel_gpu.rs (target/release/deps/kernel_gpu-243720083c5d7615)
+
+running 14 tests
+test alternating_block_tables_are_never_served_from_a_stale_cache ... ok
+test context_beyond_the_maximum_is_rejected_before_launch ... ok
+test device_and_kernel_architecture_are_reported ... device 0: Tesla T4 (cc 7.5); kernel compiled for compute_75
+ok
+test full_prefill_from_position_zero ... full_prefill: 6 cases, 0 failed; worst max |diff| 2.8312206268310547e-7 (h32/kv8 d128 bs16 pos0+130 qx2)
+ok
+test invalid_arguments_are_rejected_before_launch ... ok
+test long_contexts_up_to_the_supported_maximum ... long_context: 18 cases, 0 failed; worst max |diff| 2.086162567138672e-7 (h8/kv2 d64 bs16 pos12156+3 qx4)
+ok
+test mha_gqa_mqa_across_head_dims_block_sizes_and_boundaries ... mha_gqa_mqa: 1600 cases, 0 failed; worst max |diff| 2.5331974029541016e-7 (h8/kv2 d256 bs4 pos2+5 qx1)
+ok
+test numerical_edge_cases ... ok
+test shared_prefix_blocks_and_divergent_tails ... ok
+test splitk_agrees_with_the_reference_kernel ... splitk_vs_reference: worst max |diff| 2.551823854446411e-7
+ok
+test splitk_long_contexts_including_beyond_the_reference_limit ... splitk_None_long: 18 cases, 0 failed; worst max |diff| 3.725290298461914e-8 (h8/kv2 d64 bs16 pos997+3 qx4)
+splitk_Some(512)_long: 18 cases, 0 failed; worst max |diff| 4.516914486885071e-8 (h8/kv2 d64 bs16 pos997+3 qx4)
+splitk_beyond_reference_limit: 9 cases, 0 failed; worst max |diff| 7.450580596923828e-9 (h15/kv5 d64 bs16 pos12160+1 qx2)
+ok
+test splitk_mha_gqa_mqa_and_prefill_for_several_chunkings ... splitk_None_mha_gqa_mqa: 1600 cases, 0 failed; worst max |diff| 1.7881393432617188e-7 (h6/kv3 d100 bs4 pos4+5 qx1)
+splitk_None_full_prefill: 6 cases, 0 failed; worst max |diff| 1.7881393432617188e-7 (h32/kv8 d128 bs16 pos0+130 qx2)
+splitk_Some(1)_mha_gqa_mqa: 1600 cases, 0 failed; worst max |diff| 1.7881393432617188e-7 (h8/kv2 d64 bs4 pos0+5 qx1)
+splitk_Some(1)_full_prefill: 6 cases, 0 failed; worst max |diff| 2.086162567138672e-7 (h8/kv1 d128 bs32 pos0+100 qx2)
+splitk_Some(7)_mha_gqa_mqa: 1600 cases, 0 failed; worst max |diff| 1.7881393432617188e-7 (h8/kv2 d64 bs1 pos3+5 qx1)
+splitk_Some(7)_full_prefill: 6 cases, 0 failed; worst max |diff| 1.7881393432617188e-7 (h8/kv8 d64 bs16 pos0+64 qx2)
+splitk_Some(64)_mha_gqa_mqa: 1600 cases, 0 failed; worst max |diff| 1.7881393432617188e-7 (h6/kv3 d100 bs4 pos4+5 qx1)
+splitk_Some(64)_full_prefill: 6 cases, 0 failed; worst max |diff| 1.7881393432617188e-7 (h32/kv8 d128 bs16 pos0+130 qx2)
+ok
+test splitk_numerical_edge_cases ... ok
+test splitk_rejects_head_dims_above_its_limit ... ok
+
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 17.01s
+

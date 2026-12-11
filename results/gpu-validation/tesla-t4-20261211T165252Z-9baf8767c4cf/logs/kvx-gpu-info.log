@@ -1,0 +1,12 @@
+$ (cd /tmp/w/kvcachex && cargo run --locked --release -p kvx --features cuda -- gpu-info --device 0)
+   Compiling kvx v0.2.0 (/tmp/w/kvcachex/crates/kvx)
+    Finished `release` profile [optimized + debuginfo] target(s) in 7.70s
+     Running `target/release/kvx gpu-info --device 0`
+{
+  "ordinal": 0,
+  "device_count": 2,
+  "name": "Tesla T4",
+  "compute_capability": "7.5",
+  "total_mem_bytes": 15636037632,
+  "free_mem_bytes": 15526068224
+}

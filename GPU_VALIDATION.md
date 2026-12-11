@@ -176,7 +176,8 @@ Fairness notes the owner will apply when reading the results (please do not "fix
 * The split-K kernel (`Algorithm::SplitK`) first ran on a GPU on 2026-12-09 (Kaggle T4, sm_75, `e30eaca`):
   its `splitk_*` correctness tests passed (kernel suite 14/14), and Benchmark B decode ran 2.1–8.1×
   faster than the reference kernel at 8k–12k positions. These numbers are transcribed; the raw files stayed
-  on the VM ([record](results/gpu/kaggle-t4-2026-12-09/README.md)). One GPU model only, so it stays opt-in in
+  on the VM ([record](results/gpu/kaggle-t4-2026-12-09/README.md)). The split-K correctness tests passed again in
+  the formal record at `9baf876` ([results/gpu-validation/tesla-t4-20261211T165252Z-9baf8767c4cf/](results/gpu-validation/tesla-t4-20261211T165252Z-9baf8767c4cf/benchmark-summary.md)). One GPU model only, so it stays opt-in in
   the library (`Algorithm::default()` is the reference kernel, which is also the test oracle). It was first
   checked on the CPU by compiling its CUDA source as C++ with an emulation of threads, barriers and warp
   shuffles (`integrations/candle/paged-attention/emu/run_emu.sh`).
@@ -253,6 +254,7 @@ Recorded runs in this repository:
 
 | GPU | date (UTC) | commit | mode | status | directory |
 |---|---|---|---|---|---|
+| Tesla T4 (Kaggle) | 2026-12-11 | `9baf876` | full | PASS | [`results/gpu-validation/tesla-t4-20261211T165252Z-9baf8767c4cf/`](results/gpu-validation/tesla-t4-20261211T165252Z-9baf8767c4cf/benchmark-summary.md) (all logs; large raw sample files listed by sha256, see its `TRANSFER.md`) |
 | Tesla T4 (Kaggle) | 2026-12-09 | `92dd8a0` | full | PASS | [`results/gpu-validation/tesla-t4-20261209T185215Z-92dd8a05bb03/`](results/gpu-validation/tesla-t4-20261209T185215Z-92dd8a05bb03/benchmark-summary.md) (summary files only; see its `TRANSFER.md`) |
 
 Open `benchmark-summary.md` and check the status line and the tables. All of these files are small (logs are

@@ -1,0 +1,48 @@
+$ (cd integrations/candle && cargo test --locked --release -p kvx-paged-attention --features standalone)
+    Updating crates.io index
+   Compiling cudarc v0.19.10
+   Compiling cfg-if v1.0.5
+   Compiling kvcachex v0.2.0 (/tmp/w/kvcachex/crates/kvcachex)
+   Compiling libloading v0.9.1
+   Compiling kvx-paged-attention v0.2.0 (/tmp/w/kvcachex/integrations/candle/paged-attention)
+    Finished `release` profile [optimized + debuginfo] target(s) in 8.95s
+     Running unittests src/lib.rs (target/release/deps/kvx_paged_attention-634a5a4b8c7b8778)
+
+running 9 tests
+test plan_tests::decode_on_a_small_model_is_split_to_fill_the_gpu ... ok
+test plan_tests::reference_launch_at_max_context_fits_the_shared_memory_limit ... ok
+test plan_tests::split_plans_cover_every_position_with_valid_head_groups ... ok
+test reference::tests::pool_offset_matches_block_major_layout ... ok
+test reference::tests::reading_outside_the_sequence_produces_non_finite_output ... ok
+test reference::tests::scattered_table_is_a_permutation_prefix ... ok
+test reference::tests::comparison_detects_each_kernel_mistake ... ok
+test reference::tests::paged_emulation_matches_dense_reference ... ok
+test reference::tests::gpu_suite_cases_pass_on_the_cpu_emulation ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.41s
+
+     Running unittests src/bin/kvx-attn-bench.rs (target/release/deps/kvx_attn_bench-33cc0990f8b6dc27)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/kernel_gpu.rs (target/release/deps/kernel_gpu-9cbcf0b6f4c5727c)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/layout.rs (target/release/deps/layout-795df750fc6582c5)
+
+running 1 test
+test reference_offsets_match_kvcachex_block_layout ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests kvx_paged_attention
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

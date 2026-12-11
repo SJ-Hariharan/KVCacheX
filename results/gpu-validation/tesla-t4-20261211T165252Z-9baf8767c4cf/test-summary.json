@@ -1,0 +1,417 @@
+{
+  "schema": "kvcachex-gpu-validation-summary/1",
+  "status": "pass",
+  "mode": "full",
+  "problems": [],
+  "commit": "9baf8767c4cf4de1e44db8599f20e99de7c97a61",
+  "gpu": {
+    "index": 0,
+    "name": "Tesla T4",
+    "compute_capability": "7.5",
+    "memory_total_mib": 15360,
+    "driver_version": "580.178.04",
+    "pci_bus_id": "00000000:00:04.0",
+    "uuid": "GPU-a58a66dd-e9be-ae16-f29b-b30532b9c957"
+  },
+  "gpu_count": 2,
+  "driver_version": "580.178.04",
+  "driver_cuda_version": "13.0",
+  "cuda_toolkit_version": "13.0",
+  "environment_warnings": [],
+  "steps": [
+    {
+      "step": "environment",
+      "kind": "setup",
+      "exit_code": 0,
+      "seconds": 1,
+      "workdir": "/tmp/w/kvcachex",
+      "command": "python3 scripts/gpu_env.py /kaggle/working/s18/kvx/tesla-t4-20261211T165252Z-9baf8767c4cf/environment.json --device 0",
+      "log": "environment.log"
+    },
+    {
+      "step": "core-cpu-tests",
+      "kind": "test",
+      "exit_code": 0,
+      "seconds": 60,
+      "workdir": "/tmp/w/kvcachex",
+      "command": "cargo test --locked --workspace --release",
+      "log": "core-cpu-tests.log",
+      "tests": {
+        "passed": 103,
+        "failed": 0,
+        "ignored": 0,
+        "binaries": 9,
+        "failing_tests": []
+      }
+    },
+    {
+      "step": "cuda-storage-tests",
+      "kind": "test",
+      "exit_code": 0,
+      "seconds": 44,
+      "workdir": "/tmp/w/kvcachex",
+      "command": "cargo test --locked -p kvcachex --release --features cuda --test gpu -- --test-threads=1",
+      "log": "cuda-storage-tests.log",
+      "tests": {
+        "passed": 16,
+        "failed": 0,
+        "ignored": 0,
+        "binaries": 1,
+        "failing_tests": []
+      }
+    },
+    {
+      "step": "kvx-gpu-info",
+      "kind": "test",
+      "exit_code": 0,
+      "seconds": 9,
+      "workdir": "/tmp/w/kvcachex",
+      "command": "cargo run --locked --release -p kvx --features cuda -- gpu-info --device 0",
+      "log": "kvx-gpu-info.log",
+      "tests": {
+        "passed": 0,
+        "failed": 0,
+        "ignored": 0,
+        "binaries": 0,
+        "failing_tests": []
+      }
+    },
+    {
+      "step": "kernel-reference-cpu-tests",
+      "kind": "test",
+      "exit_code": 0,
+      "seconds": 12,
+      "workdir": "integrations/candle",
+      "command": "cargo test --locked --release -p kvx-paged-attention --features standalone",
+      "log": "kernel-reference-cpu-tests.log",
+      "tests": {
+        "passed": 10,
+        "failed": 0,
+        "ignored": 0,
+        "binaries": 5,
+        "failing_tests": []
+      }
+    },
+    {
+      "step": "kernel-gpu-tests",
+      "kind": "test",
+      "exit_code": 0,
+      "seconds": 20,
+      "workdir": "integrations/candle",
+      "command": "cargo test --locked --release -p kvx-paged-attention --features gpu-tests --test kernel_gpu -- --test-threads=1 --nocapture",
+      "log": "kernel-gpu-tests.log",
+      "tests": {
+        "passed": 14,
+        "failed": 0,
+        "ignored": 0,
+        "binaries": 1,
+        "failing_tests": []
+      }
+    },
+    {
+      "step": "candle-cpu-tests",
+      "kind": "test",
+      "exit_code": 0,
+      "seconds": 190,
+      "workdir": "integrations/candle",
+      "command": "cargo test --locked --release",
+      "log": "candle-cpu-tests.log",
+      "tests": {
+        "passed": 14,
+        "failed": 0,
+        "ignored": 1,
+        "binaries": 7,
+        "failing_tests": []
+      }
+    },
+    {
+      "step": "candle-cuda-tests",
+      "kind": "test",
+      "exit_code": 0,
+      "seconds": 449,
+      "workdir": "integrations/candle",
+      "command": "cargo test --locked --release --features cuda --test gpu -- --test-threads=1",
+      "log": "candle-cuda-tests.log",
+      "tests": {
+        "passed": 8,
+        "failed": 0,
+        "ignored": 1,
+        "binaries": 1,
+        "failing_tests": []
+      }
+    },
+    {
+      "step": "fetch-models",
+      "kind": "setup",
+      "exit_code": 0,
+      "seconds": 0,
+      "workdir": "/tmp/w/kvcachex",
+      "command": "./scripts/fetch_tiny_models.sh",
+      "log": "fetch-models.log"
+    },
+    {
+      "step": "candle-cuda-real-model",
+      "kind": "test",
+      "exit_code": 0,
+      "seconds": 3,
+      "workdir": "integrations/candle",
+      "command": "cargo test --locked --release --features cuda --test gpu -- --ignored --test-threads=1 --nocapture",
+      "log": "candle-cuda-real-model.log",
+      "tests": {
+        "passed": 1,
+        "failed": 0,
+        "ignored": 0,
+        "binaries": 1,
+        "failing_tests": []
+      }
+    },
+    {
+      "step": "bench-storage",
+      "kind": "bench",
+      "exit_code": 0,
+      "seconds": 24,
+      "workdir": "/tmp/w/kvcachex",
+      "command": "cargo run --locked --release -p kvx --features cuda -- gpu-bench --device 0 --rounds 5 --json /kaggle/working/s18/kvx/tesla-t4-20261211T165252Z-9baf8767c4cf/bench/storage.json",
+      "log": "bench-storage.log"
+    },
+    {
+      "step": "bench-attention",
+      "kind": "bench",
+      "exit_code": 0,
+      "seconds": 143,
+      "workdir": "integrations/candle",
+      "command": "cargo run --locked --release -p kvx-paged-attention --features standalone --bin kvx-attn-bench -- --device 0 --rounds 7 --json /kaggle/working/s18/kvx/tesla-t4-20261211T165252Z-9baf8767c4cf/bench/attention.json",
+      "log": "bench-attention.log"
+    },
+    {
+      "step": "build-kvx-candle-cuda",
+      "kind": "setup",
+      "exit_code": 0,
+      "seconds": 1,
+      "workdir": "integrations/candle",
+      "command": "cargo build --locked --release --features cuda --bin kvx-candle",
+      "log": "build-kvx-candle-cuda.log"
+    },
+    {
+      "step": "bench-e2e-paged-shared-prefix-c1",
+      "kind": "bench",
+      "exit_code": 0,
+      "seconds": 41,
+      "workdir": "integrations/candle",
+      "command": "cargo run --locked --release --features cuda --bin kvx-candle -- bench --device cuda --attention paged --workload shared-prefix --concurrency 1 --warmup 1 --reps 5 --json /kaggle/working/s18/kvx/tesla-t4-20261211T165252Z-9baf8767c4cf/bench/e2e_paged_shared-prefix_c1.json",
+      "log": "bench-e2e-paged-shared-prefix-c1.log"
+    },
+    {
+      "step": "bench-e2e-paged-shared-prefix-c4",
+      "kind": "bench",
+      "exit_code": 0,
+      "seconds": 41,
+      "workdir": "integrations/candle",
+      "command": "cargo run --locked --release --features cuda --bin kvx-candle -- bench --device cuda --attention paged --workload shared-prefix --concurrency 4 --warmup 1 --reps 5 --json /kaggle/working/s18/kvx/tesla-t4-20261211T165252Z-9baf8767c4cf/bench/e2e_paged_shared-prefix_c4.json",
+      "log": "bench-e2e-paged-shared-prefix-c4.log"
+    },
+    {
+      "step": "bench-e2e-paged-unique-c1",
+      "kind": "bench",
+      "exit_code": 0,
+      "seconds": 42,
+      "workdir": "integrations/candle",
+      "command": "cargo run --locked --release --features cuda --bin kvx-candle -- bench --device cuda --attention paged --workload unique --concurrency 1 --warmup 1 --reps 5 --json /kaggle/working/s18/kvx/tesla-t4-20261211T165252Z-9baf8767c4cf/bench/e2e_paged_unique_c1.json",
+      "log": "bench-e2e-paged-unique-c1.log"
+    },
+    {
+      "step": "bench-e2e-paged-unique-c4",
+      "kind": "bench",
+      "exit_code": 0,
+      "seconds": 41,
+      "workdir": "integrations/candle",
+      "command": "cargo run --locked --release --features cuda --bin kvx-candle -- bench --device cuda --attention paged --workload unique --concurrency 4 --warmup 1 --reps 5 --json /kaggle/working/s18/kvx/tesla-t4-20261211T165252Z-9baf8767c4cf/bench/e2e_paged_unique_c4.json",
+      "log": "bench-e2e-paged-unique-c4.log"
+    },
+    {
+      "step": "bench-e2e-gather-shared-prefix-c1",
+      "kind": "bench",
+      "exit_code": 0,
+      "seconds": 52,
+      "workdir": "integrations/candle",
+      "command": "cargo run --locked --release --features cuda --bin kvx-candle -- bench --device cuda --attention gather --workload shared-prefix --concurrency 1 --warmup 1 --reps 5 --json /kaggle/working/s18/kvx/tesla-t4-20261211T165252Z-9baf8767c4cf/bench/e2e_gather_shared-prefix_c1.json",
+      "log": "bench-e2e-gather-shared-prefix-c1.log"
+    },
+    {
+      "step": "bench-e2e-gather-shared-prefix-c4",
+      "kind": "bench",
+      "exit_code": 0,
+      "seconds": 52,
+      "workdir": "integrations/candle",
+      "command": "cargo run --locked --release --features cuda --bin kvx-candle -- bench --device cuda --attention gather --workload shared-prefix --concurrency 4 --warmup 1 --reps 5 --json /kaggle/working/s18/kvx/tesla-t4-20261211T165252Z-9baf8767c4cf/bench/e2e_gather_shared-prefix_c4.json",
+      "log": "bench-e2e-gather-shared-prefix-c4.log"
+    },
+    {
+      "step": "bench-e2e-gather-unique-c1",
+      "kind": "bench",
+      "exit_code": 0,
+      "seconds": 52,
+      "workdir": "integrations/candle",
+      "command": "cargo run --locked --release --features cuda --bin kvx-candle -- bench --device cuda --attention gather --workload unique --concurrency 1 --warmup 1 --reps 5 --json /kaggle/working/s18/kvx/tesla-t4-20261211T165252Z-9baf8767c4cf/bench/e2e_gather_unique_c1.json",
+      "log": "bench-e2e-gather-unique-c1.log"
+    },
+    {
+      "step": "bench-e2e-gather-unique-c4",
+      "kind": "bench",
+      "exit_code": 0,
+      "seconds": 52,
+      "workdir": "integrations/candle",
+      "command": "cargo run --locked --release --features cuda --bin kvx-candle -- bench --device cuda --attention gather --workload unique --concurrency 4 --warmup 1 --reps 5 --json /kaggle/working/s18/kvx/tesla-t4-20261211T165252Z-9baf8767c4cf/bench/e2e_gather_unique_c4.json",
+      "log": "bench-e2e-gather-unique-c4.log"
+    }
+  ],
+  "kernel_accuracy": {
+    "beyond_max": {
+      "cases": 1,
+      "failed": 0,
+      "worst_max_abs": 2.9802322387695312e-08,
+      "worst_case": "h2/kv1 d8 bs16 pos9+1 qx1",
+      "max_positions": 10
+    },
+    "full_prefill": {
+      "cases": 6,
+      "failed": 0,
+      "worst_max_abs": 2.8312206268310547e-07,
+      "worst_case": "h32/kv8 d128 bs16 pos0+130 qx2",
+      "max_positions": 300
+    },
+    "long_context": {
+      "cases": 18,
+      "failed": 0,
+      "worst_max_abs": 2.086162567138672e-07,
+      "worst_case": "h8/kv2 d64 bs16 pos12156+3 qx4",
+      "max_positions": 12160
+    },
+    "mha_gqa_mqa": {
+      "cases": 1600,
+      "failed": 0,
+      "worst_max_abs": 2.5331974029541016e-07,
+      "worst_case": "h6/kv3 d256 bs1 pos2+1 qx1",
+      "max_positions": 101
+    },
+    "edge": {
+      "cases": 6,
+      "failed": 0,
+      "worst_max_abs": 2.384185791015625e-06,
+      "worst_case": "large logits",
+      "max_positions": 42
+    },
+    "shared_prefix": {
+      "cases": 3,
+      "failed": 0,
+      "worst_max_abs": 5.960464477539063e-08,
+      "worst_case": "a again",
+      "max_positions": 29
+    },
+    "splitk_vs_reference": {
+      "cases": 1618,
+      "failed": 0,
+      "worst_max_abs": 2.551823854446411e-07,
+      "worst_case": "h8/kv2 d256 bs4 pos2+5 qx1",
+      "max_positions": 12160
+    },
+    "splitk_None_long": {
+      "cases": 18,
+      "failed": 0,
+      "worst_max_abs": 3.725290298461914e-08,
+      "worst_case": "h8/kv2 d64 bs16 pos997+3 qx4",
+      "max_positions": 12160
+    },
+    "splitk_Some(512)_long": {
+      "cases": 18,
+      "failed": 0,
+      "worst_max_abs": 4.516914486885071e-08,
+      "worst_case": "h8/kv2 d64 bs16 pos997+3 qx4",
+      "max_positions": 12160
+    },
+    "splitk_beyond_reference_limit": {
+      "cases": 9,
+      "failed": 0,
+      "worst_max_abs": 7.450580596923828e-09,
+      "worst_case": "h15/kv5 d64 bs16 pos12160+1 qx2",
+      "max_positions": 65537
+    },
+    "splitk_None_mha_gqa_mqa": {
+      "cases": 1600,
+      "failed": 0,
+      "worst_max_abs": 1.7881393432617188e-07,
+      "worst_case": "h6/kv3 d100 bs4 pos4+5 qx1",
+      "max_positions": 101
+    },
+    "splitk_None_full_prefill": {
+      "cases": 6,
+      "failed": 0,
+      "worst_max_abs": 1.7881393432617188e-07,
+      "worst_case": "h32/kv8 d128 bs16 pos0+130 qx2",
+      "max_positions": 300
+    },
+    "splitk_Some(1)_mha_gqa_mqa": {
+      "cases": 1600,
+      "failed": 0,
+      "worst_max_abs": 1.7881393432617188e-07,
+      "worst_case": "h6/kv3 d160 bs1 pos3+5 qx1",
+      "max_positions": 101
+    },
+    "splitk_Some(1)_full_prefill": {
+      "cases": 6,
+      "failed": 0,
+      "worst_max_abs": 2.086162567138672e-07,
+      "worst_case": "h8/kv1 d128 bs32 pos0+100 qx2",
+      "max_positions": 300
+    },
+    "splitk_Some(7)_mha_gqa_mqa": {
+      "cases": 1600,
+      "failed": 0,
+      "worst_max_abs": 1.7881393432617188e-07,
+      "worst_case": "h6/kv3 d100 bs4 pos4+5 qx1",
+      "max_positions": 101
+    },
+    "splitk_Some(7)_full_prefill": {
+      "cases": 6,
+      "failed": 0,
+      "worst_max_abs": 1.7881393432617188e-07,
+      "worst_case": "h32/kv8 d128 bs16 pos0+130 qx2",
+      "max_positions": 300
+    },
+    "splitk_Some(64)_mha_gqa_mqa": {
+      "cases": 1600,
+      "failed": 0,
+      "worst_max_abs": 1.7881393432617188e-07,
+      "worst_case": "h6/kv3 d100 bs4 pos4+5 qx1",
+      "max_positions": 101
+    },
+    "splitk_Some(64)_full_prefill": {
+      "cases": 6,
+      "failed": 0,
+      "worst_max_abs": 1.7881393432617188e-07,
+      "worst_case": "h32/kv8 d128 bs16 pos0+130 qx2",
+      "max_positions": 300
+    }
+  },
+  "real_model": {
+    "model": "stories15M",
+    "precision": "f32",
+    "prompt_tokens": 21,
+    "steps": 64,
+    "max_abs_logit_diff": {
+      "kvx_cuda_vs_native_cuda": 1.21593475e-05,
+      "kvx_cuda_vs_native_cpu": 4.196167e-05,
+      "kvx_cuda_vs_kvx_cpu": 4.196167e-05
+    },
+    "greedy_tokens_equal": {
+      "native_cuda": 64,
+      "native_cpu": 64,
+      "kvx_cpu": 64
+    }
+  },
+  "benchmarks_present": {
+    "storage": true,
+    "attention": true,
+    "e2e": true
+  }
+}

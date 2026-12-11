@@ -1,0 +1,27 @@
+$ (cd /tmp/w/kvcachex && cargo test --locked -p kvcachex --release --features cuda --test gpu -- --test-threads=1)
+   Compiling cudarc v0.19.10
+   Compiling libloading v0.9.1
+   Compiling kvcachex v0.2.0 (/tmp/w/kvcachex/crates/kvcachex)
+    Finished `release` profile [optimized + debuginfo] target(s) in 17.45s
+     Running tests/gpu.rs (target/release/deps/gpu-f7649e4222798767)
+
+running 16 tests
+test copy_block_device_to_device_both_directions ... ok
+test device_is_visible_and_reported ... ok
+test device_memory_is_returned_on_drop ... ok
+test device_range_boundaries_and_invalid_inputs ... ok
+test device_side_write_and_gather_match_host_path ... ok
+test device_writes_from_another_stream_are_ordered ... ok
+test invalid_arguments_are_errors_not_panics ... ok
+test many_queued_operations_complete_in_order_without_intermediate_syncs ... ok
+test oversized_allocation_fails_cleanly_and_context_survives ... ok
+test paged_cache_cow_on_device ... ok
+test partial_block_cow_when_parent_and_child_both_append ... ok
+test random_ops_on_device_match_model ... ok
+test random_ops_on_device_with_host_tier_match_model ... ok
+test repeated_cache_create_fill_drop_cycles ... ok
+test storage_is_device_resident ... ok
+test write_read_integrity_every_slot ... ok
+
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 26.32s
+

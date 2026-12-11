@@ -37,6 +37,9 @@ Short form. Details, evidence and migration notes are in [RELEASE_NOTES.md](RELE
 - `kvx-candle --attention` defaults to `paged` on CUDA (unchanged on the CPU).
 
 ### GPU evidence
+- **Kaggle Tesla T4, 2026-12-11, commit `9baf876` (the release head, formal `--full`): PASS.**
+  - Same test counts as below, including the split-K kernel tests (14/14 kernel GPU); real model 64/64.
+  - Record with all step logs: `results/gpu-validation/tesla-t4-20261211T165252Z-9baf8767c4cf/`.
 - **Kaggle Tesla T4, 2026-12-09, commit `e30eaca`:**
   - Kernel GPU tests: 14/14, including the split-K tests.
   - Split-K decode: 2.1–8.1× faster than the reference kernel.

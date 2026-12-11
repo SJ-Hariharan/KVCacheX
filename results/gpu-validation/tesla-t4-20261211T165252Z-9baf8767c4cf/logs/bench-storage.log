@@ -1,0 +1,23 @@
+$ (cd /tmp/w/kvcachex && cargo run --locked --release -p kvx --features cuda -- gpu-bench --device 0 --rounds 5 --json /kaggle/working/s18/kvx/tesla-t4-20261211T165252Z-9baf8767c4cf/bench/storage.json)
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.02s
+     Running `target/release/kvx gpu-bench --device 0 --rounds 5 --json /kaggle/working/s18/kvx/tesla-t4-20261211T165252Z-9baf8767c4cf/bench/storage.json`
+device 0 (Tesla T4), cc 7.5; llama-3-8b f32 layout, block_size 16, 64 blocks = 256 MiB on device
+Each timed op includes a stream synchronize (CPU: no-op). 5 rounds x (20 warm-up + 200 timed reps); p50/IQR below are the median and interquartile range of the per-round medians.
+
+| backend | operation | data movement | bytes | p50 µs | IQR µs | p95 µs | p99 µs | GB/s @p50 |
+|---|---|---|---:|---:|---:|---:|---:|---:|
+| cuda | write_1_slot | H2D | 8192 | 10.3 | 0.0 | 11.5 | 18.4 | 0.79 |
+| cuda | write_block_plane | H2D | 131072 | 44.5 | 0.8 | 52.8 | 65.2 | 2.95 |
+| cuda | read_1_slot | D2H | 8192 | 16.8 | 0.4 | 18.8 | 28.8 | 0.49 |
+| cuda | read_block_plane | D2H | 131072 | 53.3 | 0.8 | 63.6 | 78.9 | 2.46 |
+| cuda | copy_block_cow | D2D | 4194304 | 44.3 | 0.0 | 45.4 | 51.1 | 94.72 |
+| cuda | device_write_1_slot | D2D | 8192 | 11.2 | 0.1 | 13.0 | 19.9 | 0.73 |
+| cuda | device_write_block_plane | D2D | 131072 | 11.3 | 0.3 | 13.0 | 19.0 | 11.60 |
+| cuda | device_gather_1_slot | D2D | 8192 | 11.5 | 0.3 | 13.3 | 23.4 | 0.71 |
+| cuda | device_gather_block_plane | D2D | 131072 | 11.6 | 0.5 | 13.4 | 18.4 | 11.31 |
+| cuda | alloc_zeroed_pool_and_free | device alloc | 268435456 | 195561.7 | 286.2 | 205248.4 | 228031.5 | 1.37 |
+| cpu | write_1_slot | host memcpy | 8192 | 0.4 | 0.1 | 10.9 | 13.7 | 20.48 |
+| cpu | write_block_plane | host memcpy | 131072 | 8.1 | 0.3 | 91.9 | 111.8 | 16.16 |
+| cpu | read_1_slot | host memcpy | 8192 | 0.2 | 0.0 | 0.6 | 0.9 | 42.45 |
+| cpu | read_block_plane | host memcpy | 131072 | 10.5 | 0.2 | 11.8 | 22.6 | 12.49 |
+| cpu | copy_block_cow | host memcpy | 4194304 | 735.4 | 25.3 | 3029.4 | 3581.0 | 5.70 |

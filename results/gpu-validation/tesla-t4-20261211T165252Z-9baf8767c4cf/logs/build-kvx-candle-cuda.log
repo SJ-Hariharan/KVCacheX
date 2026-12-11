@@ -1,0 +1,2 @@
+$ (cd integrations/candle && cargo build --locked --release --features cuda --bin kvx-candle)
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.10s

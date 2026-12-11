@@ -17,6 +17,15 @@ It also adds:
 - **Documentation:** public API docs and the `engine_loop` example (`cda0f25`).
 
 **GPU evidence** (Kaggle Tesla T4, sm_75, CUDA 13.0, driver 580.178.04):
+- **2026-12-11, `9baf876` (the release head), formal `run_gpu_validation.sh --full` record: `STATUS: PASS`.**
+  - Record with every step log: [`results/gpu-validation/tesla-t4-20261211T165252Z-9baf8767c4cf/`](results/gpu-validation/tesla-t4-20261211T165252Z-9baf8767c4cf/benchmark-summary.md); only the large raw sample files
+    stayed on the VM, listed with their sha256 values in `ALLFILES.SHA256SUMS` (see `TRANSFER.md` there).
+  - Tests, all passed: core CPU 103, CUDA storage 16, kernel reference CPU 10, kernel GPU 14 (including the
+    split-K tests), Candle CPU 14 (+1 ignored), Candle CUDA 8 (+1 ignored), real model 1.
+  - Kernel vs f64 reference: no failing case; worst max abs error 2.38e-6 (large-logit edge case); split-K
+    groups at most 2.55e-7, up to 65,537 positions.
+  - Real model: 64/64 greedy tokens equal; max abs logit difference 1.2e-5 against native CUDA.
+  - Run as part of MiniInfer's formal GPU session s18.
 - **2026-12-09, `e30eaca`, transcribed from notebook output (not a formal record):**
   - Every validation step exited 0.
   - Kernel GPU tests passed 14/14.
