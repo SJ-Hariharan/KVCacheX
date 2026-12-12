@@ -1,0 +1,32 @@
+$ git apply --whitespace=nowarn /kaggle/working/work.patch
+error: patch failed: crates/kvcachex/Cargo.toml:15
+error: crates/kvcachex/Cargo.toml: patch does not apply
+error: patch failed: crates/kvcachex/src/lib.rs:51
+error: crates/kvcachex/src/lib.rs: patch does not apply
+error: patch failed: crates/kvcachex/src/storage/cuda.rs:9
+error: crates/kvcachex/src/storage/cuda.rs: patch does not apply
+error: patch failed: crates/kvcachex/src/storage/mod.rs:25
+error: crates/kvcachex/src/storage/mod.rs: patch does not apply
+error: patch failed: crates/kvcachex/tests/gpu.rs:14
+error: crates/kvcachex/tests/gpu.rs: patch does not apply
+error: patch failed: integrations/candle/Cargo.lock:31
+error: integrations/candle/Cargo.lock: patch does not apply
+error: patch failed: integrations/candle/Cargo.toml:14
+error: integrations/candle/Cargo.toml: patch does not apply
+error: patch failed: integrations/candle/src/bin/kvx-candle.rs:9
+error: integrations/candle/src/bin/kvx-candle.rs: patch does not apply
+error: integrations/candle/src/cuda.rs: already exists in working directory
+error: patch failed: integrations/candle/src/engine.rs:11
+error: integrations/candle/src/engine.rs: patch does not apply
+error: patch failed: integrations/candle/src/lib.rs:2
+error: integrations/candle/src/lib.rs: patch does not apply
+error: patch failed: integrations/candle/src/model.rs:11
+error: integrations/candle/src/model.rs: patch does not apply
+error: patch failed: integrations/candle/src/weights.rs:4
+error: integrations/candle/src/weights.rs: patch does not apply
+error: integrations/candle/tests/gpu.rs: already exists in working directory
+error: patch failed: scripts/candle_report.py:18
+error: scripts/candle_report.py: patch does not apply
+error: scripts/make_kaggle_notebook.py: already exists in working directory
+
+[exit 1]

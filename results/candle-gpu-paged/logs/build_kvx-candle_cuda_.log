@@ -1,0 +1,5 @@
+$ cargo build --locked --release --features cuda --bin kvx-candle
+   Compiling kvcachex-candle v0.1.0 (/kaggle/working/kvcachex/integrations/candle)
+    Finished `release` profile [optimized + debuginfo] target(s) in 4.01s
+
+[exit 0]

@@ -1,0 +1,7 @@
+$ nproc; free -g | head -2; df -h /kaggle/working | tail -1
+4
+               total        used        free      shared  buff/cache   available
+Mem:              31           1          26           0           4          29
+/dev/loop2       20G   88K   20G   1% /kaggle/working
+
+[exit 0]

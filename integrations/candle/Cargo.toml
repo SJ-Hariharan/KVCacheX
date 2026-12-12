@@ -3,7 +3,7 @@
 # KVCacheX build or its lockfile. Build and test from this directory (see README.md here).
 [package]
 name = "kvcachex-candle"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 publish = false
@@ -14,8 +14,24 @@ description = "Reference integration: Candle's llama2.c model running with KVCac
 [lints.rust]
 unsafe_code = "forbid"
 
+[features]
+# GPU path: Candle's CUDA backend + KVCacheX device storage on Candle's stream. Needs the CUDA
+# toolkit (nvcc) to build Candle's kernels and an NVIDIA GPU to run; tests fail without one.
+cuda = [
+    "candle-core/cuda",
+    "candle-nn/cuda",
+    "candle-transformers/cuda",
+    "kvcachex/cuda-api",
+    "dep:cudarc",
+    "dep:kvx-paged-attention",
+]
+
 [dependencies]
 kvcachex = { path = "../../crates/kvcachex" }
+# Same version and minimal features as Candle's own cudarc; Candle selects linking and CUDA version.
+cudarc = { version = "=0.19.10", optional = true, default-features = false, features = ["std", "driver"] }
+# The paged-attention kernel (the only crate here with `unsafe`: one reviewed kernel launch).
+kvx-paged-attention = { path = "paged-attention", optional = true }
 candle-core = { version = "=0.11.1", default-features = false }
 candle-nn = { version = "=0.11.1", default-features = false }
 candle-transformers = { version = "=0.11.1", default-features = false }

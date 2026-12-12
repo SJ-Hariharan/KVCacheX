@@ -1,0 +1,3 @@
+$ git apply --whitespace=nowarn /kaggle/working/work.patch
+
+[exit 0]

@@ -1,0 +1,1 @@
+{"model": "stories15M", "precision": "f32", "prompt_tokens": 21, "steps": 64, "max_abs_logit_diff": {"kvx_cuda_vs_native_cuda": 1.21593475e-5, "kvx_cuda_vs_native_cpu": 4.196167e-5, "kvx_cuda_vs_kvx_cpu": 4.196167e-5}, "greedy_tokens_equal": {"native_cuda": 64, "native_cpu": 64, "kvx_cpu": 64}}

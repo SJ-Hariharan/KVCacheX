@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use candle_core::{DType, Result, Tensor};
+use candle_core::{DType, Device, Result, Tensor};
 use candle_nn::VarBuilder;
 use candle_transformers::models::llama2_c::Config;
 use candle_transformers::models::llama2_c_weights::TransformerWeights;
@@ -14,12 +14,17 @@ use crate::model::device;
 /// Loads a llama2.c `.bin` checkpoint (e.g. `stories15M.bin`) exactly as Candle's llama2-c
 /// example does.
 pub fn load_checkpoint(path: &Path) -> Result<(Config, VarBuilder<'static>)> {
+    load_checkpoint_on(path, &device())
+}
+
+/// [`load_checkpoint`] onto `dev` (CPU, or CUDA with feature `cuda`).
+pub fn load_checkpoint_on(path: &Path, dev: &Device) -> Result<(Config, VarBuilder<'static>)> {
     let file =
         std::fs::File::open(path).map_err(|e| candle_core::Error::Msg(format!("{}: {e}", path.display())))?;
     let mut r = std::io::BufReader::new(file);
     let cfg = Config::from_reader(&mut r)?;
-    let weights = TransformerWeights::from_reader(&mut r, &cfg, &device())?;
-    let vb = weights.var_builder(&cfg, &device())?;
+    let weights = TransformerWeights::from_reader(&mut r, &cfg, dev)?;
+    let vb = weights.var_builder(&cfg, dev)?;
     Ok((cfg, vb))
 }
 
@@ -39,6 +44,11 @@ pub fn test_config() -> Config {
 
 /// Deterministic pseudo-random weights with the tensor names `Llama::load` expects.
 pub fn synthetic(cfg: &Config, seed: u64) -> Result<VarBuilder<'static>> {
+    synthetic_on(cfg, seed, &device())
+}
+
+/// [`synthetic`] onto `dev`. Values are generated on the host, so they are identical on every device.
+pub fn synthetic_on(cfg: &Config, seed: u64, dev: &Device) -> Result<VarBuilder<'static>> {
     let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
     let mut tensor = |shape: &[usize], scale: f32| -> Result<Tensor> {
         let n: usize = shape.iter().product();
@@ -52,7 +62,7 @@ pub fn synthetic(cfg: &Config, seed: u64) -> Result<VarBuilder<'static>> {
                 (2.0 * u - 1.0) * scale
             })
             .collect();
-        Tensor::from_vec(data, shape, &device())
+        Tensor::from_vec(data, shape, dev)
     };
     let hd = cfg.dim / cfg.n_heads;
     let kv = hd * cfg.n_kv_heads;
@@ -89,5 +99,5 @@ pub fn synthetic(cfg: &Config, seed: u64) -> Result<VarBuilder<'static>> {
             (tensor(&[cfg.dim], 0.1)? + 1.0)?,
         );
     }
-    Ok(VarBuilder::from_tensors(ws, DType::F32, &device()))
+    Ok(VarBuilder::from_tensors(ws, DType::F32, dev))
 }

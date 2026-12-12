@@ -55,6 +55,11 @@ jobs:
         run: cargo clippy --locked --all-targets --all-features -- -D warnings
       - name: Tests (workspace, release)
         run: cargo test --locked --workspace --release
+      - name: Public API docs and CPU engine example
+        run: |
+          RUSTDOCFLAGS="-D warnings" cargo doc --locked -p kvcachex --no-deps
+          RUSTDOCFLAGS="-D warnings" cargo doc --locked -p kvcachex --no-deps --features cuda
+          cargo run --locked --release -p kvcachex --example engine_loop
       - name: Tests (degenerate hash, every block collides)
         run: cargo test --locked -p kvcachex --release --features degenerate-hash
       - name: CUDA backend fails clearly without a GPU (compile + negative test)
@@ -105,6 +110,32 @@ jobs:
         run: cargo clippy --locked --release --all-targets -- -D warnings
       - name: Correctness vs Candle's native cache
         run: cargo test --locked --release
+      - name: Paged-attention CPU reference, harness and layout tests (no GPU)
+        run: |
+          cargo clippy --locked --release -p kvx-paged-attention --features standalone --all-targets -- -D warnings
+          cargo test --locked --release -p kvx-paged-attention --features standalone
+      - name: Kernel GPU tests fail clearly without a GPU (never pass or skip)
+        shell: bash
+        run: |
+          set +e
+          out="$(cargo test --locked --release -p kvx-paged-attention --features gpu-tests --test kernel_gpu -- --test-threads=1 2>&1)"
+          rc=$?
+          set -e
+          tail -20 <<<"$out"
+          test "$rc" -ne 0
+          grep -q "GPU tests were requested (--features gpu-tests)" <<<"$out"
+          ! grep -Eq "test result: ok|[1-9][0-9]* passed" <<<"$out"
+      - name: GPU validation scripts (syntax, refuse to run without a GPU)
+        working-directory: .
+        shell: bash
+        run: |
+          bash -n scripts/run_gpu_validation.sh
+          bash -n scripts/kv_variants_bench.sh scripts/run_lab_validation.sh scripts/kv_variants_revisit_bench.sh
+          python3 -m py_compile scripts/gpu_env.py scripts/gpu_summary.py scripts/kv_variants_report.py
+          set +e
+          ./scripts/run_gpu_validation.sh --quick; rc=$?
+          set -e
+          test "$rc" -eq 2
       - name: Benchmark CLI fails clearly without model files
         shell: bash
         run: |

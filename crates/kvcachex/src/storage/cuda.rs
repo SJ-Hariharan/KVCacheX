@@ -9,6 +9,10 @@
 //! | `read_slots_into` | device → host (`cuMemcpyDtoHAsync`) + stream synchronize |
 //! | `copy_block` (copy-on-write) | **device → device** (`cuMemcpyDtoDAsync`) of the whole block, no host round trip |
 //! | `synchronize` | `cuStreamSynchronize`, surfaces deferred errors |
+//! | `write_slots_from_device` / `read_slots_to_device` | **device → device**, for callers whose K/V already live on the GPU (for example an inference runtime's tensors) |
+//!
+//! [`CudaKvStorage::on_stream`] puts the storage on a caller's stream (for example Candle's), so its
+//! copies are ordered with that runtime's kernels without extra synchronization.
 //!
 //! Implemented with `cudarc`'s safe driver API, which loads `libcuda` at run time. This crate
 //! keeps `unsafe_code = "forbid"`; the `unsafe` FFI lives in `cudarc`. `cudarc` panics if
@@ -25,7 +29,7 @@
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Arc;
 
-use cudarc::driver::{CudaContext, CudaSlice, CudaStream, DriverError};
+use cudarc::driver::{CudaContext, CudaSlice, CudaStream, CudaView, CudaViewMut, DriverError};
 
 use super::{BlockLayout, KvStorage, Residency, StorageError};
 use crate::geometry::ModelGeometry;
@@ -35,11 +39,17 @@ use crate::pool::BlockId;
 /// Properties of a CUDA device, as reported by the driver.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CudaDeviceInfo {
+    /// Ordinal used to query this device.
     pub ordinal: usize,
+    /// Number of CUDA devices visible to the driver.
     pub device_count: usize,
+    /// Device name reported by the driver.
     pub name: String,
+    /// Major and minor compute capability.
     pub compute_capability: (i32, i32),
+    /// Total device memory in bytes.
     pub total_mem_bytes: usize,
+    /// Free device memory in bytes at query time.
     pub free_mem_bytes: usize,
 }
 
@@ -161,6 +171,107 @@ impl CudaKvStorage {
         })
     }
 
+    /// Allocates zeroed device storage on an existing stream (and its context), so that its
+    /// copies are ordered with other work on that stream.
+    pub fn on_stream(
+        stream: Arc<CudaStream>,
+        geom: &ModelGeometry,
+        block_size: u32,
+        num_blocks: u32,
+    ) -> Result<Self, StorageError> {
+        let layout = BlockLayout::new(geom, block_size, num_blocks);
+        let total = layout.total_elems()?;
+        layout.total_bytes()?;
+        if total == 0 {
+            return Err(StorageError::OutOfRange {
+                what: "storage elements",
+                value: 0,
+                limit: 0,
+            });
+        }
+        let ctx = stream.context().clone();
+        let ordinal = ctx.ordinal();
+        let buf = stream
+            .alloc_zeros::<f32>(total)
+            .map_err(|e| dev(&format!("allocating {} bytes", total * 4), e))?;
+        Ok(CudaKvStorage {
+            buf,
+            stream,
+            ctx,
+            layout,
+            ordinal,
+        })
+    }
+
+    /// The stream all copies of this storage are queued on.
+    pub fn stream(&self) -> &Arc<CudaStream> {
+        &self.stream
+    }
+
+    /// The whole device pool, read-only, laid out as [`BlockLayout`] describes. For kernels that
+    /// read K/V in place (for example paged attention through a block table); queue such reads on
+    /// [`Self::stream`] so they are ordered with this storage's writes and copies.
+    pub fn device_buffer(&self) -> &CudaSlice<f32> {
+        &self.buf
+    }
+
+    /// Stores K and V for `n = k.len() / width` consecutive slots from **device** buffers
+    /// (device-to-device, queued on this storage's stream; no synchronization).
+    pub fn write_slots_from_device(
+        &mut self,
+        block: BlockId,
+        slot: u32,
+        layer: u32,
+        k: &CudaView<'_, f32>,
+        v: &CudaView<'_, f32>,
+    ) -> Result<(), StorageError> {
+        let (ko, vo, n) = self.layout.slot_range(block, slot, layer, k.len(), v.len())?;
+        let len = self.buf.len();
+        for (off, src, what) in [(ko, k, "D2D write (K)"), (vo, v, "D2D write (V)")] {
+            let mut dst = self
+                .buf
+                .try_slice_mut(off..off + n)
+                .ok_or(StorageError::OutOfRange {
+                    what: "device offset",
+                    value: off + n,
+                    limit: len,
+                })?;
+            self.stream.memcpy_dtod(src, &mut dst).map_err(|e| dev(what, e))?;
+        }
+        Ok(())
+    }
+
+    /// Copies K and V of `n = k_out.len() / width` consecutive slots into **device** buffers
+    /// (device-to-device, queued on this storage's stream; no synchronization).
+    pub fn read_slots_to_device(
+        &self,
+        block: BlockId,
+        slot: u32,
+        layer: u32,
+        k_out: &mut CudaViewMut<'_, f32>,
+        v_out: &mut CudaViewMut<'_, f32>,
+    ) -> Result<(), StorageError> {
+        let (ko, vo, n) = self
+            .layout
+            .slot_range(block, slot, layer, k_out.len(), v_out.len())?;
+        let plane = |off: usize| {
+            self.buf.try_slice(off..off + n).ok_or(StorageError::OutOfRange {
+                what: "device offset",
+                value: off + n,
+                limit: self.buf.len(),
+            })
+        };
+        let (ks, vs) = (plane(ko)?, plane(vo)?);
+        self.stream
+            .memcpy_dtod(&ks, k_out)
+            .map_err(|e| dev("D2D read (K)", e))?;
+        self.stream
+            .memcpy_dtod(&vs, v_out)
+            .map_err(|e| dev("D2D read (V)", e))?;
+        Ok(())
+    }
+
+    /// CUDA device ordinal backing this storage.
     pub fn ordinal(&self) -> usize {
         self.ordinal
     }

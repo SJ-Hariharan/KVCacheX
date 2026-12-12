@@ -18,31 +18,45 @@
 
 use std::fmt;
 
-/// Element type of stored K/V values.
+/// Element type of K/V values **for memory estimates**.
+///
+/// This only sizes estimates (`kvx estimate`, the simulator's byte budget); it does not choose
+/// how a pool stores values. Real pools: [`crate::CpuKvStorage`] stores `f32`, `f16` or `bf16`
+/// ([`crate::StorageFormat`]); [`crate::QuantizedKvStorage`] stores int8 plus scales (sized by
+/// [`crate::KvStorage::storage_bytes`], not by `Int8` here, which ignores scales); `CudaKvStorage`
+/// stores `f32` only. There is no fp8 store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DType {
+    /// 32-bit floating-point element, four bytes.
     F32,
+    /// 16-bit floating-point element, two bytes.
     F16,
+    /// 16-bit brain floating-point element, two bytes.
     BF16,
-    /// 8-bit float (e.g. E4M3) or int8 KV quantization; scales are not counted.
+    /// 8-bit float KV (e.g. E4M3); quantization scales are not counted.
     Fp8,
+    /// 8-bit integer KV quantization; quantization scales are not counted.
+    Int8,
 }
 
 impl DType {
+    /// Element width used by estimates, in bytes.
     pub const fn bytes(self) -> u64 {
         match self {
             DType::F32 => 4,
             DType::F16 | DType::BF16 => 2,
-            DType::Fp8 => 1,
+            DType::Fp8 | DType::Int8 => 1,
         }
     }
 
+    /// Parses a supported dtype spelling, returning `None` for unknown names.
     pub fn parse(s: &str) -> Option<Self> {
         match s.to_ascii_lowercase().as_str() {
             "f32" | "fp32" | "float32" => Some(DType::F32),
             "f16" | "fp16" | "float16" | "half" => Some(DType::F16),
             "bf16" | "bfloat16" => Some(DType::BF16),
-            "fp8" | "f8" | "int8" | "i8" => Some(DType::Fp8),
+            "fp8" | "f8" | "e4m3" => Some(DType::Fp8),
+            "int8" | "i8" => Some(DType::Int8),
             _ => None,
         }
     }
@@ -55,6 +69,7 @@ impl fmt::Display for DType {
             DType::F16 => "f16",
             DType::BF16 => "bf16",
             DType::Fp8 => "fp8",
+            DType::Int8 => "int8",
         };
         f.write_str(s)
     }
@@ -63,19 +78,31 @@ impl fmt::Display for DType {
 /// Attention layout class, derived from head counts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AttentionKind {
+    /// One key/value head per query head.
     Mha,
-    Gqa { group_size: u32 },
+    /// Grouped-query attention, with this many query heads per key/value head.
+    Gqa {
+        /// Query heads sharing each KV head.
+        group_size: u32,
+    },
+    /// One key/value head shared by multiple query heads.
     Mqa,
 }
 
 /// The model dimensions that determine KV-cache size.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ModelGeometry {
+    /// Human-readable model or geometry name.
     pub name: String,
+    /// Transformer layer count.
     pub num_layers: u32,
+    /// Query attention head count.
     pub num_query_heads: u32,
+    /// Stored key/value head count.
     pub num_kv_heads: u32,
+    /// Elements in each head vector.
     pub head_dim: u32,
+    /// Element type used for byte estimates.
     pub dtype: DType,
 }
 
@@ -95,6 +122,7 @@ impl ModelGeometry {
         Ok(())
     }
 
+    /// Classifies the head layout as MHA, GQA or MQA.
     pub fn attention_kind(&self) -> AttentionKind {
         if self.num_kv_heads == 1 && self.num_query_heads > 1 {
             AttentionKind::Mqa
@@ -154,6 +182,7 @@ impl ModelGeometry {
         })
     }
 
+    /// Names accepted by [`Self::preset`].
     pub const PRESETS: &'static [&'static str] = &[
         "llama-2-7b",
         "llama-3-8b",
@@ -167,11 +196,13 @@ impl ModelGeometry {
 /// Result of estimating KV memory for a batch of sequences.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MemoryEstimate {
+    /// Sum of requested sequence lengths, in tokens.
     pub total_tokens: u64,
     /// Bytes if each sequence were stored exactly, with no block rounding.
     pub exact_bytes: u64,
     /// Bytes when each sequence is rounded up to whole blocks (paged allocation).
     pub paged_bytes: u64,
+    /// Sum of rounded-up per-sequence block counts.
     pub blocks: u64,
     /// Bytes reserved if each sequence is allocated `reserve_len` tokens up front.
     pub reserved_bytes: u64,
@@ -275,9 +306,13 @@ mod tests {
 
     #[test]
     fn dtype_parse_roundtrip() {
-        for d in [DType::F32, DType::F16, DType::BF16, DType::Fp8] {
+        for d in [DType::F32, DType::F16, DType::BF16, DType::Fp8, DType::Int8] {
             assert_eq!(DType::parse(&d.to_string()), Some(d));
         }
         assert_eq!(DType::parse("nope"), None);
+        // Regression (audit L7): "int8" used to parse as Fp8.
+        assert_eq!(DType::parse("int8"), Some(DType::Int8));
+        assert_eq!(DType::parse("i8"), Some(DType::Int8));
+        assert_eq!(DType::Int8.bytes(), 1);
     }
 }

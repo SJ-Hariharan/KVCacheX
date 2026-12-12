@@ -1,0 +1,12 @@
+$ (cd integrations/candle && cargo test --locked --release --features cuda --test gpu -- --ignored --test-threads=1 --nocapture)
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.15s
+     Running tests/gpu.rs (target/release/deps/gpu-153b85043398c355)
+
+running 1 test
+test gpu_stories15m_matches_native_and_cpu ... stories15M (f32, 21 prompt tokens, 64 greedy steps): max |logit diff| kvcachex-cuda(paged) vs candle-native-cuda 1.21593475e-5, vs candle-native-cpu 4.196167e-5, vs kvcachex-cpu 4.196167e-5; greedy tokens equal: native-cuda 64/64, native-cpu 64/64, kvcachex-cpu 64/64
+Once upon a time, there was a little girl named Lily. She loved to play outside. One day, she saw a big, red ball in the sky. It was the sun. Lily wanted to touch the sun.
+Lily asked her mom, "Can I touch the sun?" Her mom said, "No, Lily. The sun is too far away. It is not safe." L
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 8 filtered out; finished in 2.70s
+

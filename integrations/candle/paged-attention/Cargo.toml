@@ -1,0 +1,42 @@
+# Paged attention over a KVCacheX block pool: one CUDA kernel, compiled at run time with NVRTC.
+#
+# This crate holds the integration's only `unsafe` code: a single kernel launch, behind a safe API
+# that validates every index the kernel can touch. Every other crate keeps `unsafe_code = "forbid"`.
+# It is built only through `kvcachex-candle --features cuda`, where Candle chooses how cudarc links
+# CUDA. Built on its own, cudarc's build script fails unless feature `standalone` picks that choice
+# (`standalone` exists so the crate can be type-checked and linted without the CUDA toolkit).
+[package]
+name = "kvx-paged-attention"
+version = "0.2.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Paged attention (f32) reading K/V through a block table from a KVCacheX-layout device pool"
+
+[lints.rust]
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "deny"
+
+[features]
+standalone = ["cudarc/dynamic-loading", "cudarc/cuda-12000"]
+# Kernel correctness tests on a real GPU (`tests/kernel_gpu.rs`), built without Candle. They FAIL
+# (never skip) when no CUDA device or NVRTC is available. Needs the NVIDIA driver and NVRTC
+# (libnvrtc from the CUDA toolkit) at run time; nothing CUDA-specific at build time.
+gpu-tests = ["standalone"]
+
+[[bin]]
+# Attention-kernel microbenchmark (Benchmark B in GPU_VALIDATION.md).
+name = "kvx-attn-bench"
+required-features = ["standalone"]
+
+[dependencies]
+cudarc = { version = "=0.19.10", default-features = false, features = ["std", "driver", "nvrtc"] }
+
+[dev-dependencies]
+# Default (CPU-only, dependency-free) build: used to cross-check the reference's pool layout
+# against the library's own `BlockLayout`.
+kvcachex = { path = "../../../crates/kvcachex" }

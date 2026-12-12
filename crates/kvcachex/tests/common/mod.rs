@@ -26,11 +26,31 @@ fn kv_value(ns: u64, prefix: &[u32], layer: u32) -> (f32, f32) {
 
 #[derive(Debug, Clone)]
 pub enum Op {
-    Create { ns: u64, base: u8, suffix: Vec<u32> },
-    Append { who: usize, n: usize },
-    Compute { who: usize },
-    Fork { who: usize },
-    Release { who: usize },
+    Create {
+        ns: u64,
+        base: u8,
+        suffix: Vec<u32>,
+    },
+    Append {
+        who: usize,
+        n: usize,
+    },
+    /// Appends tokens that depend only on the position (like deterministic greedy decoding):
+    /// sequences with equal prefixes produce equal blocks, which then get registered,
+    /// evicted and offloaded more than once.
+    AppendKnown {
+        who: usize,
+        n: usize,
+    },
+    Compute {
+        who: usize,
+    },
+    Fork {
+        who: usize,
+    },
+    Release {
+        who: usize,
+    },
     ClearCache,
 }
 
@@ -39,6 +59,7 @@ pub fn op() -> impl Strategy<Value = Op> {
         3 => (0u64..2, 0u8..3, prop::collection::vec(0u32..3, 0..10))
             .prop_map(|(ns, base, suffix)| Op::Create { ns, base, suffix }),
         3 => (any::<usize>(), 1usize..7).prop_map(|(who, n)| Op::Append { who, n }),
+        2 => (any::<usize>(), 1usize..7).prop_map(|(who, n)| Op::AppendKnown { who, n }),
         4 => any::<usize>().prop_map(|who| Op::Compute { who }),
         1 => any::<usize>().prop_map(|who| Op::Fork { who }),
         2 => any::<usize>().prop_map(|who| Op::Release { who }),
@@ -79,6 +100,9 @@ fn compute_all<S: KvStorage>(c: &mut PagedKvCache<S>, layers: u32, seq: SeqId, n
 
 fn verify<S: KvStorage>(c: &PagedKvCache<S>, layers: u32, model: &Model) {
     c.manager().check_invariants().unwrap();
+    if let Some(t) = c.host_tier() {
+        t.check_invariants().unwrap();
+    }
     let w = c.storage().token_width();
     let (mut k, mut v) = (vec![0.0f32; w], vec![0.0f32; w]);
     for &(seq, ns) in &model.seqs {
@@ -157,6 +181,20 @@ where
                     let len = c.manager().len(seq).unwrap();
                     let toks: Vec<u32> = (0..n as u32).map(|k| m.next_token + k).collect();
                     m.next_token += n as u32;
+                    match c.append_tokens(seq, &toks) {
+                        Ok(()) => assert_eq!(c.manager().len(seq).unwrap(), len + n),
+                        Err(CacheError::OutOfBlocks { .. }) => {
+                            assert_eq!(c.manager().len(seq).unwrap(), len)
+                        }
+                        Err(e) => panic!("unexpected {e}"),
+                    }
+                }
+            }
+            Op::AppendKnown { who, n } => {
+                if let Some(i) = pick(who, &m) {
+                    let seq = m.seqs[i].0;
+                    let len = c.manager().len(seq).unwrap();
+                    let toks: Vec<u32> = (len..len + n).map(|p| 50 + (p as u32 * 7) % 3).collect();
                     match c.append_tokens(seq, &toks) {
                         Ok(()) => assert_eq!(c.manager().len(seq).unwrap(), len + n),
                         Err(CacheError::OutOfBlocks { .. }) => {

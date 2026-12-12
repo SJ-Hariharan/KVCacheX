@@ -48,6 +48,7 @@ impl BlockId {
     pub const fn index(self) -> u32 {
         self.index
     }
+    /// Generation value used to detect reuse of this physical index.
     pub const fn generation(self) -> u32 {
         self.generation
     }
@@ -81,6 +82,9 @@ pub(crate) struct Fresh {
     pub id: BlockId,
     /// The block held cached content that was dropped to make room.
     pub evicted: bool,
+    /// The dropped content's tag `(namespace, parent_cid, cid)`, when `evicted`. Its token ids
+    /// stay readable through [`BlockPool::stale_tokens`] until the block is registered again.
+    pub evicted_tag: Option<(u64, u64, u64)>,
 }
 
 /// Fixed pool of `num_blocks` blocks of `block_size` token slots each.
@@ -100,6 +104,7 @@ pub struct BlockPool {
 }
 
 impl BlockPool {
+    /// Creates `num_blocks` blocks, each holding `block_size` token slots.
     pub fn new(num_blocks: u32, block_size: u32) -> Self {
         assert!(block_size > 0, "block_size must be > 0");
         assert!(num_blocks < NIL, "num_blocks must be < u32::MAX");
@@ -133,9 +138,11 @@ impl BlockPool {
         pool
     }
 
+    /// Number of token slots in each block.
     pub fn block_size(&self) -> u32 {
         self.block_size
     }
+    /// Physical block capacity.
     pub fn num_blocks(&self) -> u32 {
         self.meta.len() as u32
     }
@@ -143,6 +150,7 @@ impl BlockPool {
     pub fn num_free(&self) -> u32 {
         self.free_len
     }
+    /// Blocks whose reference count is nonzero.
     pub fn num_used(&self) -> u32 {
         self.num_blocks() - self.free_len
     }
@@ -162,9 +170,11 @@ impl BlockPool {
             .is_some_and(|m| m.generation == id.generation && m.ref_count > 0)
     }
 
+    /// Number of sequence references to a physical block index.
     pub fn ref_count(&self, index: u32) -> u32 {
         self.meta[index as usize].ref_count
     }
+    /// Number of token slots recorded as filled in a physical block.
     pub fn filled(&self, index: u32) -> u32 {
         self.meta[index as usize].filled
     }
@@ -172,6 +182,7 @@ impl BlockPool {
         debug_assert!(filled <= self.block_size);
         self.meta[index as usize].filled = filled;
     }
+    /// Whether the physical block is registered in the prefix index.
     pub fn is_cached(&self, index: u32) -> bool {
         self.meta[index as usize].cached.is_some()
     }
@@ -257,7 +268,10 @@ impl BlockPool {
             return None;
         }
         self.unlink(i);
-        let evicted = self.meta[i as usize].cached.is_some();
+        let evicted_tag = self.meta[i as usize]
+            .cached
+            .map(|t| (t.namespace, t.parent_cid, t.cid));
+        let evicted = evicted_tag.is_some();
         if evicted {
             self.unregister(i);
         }
@@ -271,6 +285,7 @@ impl BlockPool {
                 generation: m.generation,
             },
             evicted,
+            evicted_tag,
         })
     }
 
@@ -312,6 +327,45 @@ impl BlockPool {
         let bs = self.block_size as usize;
         let start = index as usize * bs;
         &self.tokens[start..start + bs]
+    }
+
+    /// Token ids last registered for block `index`, even after it was evicted (until the next
+    /// registration overwrites them). Used to describe evicted content to an offload tier.
+    pub(crate) fn stale_tokens(&self, index: u32) -> &[u32] {
+        self.block_tokens(index)
+    }
+
+    /// Registers owned block `index` with a **given** content id `cid`, used when restoring
+    /// content that was evicted with that cid (so cached children of it, which name it as their
+    /// parent, stay reachable). `cid` must have been issued by this pool and must not be
+    /// registered on any block now. If identical content is already registered, its cid is
+    /// returned instead and `index` stays unregistered (as in [`Self::register`]).
+    pub(crate) fn register_with_cid(
+        &mut self,
+        index: u32,
+        namespace: u64,
+        parent_cid: u64,
+        tokens: &[u32],
+        cid: u64,
+    ) -> u64 {
+        assert!(cid != ROOT_CID && cid < self.next_cid, "foreign cid {cid}");
+        assert!(
+            self.meta[index as usize].cached.is_none(),
+            "restoring into a cached block"
+        );
+        if let Some((_, existing)) = self.lookup(namespace, parent_cid, tokens) {
+            return existing;
+        }
+        debug_assert!(
+            self.meta.iter().all(|m| m.cached.is_none_or(|t| t.cid != cid)),
+            "cid {cid} is still registered"
+        );
+        let saved = self.next_cid;
+        self.next_cid = cid;
+        let got = self.register(index, namespace, parent_cid, tokens);
+        self.next_cid = saved;
+        debug_assert_eq!(got, cid);
+        got
     }
 
     /// Token ids of a registered block, or `None` if it is not in the prefix cache.

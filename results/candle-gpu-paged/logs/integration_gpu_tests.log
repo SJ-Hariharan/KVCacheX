@@ -1,0 +1,26 @@
+$ cargo test --locked --release --features cuda --test gpu -- --test-threads=1 --nocapture
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.11s
+     Running tests/gpu.rs (target/release/deps/gpu-0be27c296ee29f3c)
+
+running 8 tests
+test gpu_gather_buffers_are_reused_across_steps_and_requests ... ok
+test gpu_interleaving_with_eviction_matches_native ... ok
+test gpu_paged_attention_and_gather_match_native_on_mixed_scenario ... mixed scenario: max |logit diff| vs cuda native: paged 3.0994415e-6, gather 2.3841858e-6
+ok
+test gpu_paged_matches_gpu_native_and_cpu_reference ... cuda kvcachex vs cuda native: max |logit diff| = 2.9802322e-6 (exact: false)
+cuda kvcachex vs cpu native: max |logit diff| = 3.33786e-6
+ok
+test gpu_prefix_hits_full_hits_and_fork_match_native ... ok
+test gpu_stories15m_matches_native_and_cpu ... ignored, needs downloaded model files; run with --ignored
+test paged_attention_kernel_matches_cpu_reference ... kernel case 0 (layer 1, index_pos 0, n 1): max |diff| 0e0
+kernel case 1 (layer 2, index_pos 0, n 6): max |diff| 5.9604645e-8
+kernel case 2 (layer 0, index_pos 7, n 5): max |diff| 1.1920929e-7
+kernel case 3 (layer 2, index_pos 19, n 1): max |diff| 2.9802322e-8
+kernel case 4 (layer 1, index_pos 13, n 11): max |diff| 1.1920929e-7
+ok
+test paged_attention_kernel_rejects_invalid_arguments ... ok
+
+test result: ok. 7 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 12.33s
+
+
+[exit 0]

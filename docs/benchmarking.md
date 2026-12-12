@@ -58,7 +58,7 @@ Each report run deletes the previous `raw/*.json` first, so `raw/` always matche
 Apple M1 has 4 performance and 4 efficiency cores, and macOS does not support pinning threads. Absolute
 latencies varied **up to about 1.7× between runs on different occasions** (for example `create_512` p50
 of 458 ns vs. 792 ns). Compare numbers within one report only. For A/B tests of code changes, we
-interleave builds and compare medians (see `progress.md`, "prefix-hit hash optimization").
+interleave builds and compare medians (see `archive/agent-notes/progress.md`, "prefix-hit hash optimization").
 
 ## GPU storage microbenchmark (`kvx gpu-bench`, feature `cuda`)
 Times **storage operations only** on `CudaKvStorage`, with the same layout on `CpuKvStorage` as a reference:
@@ -82,3 +82,16 @@ Colab notebook.
 ```bash
 cargo build --release --example prof_hit && ./target/release/examples/prof_hit & sample $! 3
 ```
+
+## GPU benchmarks (prepared for independent runs; see GPU_VALIDATION.md)
+
+Three separate kinds, never mixed in one number:
+
+| | what | timing | baseline / arms | what it can and cannot show |
+|---|---|---|---|---|
+| A. storage (`kvx gpu-bench`) | H2D/D2H/D2D, device write/gather, COW block copy, pool allocation | wall clock per op **including** a stream synchronize (latency, not throughput); 5 rounds × (20 warm-up + 200 reps), CUDA/CPU order alternating; median and IQR of per-round medians; raw samples kept | CPU backend on the same machine for scale | transfer costs only; pageable host memory |
+| B. attention kernel (`kvx-attn-bench`) | the paged-attention kernel on three layouts of the same data | CUDA events around 50 back-to-back launches on one stream after 10 warm-up launches; 7 rounds with rotated arm order; median and IQR across rounds; each (shape, arm) checked against the CPU reference first | `paged_scattered` (shuffled 16-token blocks), `paged_sequential`, `contiguous` (one block = dense layout, same kernel) | block-table traversal / layout overhead vs sequence length, heads and head dim. Not fusion, not a comparison with an optimised dense kernel (cuBLAS / cuDNN / FlashAttention), no cross-sequence batching |
+| C. end to end (`kvx-candle bench --device cuda`) | stories15M (f32, context 256) | wall clock; 1 warm-up + 5 reps per arm; arms interleaved with rotated order in one process; median and IQR | `candle-native` (Candle's llama2.c example cache: `Tensor::cat` + unfused attention) vs `kvcachex`, `kvcachex-prefix`; KVCacheX attention `paged` or `gather` | real tokens/s, TTFT, ITL and prefill work for a launch-bound toy model; a gain mostly reflects fusion vs an unfused baseline. KV memory columns are block bookkeeping, not measured device memory |
+
+Rules: one run is one session on one GPU; reproduce across sessions before claiming an effect. Report losses.
+Raw data, the exact commit and every command are kept in the run directory; nothing is overwritten.

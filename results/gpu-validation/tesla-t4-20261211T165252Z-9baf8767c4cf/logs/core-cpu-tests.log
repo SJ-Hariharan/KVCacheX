@@ -1,0 +1,213 @@
+$ (cd /tmp/w/kvcachex && cargo test --locked --workspace --release)
+    Updating crates.io index
+ Downloading crates ...
+  Downloaded bit-vec v0.10.2
+  Downloaded borsh-derive v1.8.1
+  Downloaded bytes v1.12.1
+  Downloaded bit-set v0.11.1
+  Downloaded borsh v1.8.1
+  Downloaded proc-macro-crate v3.5.0
+  Downloaded unarray v0.1.4
+  Downloaded cfg_aliases v0.2.2
+  Downloaded quick-error v1.2.3
+  Downloaded cpufeatures v0.3.1
+  Downloaded wait-timeout v0.2.1
+  Downloaded errno v0.3.14
+  Downloaded rand_core v0.10.1
+  Downloaded toml_datetime v1.1.3+spec-1.1.0
+  Downloaded core_detect v1.0.0
+  Downloaded rand_xorshift v0.5.0
+  Downloaded rusty-fork v0.3.1
+  Downloaded toml_parser v1.1.5+spec-1.1.0
+  Downloaded chacha20 v0.10.2
+  Downloaded toml_edit v0.25.19+spec-1.1.0
+  Downloaded rand v0.10.3
+  Downloaded winnow v1.0.5
+  Downloaded proptest v1.12.0
+  Downloaded regex-syntax v0.8.11
+   Compiling libc v0.2.191
+   Compiling rand_core v0.10.1
+   Compiling getrandom v0.4.3
+   Compiling cfg-if v1.0.5
+   Compiling rustix v1.1.6
+   Compiling bitflags v2.13.2
+   Compiling autocfg v1.5.1
+   Compiling linux-raw-sys v0.12.1
+   Compiling fastrand v2.5.0
+   Compiling num-traits v0.2.19
+   Compiling once_cell v1.21.4
+   Compiling bit-vec v0.10.2
+   Compiling quick-error v1.2.3
+   Compiling cpufeatures v0.3.1
+   Compiling kvcachex v0.2.0 (/tmp/w/kvcachex/crates/kvcachex)
+   Compiling fnv v1.0.7
+   Compiling bit-set v0.11.1
+   Compiling chacha20 v0.10.2
+   Compiling wait-timeout v0.2.1
+   Compiling rand v0.10.3
+   Compiling rand_xorshift v0.5.0
+   Compiling regex-syntax v0.8.11
+   Compiling core_detect v1.0.0
+   Compiling tempfile v3.27.0
+   Compiling rusty-fork v0.3.1
+   Compiling unarray v0.1.4
+   Compiling kvx v0.2.0 (/tmp/w/kvcachex/crates/kvx)
+   Compiling proptest v1.12.0
+    Finished `release` profile [optimized + debuginfo] target(s) in 57.05s
+     Running unittests src/lib.rs (target/release/deps/kvcachex-fd090f0591a44eda)
+
+running 73 tests
+test attention::tests::rejects_bad_arguments ... ok
+test attention::tests::shared_prefix_and_cow_fork_attend_their_own_tokens ... ok
+test baseline::tests::double_free_panics - should panic ... ok
+test baseline::tests::external_fragmentation_measured ... ok
+test baseline::tests::reserve_release_coalesces ... ok
+test attention::tests::sliding_window_matches_reference ... ok
+test geometry::tests::all_presets_validate ... ok
+test geometry::tests::dtype_parse_roundtrip ... ok
+test geometry::tests::estimate_rounds_to_blocks ... ok
+test geometry::tests::gqa_and_mqa_shrink_the_cache ... ok
+test geometry::tests::llama2_7b_is_512_kib_per_token ... ok
+test geometry::tests::validate_rejects_bad_heads ... ok
+test hash::tests::hash_depends_on_every_input ... ok
+test identity::tests::cache_shares_only_within_equal_request_identities ... ok
+test identity::tests::geometry_check ... ok
+test identity::tests::interning_is_exact_and_stable ... ok
+test identity::tests::model_mismatch_is_refused ... ok
+test manager::tests::allocates_ceil_blocks ... ok
+test manager::tests::append_across_block_boundary ... ok
+test manager::tests::append_failure_is_atomic ... ok
+test manager::tests::divergent_prompts_share_common_prefix ... ok
+test manager::tests::fork_requires_computed ... ok
+test manager::tests::fork_shares_and_cow_on_partial_tail ... ok
+test manager::tests::hits_are_pinned_before_fresh_allocation ... ok
+test manager::tests::mark_computed_validation ... ok
+test manager::tests::namespaces_isolate_prefixes ... ok
+test manager::tests::out_of_blocks_is_atomic ... ok
+test manager::tests::prefix_hit_shares_full_blocks_only ... ok
+test manager::tests::released_blocks_stay_cached_until_evicted ... ok
+test manager::tests::revival_counts_against_capacity ... ok
+test manager::tests::same_block_tokens_different_prefix_do_not_match ... ok
+test manager::tests::stats_fragmentation_and_sharing ... ok
+test manager::tests::stale_seq_handle_rejected ... ok
+test manager::tests::uncomputed_blocks_are_not_visible_to_lookups ... ok
+test manager::tests::writable_slot_rejects_computed_positions ... ok
+test offload::tests::host_block_chains_onto_a_primary_parent ... ok
+test offload::tests::evicted_prefix_is_restored_with_identical_kv ... ok
+test offload::tests::namespaces_and_partial_tails_are_respected ... ok
+test offload::tests::tier_capacity_is_bounded_lru ... ok
+test offload::tests::recomputed_content_under_a_new_cid_replaces_the_tier_entry ... ok
+test pool::tests::alloc_until_exhausted_then_none ... ok
+test pool::tests::clean_blocks_used_before_cached_ones ... ok
+test pool::tests::clear_cached_free_drops_only_free_blocks ... ok
+test pool::tests::decref_stale_panics - should panic ... ok
+test pool::tests::duplicate_register_returns_canonical_cid ... ok
+test pool::tests::double_free_panics - should panic ... ok
+test pool::tests::eviction_is_lru_among_cached ... ok
+test pool::tests::generation_detects_stale_handle ... ok
+test pool::tests::lookup_is_exact ... ok
+test storage::cpu::tests::copy_block_copies_only_requested_slots ... ok
+test pool::tests::revive_cached_free_block ... ok
+test storage::cpu::tests::layout_offsets_do_not_overlap ... ok
+test storage::format::tests::bf16_round_trips_every_bit_pattern ... ok
+test storage::format::tests::bf16_rounds_to_nearest_even_everywhere ... ok
+test storage::format::tests::f16_round_trips_every_bit_pattern ... ok
+test storage::format::tests::specials_and_overflow ... ok
+test storage::quant::tests::codec_error_is_bounded_by_half_a_step ... ok
+test storage::quant::tests::copy_block_stages_the_destination ... ok
+test storage::quant::tests::no_residual_quantizes_immediately_and_rejects_nonfinite ... ok
+test storage::quant::tests::residual_keeps_partial_blocks_exact_and_seals_full_ones ... ok
+test storage::quant::tests::staging_overflow_forces_the_least_recent_block_to_seal ... ok
+test storage::tests::argument_errors_do_not_poison ... ok
+test storage::tests::fatal_copy_error_poisons_cache ... ok
+test storage::tests::fatal_read_error_poisons_cache ... ok
+test storage::tests::huge_start_positions_are_errors_not_overflow ... ok
+test storage::tests::layout_rejects_bad_arguments ... ok
+test storage::tests::non_fatal_copy_error_after_metadata_change_still_poisons ... ok
+test storage::tests::read_range_spans_blocks_and_matches_per_position_reads ... ok
+test storage::tests::with_storage_rejects_mismatched_shape ... ok
+test storage::tests::write_range_spans_blocks_and_validates_first ... ok
+test storage::format::tests::f16_rounds_to_nearest_even_everywhere ... ok
+test attention::tests::works_on_half_and_quantized_storage ... ok
+test attention::tests::matches_dense_reference_for_mha_gqa_mqa_and_block_boundaries ... ok
+
+test result: ok. 73 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/baseline_props.rs (target/release/deps/baseline_props-37ffeae66ad65e8a)
+
+running 3 tests
+test bytes_per_token_scales_linearly_in_kv_heads ... ok
+test estimate_paged_slack_is_below_one_block_per_sequence ... ok
+test contiguous_allocator_matches_model ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/concurrency.rs (target/release/deps/concurrency-73088da92c82deaa)
+
+running 1 test
+test concurrent_lifecycle_preserves_invariants ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+     Running tests/gpu.rs (target/release/deps/gpu-ab6f41698862473e)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/model_based.rs (target/release/deps/model_based-79b5f002c5eee755)
+
+running 5 tests
+test random_ops_no_prefix ... ok
+test random_ops_tight_memory_prefix ... ok
+test random_ops_tight_memory_host_tier ... ok
+test random_ops_tight_memory_tiny_host_tier ... ok
+test random_ops_roomy_memory_prefix ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.51s
+
+     Running tests/read_runs.rs (target/release/deps/read_runs-ba12270578d25728)
+
+running 3 tests
+test invalid_reads_are_errors_and_do_not_poison ... ok
+test forked_sequences_see_shared_blocks_and_their_own_copy_on_write_tail ... ok
+test runs_equal_the_copying_read_in_every_format ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/main.rs (target/release/deps/kvx-9a191ef02c2fe879)
+
+running 12 tests
+test sim::tests::max_steps_truncation_is_reported ... ok
+test sim::tests::ttft_survives_preemption ... ok
+test util::tests::help_is_recognised_in_both_spellings ... ok
+test util::tests::json_escapes ... ok
+test util::tests::percentiles_nearest_rank ... ok
+test util::tests::rng_is_deterministic ... ok
+test util::tests::unknown_flags_are_rejected ... ok
+test workload::tests::deterministic_and_sized ... ok
+test workload::tests::parallel_groups_share_prompts ... ok
+test sim::tests::prefix_caching_saves_prefill_on_shared_prompts ... ok
+test sim::tests::tight_memory_preempts_but_finishes ... ok
+test sim::tests::all_backends_complete_every_request ... ok
+
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.17s
+
+     Running tests/cli.rs (target/release/deps/cli-8741f3230fc6e004)
+
+running 3 tests
+test known_flags_still_work ... ok
+test unknown_flags_fail_with_exit_code_2 ... ok
+test subcommand_help_prints_usage_and_does_not_run ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+   Doc-tests kvcachex
+
+running 3 tests
+test crates/kvcachex/src/lib.rs - (line 20) ... ok
+test crates/kvcachex/src/lib.rs - ReadmeDoctests (line 223) ... ok
+test crates/kvcachex/src/lib.rs - ReadmeDoctests (line 262) ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.85s
+

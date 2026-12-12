@@ -1,0 +1,61 @@
+$ (cd integrations/candle && cargo test --locked --release --features cuda --test gpu -- --test-threads=1)
+ Downloading crates ...
+  Downloaded walkdir v2.5.0
+   Compiling generic-array v0.14.7
+   Compiling crossbeam-utils v0.8.23
+   Compiling typenum v1.20.1
+   Compiling crossbeam-epoch v0.9.21
+   Compiling serde_core v1.0.229
+   Compiling crossbeam-deque v0.8.8
+   Compiling libc v0.2.191
+   Compiling rustix v1.1.6
+   Compiling zmij v1.0.23
+   Compiling rayon-core v1.13.0
+   Compiling either v1.19.0
+   Compiling anyhow v1.0.104
+   Compiling bitflags v2.13.2
+   Compiling serde_json v1.0.154
+   Compiling block-buffer v0.10.4
+   Compiling crypto-common v0.1.7
+   Compiling serde v1.0.229
+   Compiling linux-raw-sys v0.12.1
+   Compiling digest v0.10.7
+   Compiling thiserror v2.0.21
+   Compiling same-file v1.0.6
+   Compiling memchr v2.8.3
+   Compiling cfg-if v1.0.5
+   Compiling env_home v0.1.0
+   Compiling cpufeatures v0.2.17
+   Compiling itoa v1.0.19
+   Compiling sha2 v0.10.9
+   Compiling rayon v1.12.0
+   Compiling walkdir v2.5.0
+   Compiling which v7.0.3
+   Compiling num_cpus v1.17.0
+   Compiling fs2 v0.4.3
+   Compiling cudarc v0.19.10
+   Compiling glob v0.3.4
+   Compiling cudaforge v0.1.6
+   Compiling candle-kernels v0.11.1
+   Compiling kvx-paged-attention v0.2.0 (/tmp/w/kvcachex/integrations/candle/paged-attention)
+   Compiling kvcachex v0.2.0 (/tmp/w/kvcachex/crates/kvcachex)
+   Compiling candle-core v0.11.1
+   Compiling candle-nn v0.11.1
+   Compiling candle-transformers v0.11.1
+   Compiling kvcachex-candle v0.2.0 (/tmp/w/kvcachex/integrations/candle)
+    Finished `release` profile [optimized + debuginfo] target(s) in 7m 27s
+     Running tests/gpu.rs (target/release/deps/gpu-153b85043398c355)
+
+running 9 tests
+test gpu_gather_buffers_are_reused_across_steps_and_requests ... ok
+test gpu_interleaving_with_eviction_matches_native ... ok
+test gpu_paged_attention_and_gather_match_native_on_mixed_scenario ... ok
+test gpu_paged_matches_gpu_native_and_cpu_reference ... ok
+test gpu_prefix_hits_full_hits_and_fork_match_native ... ok
+test gpu_stories15m_matches_native_and_cpu ... ignored, needs downloaded model files; run with --ignored
+test paged_attention_kernel_matches_cpu_reference ... ok
+test paged_attention_kernel_rejects_invalid_arguments ... ok
+test paged_attention_reads_pools_written_by_paged_kv_cache ... ok
+
+test result: ok. 8 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 1.76s
+

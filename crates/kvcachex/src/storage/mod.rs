@@ -10,8 +10,10 @@
 //!
 //! # Contract (see ADR-0005)
 //!
-//! * Layout of one block (row-major): `[layer][K=0|V=1][slot][kv_head * head_dim]`, `f32`
-//!   elements whatever [`crate::DType`] the geometry names (dtype affects estimates only).
+//! * Layout of one block (row-major): `[layer][K=0|V=1][slot][kv_head * head_dim]`. The API
+//!   exchanges `f32`; a backend stores elements in its [`StorageFormat`] (`f32`, `f16` or
+//!   `bf16`, see [`mod@format`]) or, for [`quant::QuantizedKvStorage`], as packed int8 plus scales.
+//!   [`KvStorage::storage_bytes`] reports the bytes actually held.
 //! * Writes and reads cover `n >= 1` *consecutive slots of one block and one layer*, which are
 //!   contiguous in this layout. A backend can move them with one transfer per K/V plane.
 //! * Reads copy into caller buffers (`read_slots_into`). Borrowed access to stored values exists
@@ -25,24 +27,33 @@
 //!   `dst` are unspecified afterwards (they are never read before being written).
 
 mod cpu;
-#[cfg(feature = "cuda")]
+#[cfg(feature = "cuda-api")]
 pub mod cuda;
+pub mod format;
+pub mod quant;
 
 use std::fmt;
+use std::sync::OnceLock;
 
-pub use cpu::CpuKvStorage;
+pub use cpu::{CpuKvStorage, SlotsRef};
+pub use format::StorageFormat;
 
 use crate::error::CacheError;
 use crate::geometry::ModelGeometry;
+use crate::identity::{
+    IdentityError, ModelIdentity, NamespaceRegistry, RequestIdentity, REGISTRY_NAMESPACE_BASE,
+};
 use crate::manager::{Admission, BlockCopy, CacheConfig, CacheManager, SeqId};
 use crate::pool::BlockId;
 
 /// Where a backend's KV values live.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Residency {
+    /// Values are stored in host memory.
     Host,
     /// GPU device memory, by CUDA device ordinal.
     CudaDevice {
+        /// CUDA device ordinal holding the values.
         ordinal: usize,
     },
 }
@@ -52,14 +63,20 @@ pub enum Residency {
 pub enum StorageError {
     /// An index or length was outside the storage's shape. Nothing was transferred.
     OutOfRange {
+        /// Name of the invalid index or length.
         what: &'static str,
+        /// Supplied index or length.
         value: usize,
+        /// Exclusive upper bound or expected limit.
         limit: usize,
     },
     /// Buffer length does not match `n_slots * token_width`. Nothing was transferred.
     ShapeMismatch {
+        /// Name of the mismatched buffers.
         what: &'static str,
+        /// Required element count.
         expected: usize,
+        /// Supplied element count.
         got: usize,
     },
     /// Requested storage size overflows `usize`.
@@ -69,6 +86,21 @@ pub enum StorageError {
     /// The device or driver reported an error (allocation, copy, synchronization).
     /// The backend's state should be treated as lost.
     Device(String),
+    /// A finite value cannot be stored in the backend's format (it would overflow to infinity).
+    /// Nothing was written.
+    Unrepresentable {
+        /// Name of the rejected plane or value set.
+        what: &'static str,
+        /// Index within the supplied values.
+        index: usize,
+        /// The rejected value's `f32` bits (`f32::from_bits` to recover it).
+        value_bits: u32,
+        /// Physical format that cannot represent the finite value.
+        format: StorageFormat,
+    },
+    /// The backend does not support this operation or configuration (for example a borrowed
+    /// `f32` read from `f16` storage, or a non-`f32` format on the CUDA backend).
+    Unsupported(String),
 }
 
 impl StorageError {
@@ -90,6 +122,17 @@ impl fmt::Display for StorageError {
             StorageError::SizeOverflow => f.write_str("storage size overflows usize"),
             StorageError::Unavailable(m) => write!(f, "storage device unavailable: {m}"),
             StorageError::Device(m) => write!(f, "device error: {m}"),
+            StorageError::Unrepresentable {
+                what,
+                index,
+                value_bits,
+                format,
+            } => write!(
+                f,
+                "{what}[{index}] = {:e} overflows {format} storage",
+                f32::from_bits(*value_bits)
+            ),
+            StorageError::Unsupported(m) => write!(f, "unsupported: {m}"),
         }
     }
 }
@@ -100,11 +143,24 @@ impl std::error::Error for StorageError {}
 pub trait KvStorage {
     /// Shape of the storage.
     fn layout(&self) -> &BlockLayout;
+    /// Reports whether values reside in host or CUDA device memory.
     fn residency(&self) -> Residency;
 
     /// Elements of K (or V) for one token in one layer (`num_kv_heads * head_dim`).
     fn token_width(&self) -> usize {
         self.layout().width
+    }
+
+    /// Physical element format of stored values. Quantized backends report the format of their
+    /// full-precision residual and describe themselves through their own API.
+    fn format(&self) -> StorageFormat {
+        StorageFormat::F32
+    }
+
+    /// Bytes this backend holds for K/V (payload plus any scales and residual buffers),
+    /// excluding small fixed-size metadata. Defaults to the `f32` size of the layout.
+    fn storage_bytes(&self) -> usize {
+        self.layout().total_bytes().unwrap_or(usize::MAX)
     }
 
     /// Stores K and V for `n = k.len() / token_width` consecutive slots starting at `slot` in
@@ -143,12 +199,16 @@ pub trait KvStorage {
 pub struct BlockLayout {
     /// `num_kv_heads * head_dim`.
     pub width: usize,
+    /// Transformer layers represented in each physical block.
     pub layers: usize,
+    /// Token slots per physical block.
     pub block_size: usize,
+    /// Number of physical blocks represented.
     pub num_blocks: usize,
 }
 
 impl BlockLayout {
+    /// Builds the element layout from model dimensions and block capacity.
     pub fn new(geom: &ModelGeometry, block_size: u32, num_blocks: u32) -> Self {
         BlockLayout {
             width: geom.kv_elems_per_token_per_layer() as usize,
@@ -185,6 +245,7 @@ impl BlockLayout {
             .ok_or(StorageError::SizeOverflow)
     }
 
+    /// Checks the physical index and returns it as `usize`.
     pub fn check_block(&self, block: BlockId) -> Result<usize, StorageError> {
         let b = block.index() as usize;
         if b >= self.num_blocks {
@@ -272,24 +333,109 @@ impl BlockLayout {
 /// automatically and refuses writes to computed (possibly shared) positions.
 ///
 /// **Failure handling.** Argument errors from the storage are returned and change nothing.
-/// After a *fatal* storage error ([`StorageError::is_fatal`]), the cache is **poisoned**. For
-/// example, a failed device copy after the block table already points at the copy target. A
-/// poisoned cache returns [`CacheError::Poisoned`] from every data or lifecycle call, rather
+/// The cache is **poisoned** after
+///
+/// * a *fatal* storage error ([`StorageError::is_fatal`]) from any operation, reads included
+///   (device state can no longer be trusted), or
+/// * **any** error from a copy-on-write `copy_block`, fatal or not: the manager has already
+///   pointed the block table at the copy target, so the sequence's tail would otherwise read an
+///   uncopied block.
+///
+/// A poisoned cache returns [`CacheError::Poisoned`] from every data or lifecycle call, rather
 /// than serving possibly corrupt KV. Metadata accessors keep working for diagnosis.
 #[derive(Debug)]
 pub struct PagedKvCache<S: KvStorage = CpuKvStorage> {
-    manager: CacheManager,
-    storage: S,
-    poisoned: Option<StorageError>,
+    pub(crate) manager: CacheManager,
+    pub(crate) storage: S,
+    /// Set once, never cleared. A `OnceLock` so `&self` reads can poison on fatal errors.
+    poisoned: OnceLock<StorageError>,
+    /// Optional host offload tier ([`crate::offload`]).
+    pub(crate) host: Option<crate::offload::HostTier>,
+    /// Optional identity registry ([`crate::identity`]).
+    registry: Option<NamespaceRegistry>,
+}
+
+/// Borrowed K/V of `len` consecutive positions `start..start + len` that share one block
+/// (see [`PagedKvCache::read_runs`]). `k` and `v` hold `len * token_width` stored elements,
+/// position-major (`[position][kv_head][dim]`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KvRun<'a> {
+    /// First sequence position in this run.
+    pub start: usize,
+    /// Number of consecutive positions in the run.
+    pub len: usize,
+    /// Borrowed stored keys for the run.
+    pub k: SlotsRef<'a>,
+    /// Borrowed stored values for the run.
+    pub v: SlotsRef<'a>,
 }
 
 impl PagedKvCache<CpuKvStorage> {
+    /// Creates a zeroed CPU `f32` cache matching `geom` and `cfg`.
     pub fn new_cpu(geom: &ModelGeometry, cfg: CacheConfig) -> Self {
-        PagedKvCache {
-            storage: CpuKvStorage::new(geom, cfg.block_size, cfg.num_blocks),
-            manager: CacheManager::new(cfg),
-            poisoned: None,
+        Self::with_storage(cfg, CpuKvStorage::new(geom, cfg.block_size, cfg.num_blocks))
+            .expect("storage built for this config")
+    }
+
+    /// Host cache storing values in `format` (`f32`, `f16` or `bf16`).
+    pub fn new_cpu_with_format(
+        geom: &ModelGeometry,
+        cfg: CacheConfig,
+        format: StorageFormat,
+    ) -> Result<Self, CacheError> {
+        let st = CpuKvStorage::try_with_format(geom, cfg.block_size, cfg.num_blocks, format)?;
+        Self::with_storage(cfg, st)
+    }
+
+    /// Zero-copy views of the K/V of positions `range` of `seq` in `layer`, one [`KvRun`] per
+    /// block the range touches, in position order. One block-table walk for the whole range
+    /// (instead of one lookup per position, as [`Self::read`] does), and it works for every host
+    /// format: the runs borrow the stored values (`f32`, or F16/BF16 codes) without decoding.
+    ///
+    /// Every position in `range` must be below the sequence length. As with
+    /// [`Self::read_range_into`], positions that were never written hold stale contents.
+    pub fn read_runs(
+        &self,
+        seq: SeqId,
+        layer: u32,
+        range: std::ops::Range<usize>,
+    ) -> Result<Vec<KvRun<'_>>, CacheError> {
+        self.check_poison()?;
+        if range.start > range.end {
+            return Err(CacheError::Storage(StorageError::OutOfRange {
+                what: "range start (after end)",
+                value: range.start,
+                limit: range.end,
+            }));
         }
+        let len = self.manager.len(seq)?;
+        if range.end > len {
+            return Err(CacheError::PositionOutOfRange {
+                seq,
+                pos: range.end - 1,
+                len,
+            });
+        }
+        let bs = self.manager.config().block_size as usize;
+        let table = self.manager.block_table(seq)?;
+        let mut runs = Vec::with_capacity(range.len().div_ceil(bs) + 1);
+        let mut pos = range.start;
+        while pos < range.end {
+            let slot = pos % bs;
+            let n = (bs - slot).min(range.end - pos);
+            // Same error handling as `read`: a bad layer is an argument error, not a fault.
+            let (k, v) = self
+                .storage
+                .read_slots_ref(table[pos / bs], slot as u32, layer, n)?;
+            runs.push(KvRun {
+                start: pos,
+                len: n,
+                k,
+                v,
+            });
+            pos += n;
+        }
+        Ok(runs)
     }
 
     /// Zero-copy view of a position's K and V (host storage only).
@@ -316,48 +462,126 @@ impl<S: KvStorage> PagedKvCache<S> {
         Ok(PagedKvCache {
             manager: CacheManager::new(cfg),
             storage,
-            poisoned: None,
+            poisoned: OnceLock::new(),
+            host: None,
+            registry: None,
         })
     }
 
+    /// Binds the cache to one model identity ([`crate::identity`]). From then on, use
+    /// [`Self::create_sequence_as`]; raw namespaces at or above
+    /// [`crate::identity::REGISTRY_NAMESPACE_BASE`] are refused so they cannot alias interned ones.
+    /// The identity's layer count and `num_kv_heads * head_dim` must match the storage layout.
+    pub fn set_identity(&mut self, model: ModelIdentity) -> Result<(), CacheError> {
+        let l = self.storage.layout();
+        let width = model.num_kv_heads as usize * model.head_dim as usize;
+        if model.num_layers as usize != l.layers || width != l.width {
+            return Err(CacheError::Identity(IdentityError::GeometryMismatch(format!(
+                "identity has {} layers x width {width}, storage has {} x {}",
+                model.num_layers, l.layers, l.width
+            ))));
+        }
+        self.registry = Some(NamespaceRegistry::new(model));
+        Ok(())
+    }
+
+    /// Returns the bound model identity registry, if configured.
+    pub fn identity(&self) -> Option<&NamespaceRegistry> {
+        self.registry.as_ref()
+    }
+
+    /// Admits a sequence for a request identity: KV is shared only with requests whose
+    /// [`RequestIdentity`] is equal. Requires [`Self::set_identity`].
+    pub fn create_sequence_as(
+        &mut self,
+        req: &RequestIdentity,
+        prompt: &[u32],
+    ) -> Result<Admission, CacheError> {
+        let reg = self
+            .registry
+            .as_mut()
+            .ok_or(CacheError::Identity(IdentityError::ModelMismatch))?;
+        let ns = reg.namespace(req).map_err(CacheError::Identity)?;
+        self.admit(ns, prompt)
+    }
+
+    /// Returns read-only access to sequence and block metadata.
     pub fn manager(&self) -> &CacheManager {
         &self.manager
     }
+    /// Returns read-only access to the storage backend.
     pub fn storage(&self) -> &S {
         &self.storage
     }
     /// The fatal storage error that poisoned this cache, if any.
     pub fn poison(&self) -> Option<&StorageError> {
-        self.poisoned.as_ref()
+        self.poisoned.get()
     }
 
-    fn check_poison(&self) -> Result<(), CacheError> {
-        match &self.poisoned {
+    pub(crate) fn check_poison(&self) -> Result<(), CacheError> {
+        match self.poisoned.get() {
             Some(e) => Err(CacheError::Poisoned(e.clone())),
             None => Ok(()),
         }
     }
 
-    fn storage_result<T>(&mut self, r: Result<T, StorageError>) -> Result<T, CacheError> {
+    fn set_poison(&self, e: &StorageError) {
+        // Keep the first cause if several operations fail.
+        let _ = self.poisoned.set(e.clone());
+    }
+
+    /// Maps a storage result; a fatal error poisons the cache.
+    pub(crate) fn storage_result<T>(&self, r: Result<T, StorageError>) -> Result<T, CacheError> {
         r.map_err(|e| {
             if e.is_fatal() {
-                self.poisoned = Some(e.clone());
+                self.set_poison(&e);
             }
             CacheError::Storage(e)
         })
     }
 
+    /// `start + n` positions, rejecting arithmetic overflow as an out-of-range position.
+    fn range_end(&self, seq: SeqId, start: usize, n: usize) -> Result<usize, CacheError> {
+        start.checked_add(n).ok_or(CacheError::PositionOutOfRange {
+            seq,
+            pos: start,
+            len: self.manager.len(seq).unwrap_or(0),
+        })
+    }
+
+    /// Admits a sequence in a raw `namespace` (see [`CacheConfig`]). With a host tier, evicted
+    /// blocks are offloaded and further prefix blocks restored from the tier; `cached_tokens`
+    /// then counts both primary hits and restored tokens.
     pub fn create_sequence(&mut self, namespace: u64, prompt: &[u32]) -> Result<Admission, CacheError> {
+        if self.registry.is_some() && namespace >= REGISTRY_NAMESPACE_BASE {
+            return Err(CacheError::Identity(IdentityError::ReservedNamespace(namespace)));
+        }
+        self.admit(namespace, prompt)
+    }
+
+    fn admit(&mut self, namespace: u64, prompt: &[u32]) -> Result<Admission, CacheError> {
         self.check_poison()?;
-        self.manager.create_sequence(namespace, prompt)
+        let mut adm = self.manager.create_sequence(namespace, prompt)?;
+        self.offload_evicted()?;
+        adm.cached_tokens += self.restore_from_host(&adm, namespace)?;
+        Ok(adm)
     }
 
     /// Reserves slots for `tokens` and performs any copy-on-write block copies in storage.
+    ///
+    /// The manager's capacity check runs before anything changes, so `OutOfBlocks` leaves the
+    /// cache untouched. A copy failure happens after the block table was updated and therefore
+    /// poisons the cache, whether or not the storage reports it as fatal.
     pub fn append_tokens(&mut self, seq: SeqId, tokens: &[u32]) -> Result<(), CacheError> {
         self.check_poison()?;
-        for c in self.manager.append_tokens(seq, tokens)? {
-            let r = self.storage.copy_block(c);
-            self.storage_result(r)?;
+        let copies = self.manager.append_tokens(seq, tokens)?;
+        // Evicted blocks may be copy targets: offload their old contents first.
+        self.offload_evicted()?;
+        for c in copies {
+            if let Err(e) = self.storage.copy_block(c) {
+                self.set_poison(&e);
+                return Err(CacheError::Storage(e));
+            }
         }
         Ok(())
     }
@@ -396,14 +620,15 @@ impl<S: KvStorage> PagedKvCache<S> {
             return self.storage_result(r);
         }
         let n = k.len() / w;
+        let end = self.range_end(seq, start, n)?;
         // Validate every position before writing any of them.
         self.manager.writable_slot(seq, start)?;
-        self.manager.writable_slot(seq, start + n - 1)?;
+        self.manager.writable_slot(seq, end - 1)?;
         let bs = self.manager.config().block_size as usize;
         let mut pos = start;
-        while pos < start + n {
+        while pos < end {
             let (block, slot) = self.manager.writable_slot(seq, pos)?;
-            let run = (bs - slot as usize).min(start + n - pos);
+            let run = (bs - slot as usize).min(end - pos);
             let (a, b) = ((pos - start) * w, (pos - start + run) * w);
             let r = self.storage.write_slots(block, slot, layer, &k[a..b], &v[a..b]);
             self.storage_result(r)?;
@@ -424,9 +649,8 @@ impl<S: KvStorage> PagedKvCache<S> {
     ) -> Result<(), CacheError> {
         self.check_poison()?;
         let (block, slot) = self.manager.slot(seq, pos)?;
-        self.storage
-            .read_slots_into(block, slot, layer, k_out, v_out)
-            .map_err(CacheError::Storage)
+        let r = self.storage.read_slots_into(block, slot, layer, k_out, v_out);
+        self.storage_result(r)
     }
 
     /// Gathers K and V of consecutive positions `start..start + n` of one layer into the caller's
@@ -452,37 +676,46 @@ impl<S: KvStorage> PagedKvCache<S> {
             }));
         }
         let n = k_out.len() / w;
-        self.manager.slot(seq, start + n - 1)?;
+        let end = self.range_end(seq, start, n)?;
+        self.manager.slot(seq, end - 1)?;
         let bs = self.manager.config().block_size as usize;
         let mut pos = start;
-        while pos < start + n {
+        while pos < end {
             let (block, slot) = self.manager.slot(seq, pos)?;
-            let run = (bs - slot as usize).min(start + n - pos);
+            let run = (bs - slot as usize).min(end - pos);
             let (a, b) = ((pos - start) * w, (pos - start + run) * w);
-            self.storage
-                .read_slots_into(block, slot, layer, &mut k_out[a..b], &mut v_out[a..b])
-                .map_err(CacheError::Storage)?;
+            let r = self
+                .storage
+                .read_slots_into(block, slot, layer, &mut k_out[a..b], &mut v_out[a..b]);
+            self.storage_result(r)?;
             pos += run;
         }
         Ok(())
     }
 
+    /// Records that K/V for the leading `computed` tokens has been written.
     pub fn mark_computed(&mut self, seq: SeqId, computed: usize) -> Result<(), CacheError> {
         self.check_poison()?;
         self.manager.mark_computed(seq, computed)
     }
 
+    /// Forks a fully computed sequence, sharing its blocks until a later write needs a copy.
     pub fn fork(&mut self, seq: SeqId) -> Result<SeqId, CacheError> {
         self.check_poison()?;
         self.manager.fork(seq)
     }
 
+    /// Releases the sequence and decrements its references to physical blocks.
     pub fn release(&mut self, seq: SeqId) -> Result<(), CacheError> {
         self.check_poison()?;
         self.manager.release(seq)
     }
 
+    /// Drops cached content from free primary blocks and the whole host tier.
     pub fn clear_prefix_cache(&mut self) -> u32 {
+        if let Some(h) = self.host.as_mut() {
+            h.clear();
+        }
         self.manager.clear_prefix_cache()
     }
 
@@ -494,15 +727,111 @@ impl<S: KvStorage> PagedKvCache<S> {
     }
 }
 
+#[cfg(feature = "cuda-api")]
+impl PagedKvCache<cuda::CudaKvStorage> {
+    /// Device-to-device version of [`PagedKvCache::write_range`]: K/V for positions
+    /// `start..start + n` of one layer come from device buffers (`n = k.len() / token_width`).
+    /// Copies are queued on the storage's stream; nothing crosses PCIe.
+    pub fn write_range_device(
+        &mut self,
+        seq: SeqId,
+        start: usize,
+        layer: u32,
+        k: &cudarc::driver::CudaView<'_, f32>,
+        v: &cudarc::driver::CudaView<'_, f32>,
+    ) -> Result<(), CacheError> {
+        self.check_poison()?;
+        let w = self.storage.token_width();
+        if w == 0 || k.is_empty() || !k.len().is_multiple_of(w) || v.len() != k.len() {
+            let r = Err(StorageError::ShapeMismatch {
+                what: "k/v device buffers",
+                expected: w,
+                got: k.len(),
+            });
+            return self.storage_result(r);
+        }
+        let n = k.len() / w;
+        let end = self.range_end(seq, start, n)?;
+        self.manager.writable_slot(seq, start)?;
+        self.manager.writable_slot(seq, end - 1)?;
+        let bs = self.manager.config().block_size as usize;
+        let mut pos = start;
+        while pos < end {
+            let (block, slot) = self.manager.writable_slot(seq, pos)?;
+            let run = (bs - slot as usize).min(end - pos);
+            let (a, b) = ((pos - start) * w, (pos - start + run) * w);
+            let (ks, vs) = (k.slice(a..b), v.slice(a..b));
+            let r = self.storage.write_slots_from_device(block, slot, layer, &ks, &vs);
+            self.storage_result(r)?;
+            pos += run;
+        }
+        Ok(())
+    }
+
+    /// Device-to-device version of [`PagedKvCache::read_range_into`]: gathers K/V of positions
+    /// `start..start + n` of one layer, in position order, into device buffers. Copies are
+    /// queued on the storage's stream (one per block run); nothing crosses PCIe.
+    pub fn gather_range_device(
+        &mut self,
+        seq: SeqId,
+        start: usize,
+        layer: u32,
+        k_out: &mut cudarc::driver::CudaViewMut<'_, f32>,
+        v_out: &mut cudarc::driver::CudaViewMut<'_, f32>,
+    ) -> Result<(), CacheError> {
+        self.check_poison()?;
+        let w = self.storage.token_width();
+        if w == 0 || k_out.is_empty() || !k_out.len().is_multiple_of(w) || v_out.len() != k_out.len() {
+            return Err(CacheError::Storage(StorageError::ShapeMismatch {
+                what: "k/v device buffers",
+                expected: w,
+                got: k_out.len(),
+            }));
+        }
+        let n = k_out.len() / w;
+        let end = self.range_end(seq, start, n)?;
+        self.manager.slot(seq, end - 1)?;
+        let bs = self.manager.config().block_size as usize;
+        let mut pos = start;
+        while pos < end {
+            let (block, slot) = self.manager.slot(seq, pos)?;
+            let run = (bs - slot as usize).min(end - pos);
+            let (a, b) = ((pos - start) * w, (pos - start + run) * w);
+            let mut ks = k_out.slice_mut(a..b);
+            let mut vs = v_out.slice_mut(a..b);
+            let r = self
+                .storage
+                .read_slots_to_device(block, slot, layer, &mut ks, &mut vs);
+            self.storage_result(r)?;
+            pos += run;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Host storage that can be told to fail copies with a fatal error.
+    /// Host storage that can be told to fail copies (fatally or not) or reads (fatally).
     #[derive(Debug)]
     struct FlakyStorage {
         inner: CpuKvStorage,
         fail_copies: bool,
+        /// Copy failures are reported as a non-fatal argument error instead of a device error.
+        copy_error_non_fatal: bool,
+        fail_reads: bool,
+    }
+
+    impl FlakyStorage {
+        fn new(g: &ModelGeometry) -> Self {
+            FlakyStorage {
+                inner: CpuKvStorage::new(g, 4, 8),
+                fail_copies: false,
+                copy_error_non_fatal: false,
+                fail_reads: false,
+            }
+        }
     }
 
     impl KvStorage for FlakyStorage {
@@ -530,10 +859,20 @@ mod tests {
             k: &mut [f32],
             v: &mut [f32],
         ) -> Result<(), StorageError> {
+            if self.fail_reads {
+                return Err(StorageError::Device("injected read failure".into()));
+            }
             self.inner.read_slots_into(b, s, l, k, v)
         }
         fn copy_block(&mut self, c: BlockCopy) -> Result<(), StorageError> {
             if self.fail_copies {
+                if self.copy_error_non_fatal {
+                    return Err(StorageError::OutOfRange {
+                        what: "injected non-fatal copy failure",
+                        value: 0,
+                        limit: 0,
+                    });
+                }
                 return Err(StorageError::Device("injected copy failure".into()));
             }
             self.inner.copy_block(c)
@@ -551,10 +890,8 @@ mod tests {
     #[test]
     fn fatal_copy_error_poisons_cache() {
         let g = ModelGeometry::preset("tiny").unwrap();
-        let storage = FlakyStorage {
-            inner: CpuKvStorage::new(&g, 4, 8),
-            fail_copies: true,
-        };
+        let mut storage = FlakyStorage::new(&g);
+        storage.fail_copies = true;
         let mut c = PagedKvCache::with_storage(cfg(), storage).unwrap();
         let a = c.create_sequence(0, &[1, 2]).unwrap();
         let w = c.storage().token_width();
@@ -575,6 +912,93 @@ mod tests {
             Err(CacheError::Poisoned(_))
         ));
         c.manager().check_invariants().unwrap(); // metadata itself stays consistent
+    }
+
+    /// Regression (audit L2): a *non-fatal* copy error after the manager re-pointed the block
+    /// table used to leave the cache unpoisoned, with the fork's tail on an uncopied block.
+    #[test]
+    fn non_fatal_copy_error_after_metadata_change_still_poisons() {
+        let g = ModelGeometry::preset("tiny").unwrap();
+        let mut storage = FlakyStorage::new(&g);
+        storage.fail_copies = true;
+        storage.copy_error_non_fatal = true;
+        let mut c = PagedKvCache::with_storage(cfg(), storage).unwrap();
+        let a = c.create_sequence(0, &[1, 2]).unwrap();
+        let w = c.storage().token_width();
+        c.write_range(a.seq, 0, 0, &vec![1.0; 2 * w], &vec![2.0; 2 * w])
+            .unwrap();
+        c.mark_computed(a.seq, 2).unwrap();
+        let b = c.fork(a.seq).unwrap();
+        let r = c.append_tokens(b, &[3]);
+        assert!(matches!(
+            r,
+            Err(CacheError::Storage(StorageError::OutOfRange { .. }))
+        ));
+        assert!(
+            c.poison().is_some(),
+            "copy failure after metadata change must poison"
+        );
+        let (mut k, mut v) = (vec![0.0; w], vec![0.0; w]);
+        assert!(matches!(
+            c.read_into(b, 0, 0, &mut k, &mut v),
+            Err(CacheError::Poisoned(_))
+        ));
+        c.manager().check_invariants().unwrap();
+    }
+
+    /// A fatal error on a read path (`&self`) poisons the cache too.
+    #[test]
+    fn fatal_read_error_poisons_cache() {
+        let g = ModelGeometry::preset("tiny").unwrap();
+        let mut c = PagedKvCache::with_storage(cfg(), FlakyStorage::new(&g)).unwrap();
+        let a = c.create_sequence(0, &[1, 2, 3, 4, 5]).unwrap();
+        let w = c.storage().token_width();
+        c.write_range(a.seq, 0, 0, &vec![1.0; 5 * w], &vec![2.0; 5 * w])
+            .unwrap();
+        let (mut k, mut v) = (vec![0.0; 5 * w], vec![0.0; 5 * w]);
+        c.read_range_into(a.seq, 0, 0, &mut k, &mut v).unwrap();
+        assert!(c.poison().is_none());
+        // The same calls against storage whose reads fail with a device error.
+        let mut s2 = FlakyStorage::new(&g);
+        s2.fail_reads = true;
+        let mut c2 = PagedKvCache::with_storage(cfg(), s2).unwrap();
+        let a2 = c2.create_sequence(0, &[1, 2]).unwrap();
+        let (mut k1, mut v1) = (vec![0.0; w], vec![0.0; w]);
+        assert!(matches!(
+            c2.read_into(a2.seq, 0, 0, &mut k1, &mut v1),
+            Err(CacheError::Storage(StorageError::Device(_)))
+        ));
+        assert!(c2.poison().is_some(), "fatal read error must poison");
+        assert!(matches!(
+            c2.read_range_into(a2.seq, 0, 0, &mut k1, &mut v1),
+            Err(CacheError::Poisoned(_))
+        ));
+        assert!(matches!(
+            c2.create_sequence(0, &[7]),
+            Err(CacheError::Poisoned(_))
+        ));
+    }
+
+    /// Regression: `start + n` used to be computed unchecked. In release builds
+    /// `read_range_into(seq, usize::MAX, ..)` wrapped around, skipped its loop and returned
+    /// `Ok(())` with the caller's buffers untouched; debug builds panicked.
+    #[test]
+    fn huge_start_positions_are_errors_not_overflow() {
+        let g = ModelGeometry::preset("tiny").unwrap();
+        let mut c = PagedKvCache::new_cpu(&g, cfg());
+        let a = c.create_sequence(0, &[1, 2]).unwrap();
+        let w = c.storage().token_width();
+        let (k, v) = (vec![0.0; 2 * w], vec![0.0; 2 * w]);
+        assert!(matches!(
+            c.write_range(a.seq, usize::MAX, 0, &k, &v),
+            Err(CacheError::PositionOutOfRange { .. })
+        ));
+        let (mut ko, mut vo) = (vec![0.0; 2 * w], vec![0.0; 2 * w]);
+        assert!(matches!(
+            c.read_range_into(a.seq, usize::MAX, 0, &mut ko, &mut vo),
+            Err(CacheError::PositionOutOfRange { .. })
+        ));
+        assert!(c.poison().is_none());
     }
 
     #[test]

@@ -10,8 +10,11 @@
 //! * [`geometry`]: per-token and per-block memory sizes for MHA, GQA and MQA models.
 //! * [`BlockPool`]: block ownership, the free/LRU queue and the prefix index.
 //! * [`CacheManager`]: sequence lifecycle (create, append, mark computed, fork, release).
-//! * [`storage`]: tensor storage behind a trait: a CPU reference backend and, with feature
-//!   `cuda`, a CUDA device backend (`CudaKvStorage`).
+//! * [`storage`]: tensor storage behind a trait: a CPU reference backend (`f32`, `f16`, `bf16`),
+//!   an int8 quantized CPU backend with a full-precision residual, and, with feature `cuda`, a
+//!   CUDA device backend (`CudaKvStorage`, `f32`).
+//! * [`attention`]: CPU reference paged attention (causal prefill/decode, GQA/MQA, sliding
+//!   window) that reads K/V through the block table.
 //! * [`baseline`]: a contiguous reservation allocator used as the comparison baseline.
 //!
 //! ```
@@ -30,27 +33,41 @@
 //! m.check_invariants().unwrap();
 //! ```
 
+#![warn(missing_docs)]
+
 // Compile and run the README's Rust examples as doctests (never part of a normal build).
 #[cfg(doctest)]
 #[doc = include_str!("../../../README.md")]
 struct ReadmeDoctests;
 
+pub mod attention;
 pub mod baseline;
 mod error;
 pub mod geometry;
 mod hash;
+pub mod identity;
 mod manager;
+pub mod offload;
 mod pool;
 mod shared;
 mod stats;
 pub mod storage;
 
+pub use attention::{AttentionParams, AttentionStats};
+/// The exact `cudarc` (=0.19.10) the CUDA backend is built on, for callers that need its device
+/// buffer types (`CudaSlice`, `CudaView`) without adding a second, possibly different, version.
+#[cfg(feature = "cuda-api")]
+pub use cudarc;
 pub use error::CacheError;
 pub use geometry::{DType, ModelGeometry};
-pub use manager::{Admission, BlockCopy, CacheConfig, CacheManager, SeqId};
+pub use manager::{Admission, BlockCopy, CacheConfig, CacheManager, EvictedBlock, SeqId};
 pub use pool::{BlockId, BlockPool};
 pub use shared::SharedCacheManager;
 pub use stats::{CacheStats, Counters};
-#[cfg(feature = "cuda")]
+#[cfg(feature = "cuda-api")]
 pub use storage::cuda::{CudaDeviceInfo, CudaKvStorage};
-pub use storage::{BlockLayout, CpuKvStorage, KvStorage, PagedKvCache, Residency, StorageError};
+pub use storage::quant::{QuantStats, QuantizedKvStorage};
+pub use storage::{
+    BlockLayout, CpuKvStorage, KvRun, KvStorage, PagedKvCache, Residency, SlotsRef, StorageError,
+    StorageFormat,
+};

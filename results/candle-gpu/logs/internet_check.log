@@ -1,0 +1,4 @@
+$ curl -sSfI https://github.com -o /dev/null && curl -sSfI https://static.crates.io -o /dev/null && echo NET_OK
+curl: (22) The requested URL returned error: 404
+
+[exit 22]

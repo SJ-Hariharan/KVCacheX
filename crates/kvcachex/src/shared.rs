@@ -12,11 +12,13 @@ use crate::manager::{Admission, CacheConfig, CacheManager, SeqId};
 use crate::stats::CacheStats;
 
 #[derive(Debug, Clone)]
+/// Cloneable thread-safe handle that serializes operations on one cache manager.
 pub struct SharedCacheManager {
     inner: Arc<Mutex<CacheManager>>,
 }
 
 impl SharedCacheManager {
+    /// Creates an empty shared manager with the supplied block configuration.
     pub fn new(cfg: CacheConfig) -> Self {
         SharedCacheManager {
             inner: Arc::new(Mutex::new(CacheManager::new(cfg))),
@@ -30,21 +32,27 @@ impl SharedCacheManager {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Admits a prompt in a namespace, returning any reusable leading tokens.
     pub fn create_sequence(&self, namespace: u64, prompt: &[u32]) -> Result<Admission, CacheError> {
         self.lock().create_sequence(namespace, prompt)
     }
+    /// Appends token ids and returns the resulting sequence length.
     pub fn append_tokens(&self, seq: SeqId, tokens: &[u32]) -> Result<usize, CacheError> {
         self.lock().append_tokens(seq, tokens).map(|c| c.len())
     }
+    /// Records how many leading sequence tokens have had K/V computed.
     pub fn mark_computed(&self, seq: SeqId, computed: usize) -> Result<(), CacheError> {
         self.lock().mark_computed(seq, computed)
     }
+    /// Creates a sequence sharing the fully computed blocks of `seq`.
     pub fn fork(&self, seq: SeqId) -> Result<SeqId, CacheError> {
         self.lock().fork(seq)
     }
+    /// Releases a sequence and its block references.
     pub fn release(&self, seq: SeqId) -> Result<(), CacheError> {
         self.lock().release(seq)
     }
+    /// Returns a point-in-time statistics snapshot.
     pub fn stats(&self) -> CacheStats {
         self.lock().stats()
     }

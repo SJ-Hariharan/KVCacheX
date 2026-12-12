@@ -1,0 +1,25 @@
+$ (cd integrations/candle && cargo run --locked --release --features cuda --bin kvx-candle -- bench --device cuda --attention gather --workload unique --concurrency 4 --warmup 1 --reps 5 --json /kaggle/working/s18/kvx/tesla-t4-20261211T165252Z-9baf8767c4cf/bench/e2e_gather_unique_c4.json)
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.10s
+     Running `target/release/kvx-candle bench --device cuda --attention gather --workload unique --concurrency 4 --warmup 1 --reps 5 --json /kaggle/working/s18/kvx/tesla-t4-20261211T165252Z-9baf8767c4cf/bench/e2e_gather_unique_c4.json`
+bench: unique, 16 requests (prompt 98..101 tokens), gen 48, concurrency 4, 1 warmup + 5 reps per arm, interleaved; KVCacheX 50 blocks x 16 tokens, gather attention
+  rep 1 kvcachex         wall  2574.2 ms  TTFT p50 1302.24 ms  ITL p50 13.022 ms
+  rep 1 kvcachex-prefix  wall  2630.7 ms  TTFT p50 1317.85 ms  ITL p50 13.135 ms
+  rep 1 candle-native    wall  2366.4 ms  TTFT p50 1195.28 ms  ITL p50 11.954 ms
+  rep 2 kvcachex-prefix  wall  2565.7 ms  TTFT p50 1290.99 ms  ITL p50 12.983 ms
+  rep 2 candle-native    wall  2355.2 ms  TTFT p50 1183.80 ms  ITL p50 11.907 ms
+  rep 2 kvcachex         wall  2587.8 ms  TTFT p50 1280.28 ms  ITL p50 12.945 ms
+  rep 3 candle-native    wall  2331.6 ms  TTFT p50 1174.69 ms  ITL p50 11.799 ms
+  rep 3 kvcachex         wall  2581.9 ms  TTFT p50 1286.84 ms  ITL p50 13.053 ms
+  rep 3 kvcachex-prefix  wall  2553.0 ms  TTFT p50 1286.67 ms  ITL p50 12.932 ms
+  rep 4 kvcachex         wall  2597.0 ms  TTFT p50 1281.72 ms  ITL p50 12.954 ms
+  rep 4 kvcachex-prefix  wall  2575.3 ms  TTFT p50 1300.98 ms  ITL p50 13.035 ms
+  rep 4 candle-native    wall  2375.7 ms  TTFT p50 1179.81 ms  ITL p50 12.009 ms
+  rep 5 kvcachex-prefix  wall  2613.5 ms  TTFT p50 1307.00 ms  ITL p50 13.191 ms
+  rep 5 candle-native    wall  2611.4 ms  TTFT p50 1310.39 ms  ITL p50 13.093 ms
+  rep 5 kvcachex         wall  2606.6 ms  TTFT p50 1317.79 ms  ITL p50 13.132 ms
+
+median over 5 reps:
+  candle-native      324.5 tok/s  TTFT(queue-incl) p50 1183.80 p95 1792.42 ms  prefill p50   6.31 ms  ITL p50 11.954 p99 16.549 ms  prompt computed/cached 1586/0  KV peak 7.71 MiB (alloc 7.71)  Rust heap peak +12.8 MiB  same-as-native true
+  kvcachex           296.8 tok/s  TTFT(queue-incl) p50 1286.84 p95 1968.91 ms  prefill p50   6.95 ms  ITL p50 13.022 p99 17.848 ms  prompt computed/cached 1586/0  KV peak 8.44 MiB (alloc 10.55)  Rust heap peak +12.8 MiB  same-as-native true
+  kvcachex-prefix    298.2 tok/s  TTFT(queue-incl) p50 1300.98 p95 1954.60 ms  prefill p50   7.01 ms  ITL p50 13.035 p99 16.945 ms  prompt computed/cached 1586/0  KV peak 8.44 MiB (alloc 10.55)  Rust heap peak +12.8 MiB  same-as-native true
+wrote /kaggle/working/s18/kvx/tesla-t4-20261211T165252Z-9baf8767c4cf/bench/e2e_gather_unique_c4.json

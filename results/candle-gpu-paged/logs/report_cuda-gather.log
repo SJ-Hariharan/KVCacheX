@@ -1,0 +1,4 @@
+$ python3 scripts/candle_report.py /kaggle/working/kvx_out/results/cuda-gather
+wrote /kaggle/working/kvx_out/results/cuda-gather/REPORT.md
+
+[exit 0]

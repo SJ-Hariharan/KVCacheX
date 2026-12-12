@@ -1,0 +1,28 @@
+$ git status --short | head -30
+ M README.md
+ M RELEASE_NOTES.md
+ M crates/kvcachex/Cargo.toml
+ M crates/kvcachex/src/lib.rs
+ M crates/kvcachex/src/storage/cuda.rs
+ M crates/kvcachex/src/storage/mod.rs
+ M crates/kvcachex/tests/gpu.rs
+ M docs/adr/0006-candle-reference-integration.md
+ M integrations/candle/Cargo.lock
+ M integrations/candle/Cargo.toml
+ M integrations/candle/README.md
+ A integrations/candle/paged-attention/Cargo.toml
+ A integrations/candle/paged-attention/src/kernel.cu
+ A integrations/candle/paged-attention/src/lib.rs
+ M integrations/candle/src/bin/kvx-candle.rs
+ A integrations/candle/src/cuda.rs
+ M integrations/candle/src/engine.rs
+ M integrations/candle/src/lib.rs
+ M integrations/candle/src/model.rs
+ M integrations/candle/src/weights.rs
+ A integrations/candle/tests/gpu.rs
+ M progress.md
+ M results/candle/REPORT.md
+ M scripts/candle_report.py
+ A scripts/make_kaggle_notebook.py
+
+[exit 0]

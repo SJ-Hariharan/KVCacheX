@@ -1,0 +1,4 @@
+$ (cd /tmp/w/kvcachex && ./scripts/fetch_tiny_models.sh)
+ok       stories15M.bin (already present)
+ok       tokenizer.bin (already present)
+models in integrations/candle/models

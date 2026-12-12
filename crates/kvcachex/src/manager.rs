@@ -35,6 +35,7 @@ use crate::stats::{CacheStats, Counters};
 pub struct SeqId(u64);
 
 impl SeqId {
+    /// Returns the opaque integer representation of this handle.
     pub const fn raw(self) -> u64 {
         self.0
     }
@@ -56,22 +57,44 @@ impl fmt::Display for SeqId {
 pub struct CacheConfig {
     /// Token slots per block.
     pub block_size: u32,
+    /// Number of physical blocks in the manager.
     pub num_blocks: u32,
+    /// Whether full computed prompt blocks are indexed for reuse.
     pub enable_prefix_caching: bool,
 }
 
 /// A block copy the storage layer must perform before the next write (copy-on-write).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BlockCopy {
+    /// Source physical block.
     pub src: BlockId,
+    /// Destination physical block.
     pub dst: BlockId,
     /// Number of leading token slots to copy.
     pub slots: u32,
 }
 
+/// Content of a cached block that allocation evicted, reported (when
+/// [`CacheManager::set_record_evictions`] is on) so an offload tier can copy it out before the
+/// block is overwritten.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvictedBlock {
+    /// The block that held the content (its storage still holds it until the new owner writes).
+    pub block: BlockId,
+    /// Namespace used to index the evicted prefix.
+    pub namespace: u64,
+    /// Content id of the preceding block in the prefix chain.
+    pub parent_cid: u64,
+    /// Content id assigned to this block.
+    pub cid: u64,
+    /// Token ids recorded for exact prefix matching.
+    pub tokens: Vec<u32>,
+}
+
 /// Result of admitting a new sequence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Admission {
+    /// Handle for the admitted sequence.
     pub seq: SeqId,
     /// Leading prompt tokens whose KV is already present (prefix-cache hits).
     /// The engine needs to compute only positions `cached_tokens..prompt_len`. If the
@@ -103,9 +126,12 @@ pub struct CacheManager {
     next_seq: u64,
     peak_used: u32,
     counters: Counters,
+    record_evictions: bool,
+    evicted: Vec<EvictedBlock>,
 }
 
 impl CacheManager {
+    /// Creates an empty manager with the given block size and capacity.
     pub fn new(cfg: CacheConfig) -> Self {
         CacheManager {
             cfg,
@@ -114,21 +140,28 @@ impl CacheManager {
             next_seq: 1,
             peak_used: 0,
             counters: Counters::default(),
+            record_evictions: false,
+            evicted: Vec::new(),
         }
     }
 
+    /// Returns this manager's immutable configuration.
     pub fn config(&self) -> CacheConfig {
         self.cfg
     }
+    /// Returns read-only access to physical block metadata.
     pub fn pool(&self) -> &BlockPool {
         &self.pool
     }
+    /// Number of currently unreferenced blocks, including cached blocks.
     pub fn num_free_blocks(&self) -> u32 {
         self.pool.num_free()
     }
+    /// Returns accumulated operation counters.
     pub fn counters(&self) -> &Counters {
         &self.counters
     }
+    /// Number of live sequences.
     pub fn num_sequences(&self) -> usize {
         self.seqs.len()
     }
@@ -154,7 +187,75 @@ impl CacheManager {
         if fresh.evicted {
             self.counters.evictions += 1;
         }
+        if let (true, Some((namespace, parent_cid, cid))) = (self.record_evictions, fresh.evicted_tag) {
+            self.evicted.push(EvictedBlock {
+                block: fresh.id,
+                namespace,
+                parent_cid,
+                cid,
+                tokens: self.pool.stale_tokens(fresh.id.index()).to_vec(),
+            });
+        }
         fresh.id
+    }
+
+    /// Records evicted content for [`Self::take_evictions`] (off by default).
+    pub fn set_record_evictions(&mut self, on: bool) {
+        self.record_evictions = on;
+        if !on {
+            self.evicted.clear();
+        }
+    }
+
+    /// Evictions since the last call. The storage of each listed block still holds the evicted
+    /// content until the block's new owner writes to it, so drain this **right after** the call
+    /// that allocated and before any write or copy-on-write copy.
+    pub fn take_evictions(&mut self) -> Vec<EvictedBlock> {
+        std::mem::take(&mut self.evicted)
+    }
+
+    /// Content id of the last published block of `seq` (the parent for its next full block),
+    /// and how many leading blocks are published.
+    pub fn prefix_chain(&self, seq: SeqId) -> Result<(u64, usize), CacheError> {
+        let s = self.seq(seq)?;
+        Ok((s.last_cid, s.published_blocks))
+    }
+
+    /// Marks the next `cids.len()` full blocks of `seq` as computed and publishes them with the
+    /// given content ids. For restoring blocks whose K/V the caller has just written from an
+    /// offload tier entry with that cid, whose parent is the sequence's current chain end.
+    ///
+    /// Requires `computed == published_blocks * block_size` (nothing computed past the chain)
+    /// and the blocks to be full prompt blocks. On `Err` nothing changed.
+    pub fn publish_restored(&mut self, seq: SeqId, cids: &[u64]) -> Result<(), CacheError> {
+        let bs = self.bs();
+        let s = self.seq(seq)?;
+        let first = s.published_blocks;
+        let end = (first + cids.len()) * bs;
+        if !self.cfg.enable_prefix_caching || s.computed != first * bs || end > s.tokens.len() {
+            return Err(CacheError::InvalidComputed {
+                seq,
+                requested: end,
+                computed: s.computed,
+                len: s.tokens.len(),
+            });
+        }
+        let s = self.seqs.get_mut(&seq.0).expect("checked");
+        for (i, &cid) in cids.iter().enumerate() {
+            let b = first + i;
+            let idx = s.blocks[b].index();
+            debug_assert_eq!(self.pool.ref_count(idx), 1, "restore target must be exclusive");
+            let toks = &s.tokens[b * bs..(b + 1) * bs];
+            s.last_cid = self
+                .pool
+                .register_with_cid(idx, s.namespace, s.last_cid, toks, cid);
+            if self.pool.is_cached(idx) {
+                self.counters.blocks_registered += 1;
+            }
+            s.published_blocks += 1;
+        }
+        s.computed = end;
+        Ok(())
     }
 
     /// Number of blocks a prompt of `prompt` tokens would take from the free queue right now,
@@ -367,15 +468,19 @@ impl CacheManager {
         Ok(())
     }
 
+    /// Returns the physical blocks mapping sequence token ranges to storage.
     pub fn block_table(&self, seq: SeqId) -> Result<&[BlockId], CacheError> {
         Ok(&self.seq(seq)?.blocks)
     }
+    /// Returns the sequence length in tokens.
     pub fn len(&self, seq: SeqId) -> Result<usize, CacheError> {
         Ok(self.seq(seq)?.tokens.len())
     }
+    /// Returns the leading token count whose K/V has been computed.
     pub fn computed(&self, seq: SeqId) -> Result<usize, CacheError> {
         Ok(self.seq(seq)?.computed)
     }
+    /// Returns the sequence's token ids in position order.
     pub fn tokens(&self, seq: SeqId) -> Result<&[u32], CacheError> {
         Ok(&self.seq(seq)?.tokens)
     }
@@ -409,6 +514,7 @@ impl CacheManager {
         self.pool.clear_cached_free()
     }
 
+    /// Builds a point-in-time cache statistics snapshot.
     pub fn stats(&self) -> CacheStats {
         let mut logical_tokens = 0u64;
         let mut logical_blocks = 0u64;

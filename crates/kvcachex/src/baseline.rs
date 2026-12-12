@@ -12,7 +12,9 @@ use std::collections::BTreeMap;
 /// A reserved contiguous region `[start, start + len)` in token slots.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Extent {
+    /// First token slot in the reserved region.
     pub start: u64,
+    /// Number of token slots reserved.
     pub len: u64,
 }
 
@@ -24,10 +26,12 @@ pub struct ContiguousAllocator {
     free: BTreeMap<u64, u64>,
     reserved: u64,
     peak_reserved: u64,
+    /// Failed nonzero reservations that found no fitting free extent.
     pub failures: u64,
 }
 
 impl ContiguousAllocator {
+    /// Creates an allocator with `capacity_tokens` free token slots.
     pub fn new(capacity_tokens: u64) -> Self {
         let mut free = BTreeMap::new();
         if capacity_tokens > 0 {
@@ -42,18 +46,23 @@ impl ContiguousAllocator {
         }
     }
 
+    /// Total addressable token slots.
     pub fn capacity(&self) -> u64 {
         self.capacity
     }
+    /// Number of currently reserved token slots.
     pub fn reserved(&self) -> u64 {
         self.reserved
     }
+    /// Maximum simultaneously reserved token slots observed.
     pub fn peak_reserved(&self) -> u64 {
         self.peak_reserved
     }
+    /// Total currently free token slots across all extents.
     pub fn free_total(&self) -> u64 {
         self.capacity - self.reserved
     }
+    /// Size of the largest free contiguous extent, in token slots.
     pub fn largest_free(&self) -> u64 {
         self.free.values().copied().max().unwrap_or(0)
     }
@@ -67,6 +76,7 @@ impl ContiguousAllocator {
         }
     }
 
+    /// Reserves the first fitting extent; returns `None` and increments `failures` if none fits.
     pub fn reserve(&mut self, len: u64) -> Option<Extent> {
         assert!(len > 0, "zero-length reservation");
         let (&start, &flen) = match self.free.iter().find(|(_, &l)| l >= len) {
@@ -109,6 +119,7 @@ impl ContiguousAllocator {
         self.reserved -= e.len;
     }
 
+    /// Checks free extent ordering, coalescing, bounds and total accounting.
     pub fn check_invariants(&self) -> Result<(), String> {
         let mut prev_end: Option<u64> = None;
         let mut total = 0;
