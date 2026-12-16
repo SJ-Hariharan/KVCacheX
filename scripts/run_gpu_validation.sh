@@ -155,6 +155,10 @@ if [ "$mode" = "full" ]; then
   # B. Attention kernel: paged (scattered / sequential) vs the same kernel on a contiguous layout (CUDA events).
   step bench-attention bench "$CANDLE" cargo run --locked --release -p kvx-paged-attention --features standalone \
     --bin kvx-attn-bench -- --device "$device" --rounds 7 --json "$RUN/bench/attention.json"
+  # B2. KV formats (kernel time only): split-K decode over f32/f16/int8 pools at 4K-64K and a
+  # 512-row prefill chunk through split-K vs the paged flash kernel, Llama-3.x attention shapes.
+  step bench-formats bench "$CANDLE" cargo run --locked --release -p kvx-paged-attention --features standalone \
+    --bin kvx-format-bench -- --device "$device" --rounds 5 --json "$RUN/bench/formats.json"
   # C. End-to-end Candle integration (stories15M, f32): native CUDA vs KVCacheX CUDA, paged and gather.
   if [ "$skip_model" -eq 1 ]; then
     not_run bench-e2e bench "--skip-model"

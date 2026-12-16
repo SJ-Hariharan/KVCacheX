@@ -5,8 +5,19 @@ Short form. Details, evidence and migration notes are in [RELEASE_NOTES.md](RELE
 ## Unreleased
 
 ### Added
-- CUDA storage can allocate F16 and int8 payload buffers and transfer host slots through the existing
-  half and int8 codecs. Fused split-K reads, device-side int8 writes, and GPU validation are pending.
+- CUDA storage can allocate f16 and int8 payload buffers (`CudaKvFormat`). Host slots go through the
+  existing half and int8 codecs. Typed views: `device_pool`, `device_pool_mut`.
+- Split-K attention over f16 and int8 pools (`KvPool`, `PagedAttention::forward_pool`). K/V are
+  dequantized in registers as they load. The f32 kernel is unchanged.
+- Device write kernels `PagedAttention::write_kv`: f16 uses round-to-nearest-even; int8 uses the
+  int8-absmax-token-head rule of the host codec. `PagedKvCache::device_write_target` does the
+  copy-on-write and returns the block table.
+- Paged flash prefill, opt-in via `PagedAttention::set_flash_prefill`: tensor cores (sm_75+, head_dim
+  64/128) over K/V tiles read through the block table. Tiles are converted to f16 as they load, from
+  any of the three formats, so results carry f16 rounding (about 2e-3 × max|V|).
+- `kvx-format-bench` (kernel time only) and a `bench-formats` step in `run_gpu_validation.sh --full`.
+- Evidence so far is CPU emulation of the kernel sources (`emu/emu_formats.cpp`, `emu/emu_flash.cpp`).
+  The new GPU tests in `tests/kernel_gpu.rs` are written but **not yet run on a GPU**.
 
 ## 0.2.0 (release candidate, 2026-12-09; not yet tagged)
 

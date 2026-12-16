@@ -49,7 +49,8 @@ jobs:
         shell: bash
         run: |
           # Both kernels are compiled at run time by NVRTC; nvcc's front end checks the same sources here:
-          # kernel.cu (reference) and kernel_splitk.cu (split-K + combine).
+          # kernel.cu (reference), kernel_splitk.cu (split-K f32/f16/int8, combine, write kernels) and
+          # kernel_flash.cu (paged flash prefill).
           src=integrations/candle/paged-attention/src
           for arch in compute_60 compute_75 compute_80 compute_90; do
             nvcc --ptx -arch="$arch" -o "/tmp/kvx_${arch}.ptx" "$src/kernel.cu"
@@ -57,6 +58,14 @@ jobs:
             nvcc --ptx -arch="$arch" -o "/tmp/kvx_sk_${arch}.ptx" "$src/kernel_splitk.cu"
             grep -q "kvx_paged_attention_splitk_f32" "/tmp/kvx_sk_${arch}.ptx"
             grep -q "kvx_splitk_combine_f32" "/tmp/kvx_sk_${arch}.ptx"
+            for f in kvx_paged_attention_splitk_f16 kvx_paged_attention_splitk_i8 kvx_write_kv_f16 kvx_write_kv_i8; do
+              grep -q "$f" "/tmp/kvx_sk_${arch}.ptx"
+            done
+            # Paged flash prefill (its own NVRTC module; mma.sync on sm_75+, a trap below).
+            nvcc --ptx -arch="$arch" -o "/tmp/kvx_fl_${arch}.ptx" "$src/kernel_flash.cu"
+            for f in f32_d64 f32_d128 f16_d64 f16_d128 i8_d64 i8_d128; do
+              grep -q "kvx_flash_prefill_$f" "/tmp/kvx_fl_${arch}.ptx"
+            done
             echo "ok $arch"
           done
       - name: KVCacheX core with the CUDA backend (clippy, all targets)

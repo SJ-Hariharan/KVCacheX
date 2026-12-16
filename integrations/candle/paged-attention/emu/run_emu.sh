@@ -10,3 +10,7 @@ ${CXX:-clang++} -std=c++20 -O2 -pthread -Wall -Wno-unknown-pragmas -o "$out" "$h
 out2=${TMPDIR:-/tmp}/kvx_emu_formats
 ${CXX:-clang++} -std=c++20 -O2 -pthread -Wall -Wno-unknown-pragmas -o "$out2" "$here/emu_formats.cpp"
 "$out2"
+# Paged flash prefill (kernel_flash.cu) over f32 / f16 / int8 pools.
+out3=${TMPDIR:-/tmp}/kvx_emu_flash
+${CXX:-clang++} -std=c++20 -O2 -pthread -Wall -Wno-unknown-pragmas -o "$out3" "$here/emu_flash.cpp"
+"$out3"

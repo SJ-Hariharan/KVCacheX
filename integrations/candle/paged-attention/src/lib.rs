@@ -36,6 +36,13 @@ const SPLITK_NAME: &str = "kvx_paged_attention_splitk_f32";
 const SPLITK_F16_NAME: &str = "kvx_paged_attention_splitk_f16";
 const SPLITK_I8_NAME: &str = "kvx_paged_attention_splitk_i8";
 const COMBINE_NAME: &str = "kvx_splitk_combine_f32";
+/// CUDA source of the paged flash prefill ([`PagedAttention::set_flash_prefill`]).
+pub const FLASH_SRC: &str = include_str!("kernel_flash.cu");
+/// Head dims the flash prefill is compiled for.
+pub const FLASH_HEAD_DIMS: [usize; 2] = [64, 128];
+/// Query rows per flash block (`KVX_FL_BQ`) and threads per block (`KVX_FL_THREADS`).
+const FLASH_BQ: usize = 64;
+const FLASH_THREADS: u32 = 128;
 const WRITE_F16_NAME: &str = "kvx_write_kv_f16";
 const WRITE_I8_NAME: &str = "kvx_write_kv_i8";
 /// Must equal `KVX_WR_THREADS` in `kernel_splitk.cu`.
@@ -343,6 +350,11 @@ pub struct PagedAttention {
     part_acc: Option<CudaSlice<f32>>,
     last_plan: Option<SplitPlan>,
     arch: String,
+    /// Compute capability of the stream's device.
+    cc: (i32, i32),
+    /// Flash prefill kernels `[f32, f16, int8][d64, d128]` when enabled.
+    flash: Option<[[CudaFunction; 2]; 3]>,
+    flash_calls: usize,
     table: Option<CudaSlice<u32>>,
     /// Host copy of what `table` currently holds (its first `uploaded.len()` entries).
     uploaded: Vec<u32>,
@@ -410,10 +422,55 @@ impl PagedAttention {
             part_acc: None,
             last_plan: None,
             arch,
+            cc: (major, minor),
+            flash: None,
+            flash_calls: 0,
             table: None,
             uploaded: Vec::new(),
             uploads: 0,
         })
+    }
+
+    /// Turns the paged flash prefill on or off (default off). When on, a call with more than one
+    /// query row and head_dim 64 or 128 runs `kernel_flash.cu` instead of this object's algorithm:
+    /// tensor cores over K/V tiles read through the block table and converted to f16 as they load
+    /// (f32 pools are rounded to f16, int8 pools dequantized), so its results carry f16 rounding
+    /// (about 2e-3 x max|V|) where the split-K kernels keep f32 arithmetic. Single-row calls
+    /// (decode) are unaffected. Needs compute capability 7.5+; the module is compiled here.
+    pub fn set_flash_prefill(&mut self, on: bool) -> Result<(), Error> {
+        if !on {
+            self.flash = None;
+            return Ok(());
+        }
+        if self.flash.is_some() {
+            return Ok(());
+        }
+        if self.cc < (7, 5) {
+            return Err(invalid(format!(
+                "flash prefill needs compute capability 7.5+ (mma.sync), device has {}.{}",
+                self.cc.0, self.cc.1
+            )));
+        }
+        let ctx = self.stream.context().clone();
+        let (ptx, _) = ptx_for_device(FLASH_SRC, self.cc.0, self.cc.1)?;
+        let m = ctx.load_module(ptx)?;
+        let f = |n: &str| m.load_function(n);
+        self.flash = Some([
+            [f("kvx_flash_prefill_f32_d64")?, f("kvx_flash_prefill_f32_d128")?],
+            [f("kvx_flash_prefill_f16_d64")?, f("kvx_flash_prefill_f16_d128")?],
+            [f("kvx_flash_prefill_i8_d64")?, f("kvx_flash_prefill_i8_d128")?],
+        ]);
+        Ok(())
+    }
+
+    /// Whether the flash prefill is on.
+    pub fn flash_prefill(&self) -> bool {
+        self.flash.is_some()
+    }
+
+    /// Number of calls served by the flash prefill so far.
+    pub fn flash_calls(&self) -> usize {
+        self.flash_calls
     }
 
     /// The NVRTC virtual architecture the kernel was compiled for (for example `compute_75`).
@@ -591,6 +648,58 @@ impl PagedAttention {
             .as_ref()
             .ok_or_else(|| invalid("block table buffer missing"))?;
 
+        if let Some(funcs) = self.flash.as_ref() {
+            if n > 1 && FLASH_HEAD_DIMS.contains(&layout.head_dim) {
+                if query.n_heads > 65_535 {
+                    return Err(invalid("flash prefill: n_heads exceeds the grid's y limit"));
+                }
+                let fmt = match pool {
+                    KvPool::F32(_) => 0,
+                    KvPool::F16(_) => 1,
+                    KvPool::Int8 { .. } => 2,
+                };
+                let func = &funcs[fmt][usize::from(layout.head_dim == 128)];
+                let n32 = as_u32(n, "n")?;
+                let scale_log2 = scale * std::f32::consts::LOG2_E;
+                let cfg = LaunchConfig {
+                    grid_dim: (as_u32(n.div_ceil(FLASH_BQ), "query tiles")?, n_heads, 1),
+                    block_dim: (FLASH_THREADS, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                let mut launch = self.stream.launch_builder(func);
+                launch.arg(q);
+                match &pool {
+                    KvPool::F32(p) => launch.arg(*p).arg(*p),
+                    KvPool::F16(p) => launch.arg(*p).arg(*p),
+                    KvPool::Int8 { q: payload, scales } => launch.arg(*payload).arg(*scales),
+                };
+                launch
+                    .arg(dev_table)
+                    .arg(&mut *out)
+                    .arg(&n_heads)
+                    .arg(&kv_heads)
+                    .arg(&n32)
+                    .arg(&index_pos)
+                    .arg(&block_size)
+                    .arg(&block_elems)
+                    .arg(&plane)
+                    .arg(&layer)
+                    .arg(&scale_log2);
+                // SAFETY: arguments match `kvx_flash_prefill_{f32,f16,i8}_d{64,128}` in
+                // kernel_flash.cu (pool as void*, then the scale pointer, which only the int8 entry
+                // reads; f32/f16 pass the payload again as a never-read placeholder). The validation
+                // above bounds every address the kernel forms: it reads q / writes out rows < n of
+                // n_heads * head_dim (lengths checked), table entries for positions < index_pos + n
+                // (uploaded, each < num_blocks), pool elements inside those blocks for layer < layers
+                // and kv heads < kv_heads (pool length = layout total, checked), and for int8 the scale
+                // at element index / head_dim (scale count = total / head_dim, checked). head_dim is 64
+                // or 128 (the compiled tile sizes) and the device is sm_75+ (checked when enabled).
+                #[allow(unsafe_code)]
+                let _timing_events = unsafe { launch.launch(cfg) }?;
+                self.flash_calls += 1;
+                return Ok(());
+            }
+        }
         if self.algorithm == Algorithm::SplitK {
             let plan = plan_split_k(
                 n,

@@ -607,7 +607,7 @@ fn splitk_rejects_head_dims_above_its_limit() {
 
 use kvcachex::storage::format::{f16_bits_to_f32, f32_to_f16_bits};
 use kvcachex::QuantizedKvStorage;
-use kvx_paged_attention::{KvPool, KvPoolMut};
+use kvx_paged_attention::{KvPool, KvPoolMut, FLASH_HEAD_DIMS};
 
 /// Decoded logical K and V, then the f16 payload, the int8 payload and the int8 scales (the
 /// buffers of the other format are one-element placeholders).
@@ -880,4 +880,132 @@ fn format_pools_are_rejected_by_the_reference_kernel_and_checked_for_size() {
         ),
         Err(Error::Invalid(_))
     ));
+}
+
+// ---- Paged flash prefill (kernel_flash.cu; opt-in via set_flash_prefill) ----
+
+fn h16(x: f32) -> f32 {
+    f16_bits_to_f32(f32_to_f16_bits(x))
+}
+
+/// Flash prefill vs the dense reference over the K/V values its tiles hold (the stored values
+/// decoded and rounded to f16). Bound fixed before any GPU run: 2e-3 x max|V| absolute, the bound
+/// MiniInfer's flash prefill uses (f16 rounding of Q and of the probabilities is not modelled by
+/// the reference and is covered by it), no relative term.
+fn check_flash(
+    k: &mut PagedAttention,
+    stream: &Arc<CudaStream>,
+    test: &str,
+    c: &Case,
+    fmt: Option<Fmt>,
+) -> ErrorStats {
+    let x = inputs(c);
+    let (kd, vd, f32_pool, ph, pq, ps) = match fmt {
+        None => {
+            let p = stream.clone_htod(&x.host_pool).unwrap();
+            let one_h = stream.alloc_zeros::<u16>(1).unwrap();
+            let one_q = stream.alloc_zeros::<i8>(1).unwrap();
+            let one_s = stream.alloc_zeros::<f32>(1).unwrap();
+            (x.k.clone(), x.v.clone(), Some(p), one_h, one_q, one_s)
+        }
+        Some(f) => {
+            let (kd, vd, ph, pq, ps) = build_pool(k, stream, &x, f);
+            (kd, vd, None, ph, pq, ps)
+        }
+    };
+    let (kr, vr): (Vec<f32>, Vec<f32>) = (
+        kd.iter().map(|&a| h16(a)).collect(),
+        vd.iter().map(|&a| h16(a)).collect(),
+    );
+    let scale = 1.0 / (c.head_dim as f32).sqrt();
+    let q = stream.clone_htod(&x.q).unwrap();
+    let mut out = stream.alloc_zeros::<f32>(x.q.len()).unwrap();
+    let query = Query {
+        layer: LAYER,
+        n_heads: x.shape.n_heads,
+        index_pos: x.shape.index_pos,
+        block_table: &x.table,
+        scale,
+    };
+    let pool = match (fmt, &f32_pool) {
+        (None, Some(p)) => KvPool::F32(p),
+        (Some(Fmt::F16), _) => KvPool::F16(&ph),
+        (Some(Fmt::I8), _) => KvPool::Int8 { q: &pq, scales: &ps },
+        _ => unreachable!(),
+    };
+    let before = k.flash_calls();
+    k.forward_pool(pool, &x.layout, &query, &q.as_view(), &mut out.as_view_mut())
+        .unwrap_or_else(|e| panic!("{}: {e}", c.label()));
+    assert_eq!(
+        k.flash_calls(),
+        before + 1,
+        "{}: the flash kernel did not run",
+        c.label()
+    );
+    let got = stream.clone_dtoh(&out).unwrap();
+    let want = dense_attention(&x.shape, &x.q, &kr, &vr, scale);
+    let vmax = vr.iter().fold(0f32, |m, a| m.max(a.abs())) as f64;
+    let e = compare(&got, &want, 2e-3 * vmax, 0.0);
+    record(test, &format!("{}_{fmt:?}", c.label()), x.shape.positions(), &e);
+    e
+}
+
+#[test]
+fn flash_prefill_over_f32_f16_int8_pools_matches_the_reference() {
+    let stream = gpu();
+    let mut k = splitk(&stream, None);
+    k.set_flash_prefill(true).expect("flash prefill (sm_75+)");
+    let mut cases: Vec<Case> = head_config_sweep()
+        .into_iter()
+        .chain(full_prefill_cases())
+        .filter(|c| FLASH_HEAD_DIMS.contains(&c.head_dim) && c.n > 1)
+        .collect();
+    for (i, (n_heads, kv_heads, head_dim, index_pos, n)) in [
+        (32, 8, 64, 4000, 512),
+        (24, 8, 128, 0, 1024),
+        (32, 8, 128, 2047, 129),
+        (32, 8, 128, 16_000, 64),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        cases.push(Case {
+            n_heads,
+            kv_heads,
+            head_dim,
+            block_size: 16,
+            index_pos,
+            n,
+            q_scale: 2.0,
+            seed: 1200 + i as u32,
+        });
+    }
+    assert!(cases.len() > 20, "too few flash cases selected");
+    for fmt in [None, Some(Fmt::F16), Some(Fmt::I8)] {
+        let mut failures = Vec::new();
+        let mut worst = 0f64;
+        for c in &cases {
+            let e = check_flash(&mut k, &stream, "flash_prefill", c, fmt);
+            worst = worst.max(e.max_abs);
+            if !e.ok() {
+                failures.push(format!("{}: {e:?}", c.label()));
+            }
+        }
+        println!(
+            "flash_prefill {fmt:?}: {} cases, {} failed; worst max |diff| {worst:e}",
+            cases.len(),
+            failures.len()
+        );
+        assert!(
+            failures.is_empty(),
+            "flash {fmt:?}: failing cases:\n{}",
+            failures.join("\n")
+        );
+    }
+    // Decode-sized calls keep using split-K.
+    let c = Case { n: 1, ..cases[0] };
+    let before = k.flash_calls();
+    let e = check_format(&mut k, &stream, "flash_off_for_decode", &c, Fmt::F16);
+    assert!(e.ok(), "{e:?}");
+    assert_eq!(k.flash_calls(), before, "a one-row call ran the flash kernel");
 }

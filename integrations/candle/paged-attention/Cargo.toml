@@ -33,6 +33,11 @@ gpu-tests = ["standalone"]
 name = "kvx-attn-bench"
 required-features = ["standalone"]
 
+[[bin]]
+# KV-format kernel benchmark: split-K f32/f16/int8 decode and split-K vs flash prefill.
+name = "kvx-format-bench"
+required-features = ["standalone"]
+
 [dependencies]
 cudarc = { version = "=0.19.10", default-features = false, features = ["std", "driver", "nvrtc"] }
 
