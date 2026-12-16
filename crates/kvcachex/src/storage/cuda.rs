@@ -159,6 +159,23 @@ pub enum DevicePool<'a> {
     },
 }
 
+/// Mutable typed view for kernels that write the pool in place (for example a quantizing write
+/// kernel). F32 pools are written with device copies ([`CudaKvStorage::write_slots_from_device`]).
+#[derive(Debug)]
+pub enum DevicePoolMut<'a> {
+    /// IEEE binary32 payload.
+    F32(&'a mut CudaSlice<f32>),
+    /// IEEE binary16 payload encoded as `u16` bits.
+    F16(&'a mut CudaSlice<u16>),
+    /// Int8 payload and vector scales.
+    Int8 {
+        /// Quantized payload.
+        q: &'a mut CudaSlice<i8>,
+        /// Per-vector scale payload.
+        scales: &'a mut CudaSlice<f32>,
+    },
+}
+
 /// Device representation supported by CUDA storage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CudaKvFormat {
@@ -319,6 +336,17 @@ impl CudaKvStorage {
             CudaBuffers::F32(b) => DevicePool::F32(b),
             CudaBuffers::F16(b) => DevicePool::F16(b),
             CudaBuffers::Int8 { q, scales } => DevicePool::Int8 { q, scales },
+        }
+    }
+
+    /// Typed mutable device pool, for kernels that write slots in place. Queue such writes on
+    /// [`Self::stream`]; the caller is responsible for writing only slots of blocks it owns (the
+    /// cache manager's block table for the sequence).
+    pub fn device_pool_mut(&mut self) -> DevicePoolMut<'_> {
+        match &mut self.buffers {
+            CudaBuffers::F32(b) => DevicePoolMut::F32(b),
+            CudaBuffers::F16(b) => DevicePoolMut::F16(b),
+            CudaBuffers::Int8 { q, scales } => DevicePoolMut::Int8 { q, scales },
         }
     }
 

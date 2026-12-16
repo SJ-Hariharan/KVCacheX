@@ -1,4 +1,7 @@
-// Paged attention, f32, split-K with online softmax ("split-K" algorithm). Same contract as
+// Paged attention, split-K with online softmax ("split-K" algorithm), for f32, f16 and int8 pools
+// (entry points kvx_paged_attention_splitk_{f32,f16,i8}; one templated body, dequantization in
+// registers at load time: f16 -> f32 conversion, int8 q * scale with one f32 scale per (slot, kv
+// head) vector as in KVCacheX's int8-absmax-token-head format). Same contract as
 // kernel.cu (the reference kernel, kept as the oracle): for query position i (absolute position
 // index_pos + i) and head h,
 //   out[i, h, :] = softmax_t(scale * q[i, h, :] . K[t, kvh, :]) @ V[t, kvh, :],  t = 0 ..= index_pos + i,
@@ -33,9 +36,45 @@ __device__ __forceinline__ float kvx_sk_weight(float m_part, float m_all) {
     return m_part == KVX_NEG_INF ? 0.0f : expf(m_part - m_all);
 }
 
-extern "C" __global__ void kvx_paged_attention_splitk_f32(
+// Pool element formats (template argument of the body).
+#define KVX_FMT_F32 0
+#define KVX_FMT_F16 1
+#define KVX_FMT_I8 2
+
+// IEEE binary16 bits -> f32 (exact).
+__device__ __forceinline__ float kvx_h2f(unsigned short h) {
+#if defined(KVX_EMULATION)
+    return kvx_emu_h2f(h);
+#else
+    float f;
+    asm("{ cvt.f32.f16 %0, %1; }" : "=f"(f) : "h"(h));
+    return f;
+#endif
+}
+
+// f32 -> IEEE binary16 bits, round to nearest even (overflow gives +-inf).
+__device__ __forceinline__ unsigned short kvx_f2h(float f) {
+#if defined(KVX_EMULATION)
+    return kvx_emu_f2h(f);
+#else
+    unsigned short h;
+    asm("{ cvt.rn.f16.f32 %0, %1; }" : "=h"(h) : "f"(f));
+    return h;
+#endif
+}
+
+template <int FMT>
+__device__ __forceinline__ float kvx_ld(const void* __restrict__ p, unsigned long long i) {
+    if (FMT == KVX_FMT_F32) return static_cast<const float*>(p)[i];
+    if (FMT == KVX_FMT_F16) return kvx_h2f(static_cast<const unsigned short*>(p)[i]);
+    return (float)static_cast<const signed char*>(p)[i];
+}
+
+template <int FMT>
+__device__ __forceinline__ void kvx_splitk_body(
     const float* __restrict__ q,                 // [n, n_heads, head_dim]
-    const float* __restrict__ pool,              // the whole KVCacheX pool
+    const void* __restrict__ pool,               // the whole KVCacheX pool (element type FMT)
+    const float* __restrict__ scales,            // int8 only: one scale per head vector, else unused
     const unsigned int* __restrict__ table,      // block ids of the sequence, position order
     float* __restrict__ out,                     // [n, n_heads, head_dim], written when splits == 1
     float* __restrict__ part_acc,                // [n, n_heads, splits, head_dim], when splits > 1
@@ -74,6 +113,10 @@ extern "C" __global__ void kvx_paged_attention_splitk_f32(
     const unsigned long long k_plane = 2ull * layer * plane_elems;
     const unsigned long long v_plane = k_plane + plane_elems;
     const unsigned long long head_off = (unsigned long long)kvh * head_dim;
+    // int8 scale offsets in head vectors (block_elems and plane_elems are multiples of head_dim).
+    const unsigned long long vecs_per_block = FMT == KVX_FMT_I8 ? block_elems / head_dim : 0;
+    const unsigned long long k_plane_vecs = FMT == KVX_FMT_I8 ? k_plane / head_dim : 0;
+    const unsigned long long v_plane_vecs = FMT == KVX_FMT_I8 ? v_plane / head_dim : 0;
 
     // Queries of this block's heads, pre-scaled, spread over lanes.
     float qr[KVX_SK_MAX_HPB][KVX_SK_MAX_DPL];
@@ -95,17 +138,31 @@ extern "C" __global__ void kvx_paged_attention_splitk_f32(
     }
 
     for (unsigned int t = start + warp; t < end; t += KVX_SK_WARPS) {
-        const unsigned long long base = (unsigned long long)table[t / block_size] * block_elems
+        const unsigned long long blk = table[t / block_size];
+        const unsigned long long base = blk * block_elems
             + (unsigned long long)(t % block_size) * width + head_off;
-        const float* kp = pool + base + k_plane;
-        const float* vp = pool + base + v_plane;
+        const unsigned long long kb = base + k_plane;
+        const unsigned long long vb = base + v_plane;
         float kr[KVX_SK_MAX_DPL];
         float vr[KVX_SK_MAX_DPL];
 #pragma unroll
         for (unsigned int j = 0; j < KVX_SK_MAX_DPL; ++j) {
             const unsigned int d = lane + 32u * j;
-            kr[j] = d < head_dim ? kp[d] : 0.0f;
-            vr[j] = d < head_dim ? vp[d] : 0.0f;
+            kr[j] = d < head_dim ? kvx_ld<FMT>(pool, kb + d) : 0.0f;
+            vr[j] = d < head_dim ? kvx_ld<FMT>(pool, vb + d) : 0.0f;
+        }
+        if (FMT == KVX_FMT_I8) {
+            // Scale index = element index / head_dim; every term of the element index is a
+            // multiple of head_dim, so it is formed without a 64-bit division per position.
+            const unsigned long long sv = blk * vecs_per_block
+                + (unsigned long long)(t % block_size) * kv_heads + kvh;
+            const float ks = scales[sv + k_plane_vecs];
+            const float vs = scales[sv + v_plane_vecs];
+#pragma unroll
+            for (unsigned int j = 0; j < KVX_SK_MAX_DPL; ++j) {
+                kr[j] *= ks;
+                vr[j] *= vs;
+            }
         }
 #pragma unroll
         for (unsigned int g = 0; g < KVX_SK_MAX_HPB; ++g) {
@@ -180,6 +237,33 @@ extern "C" __global__ void kvx_paged_attention_splitk_f32(
     }
 }
 
+#define KVX_SK_PARAMS                                                                            \
+    float* __restrict__ out, float* __restrict__ part_acc, float* __restrict__ part_ml,             \
+    unsigned int n_heads, unsigned int kv_heads, unsigned int head_dim, unsigned int block_size,  \
+    unsigned long long block_elems, unsigned long long plane_elems, unsigned int layer,            \
+    unsigned int index_pos, unsigned int hpb, unsigned int chunk, unsigned int splits, float scale
+#define KVX_SK_ARGS                                                                              \
+    out, part_acc, part_ml, n_heads, kv_heads, head_dim, block_size, block_elems, plane_elems,     \
+    layer, index_pos, hpb, chunk, splits, scale
+
+extern "C" __global__ void kvx_paged_attention_splitk_f32(
+    const float* __restrict__ q, const float* __restrict__ pool,
+    const unsigned int* __restrict__ table, KVX_SK_PARAMS) {
+    kvx_splitk_body<KVX_FMT_F32>(q, pool, nullptr, table, KVX_SK_ARGS);
+}
+
+extern "C" __global__ void kvx_paged_attention_splitk_f16(
+    const float* __restrict__ q, const unsigned short* __restrict__ pool,
+    const unsigned int* __restrict__ table, KVX_SK_PARAMS) {
+    kvx_splitk_body<KVX_FMT_F16>(q, pool, nullptr, table, KVX_SK_ARGS);
+}
+
+extern "C" __global__ void kvx_paged_attention_splitk_i8(
+    const float* __restrict__ q, const signed char* __restrict__ pool,
+    const float* __restrict__ scales, const unsigned int* __restrict__ table, KVX_SK_PARAMS) {
+    kvx_splitk_body<KVX_FMT_I8>(q, pool, scales, table, KVX_SK_ARGS);
+}
+
 // Merges the split partials: one thread block of KVX_SK_THREADS threads per (query, head).
 extern "C" __global__ void kvx_splitk_combine_f32(
     const float* __restrict__ part_acc,          // [n, n_heads, splits, head_dim]
@@ -205,5 +289,70 @@ extern "C" __global__ void kvx_splitk_combine_f32(
             a += part_acc[(row * splits + s) * head_dim + d] * kvx_sk_weight(ml[2 * s], m_all);
         }
         out[row * head_dim + d] = a * inv;
+    }
+}
+
+// Device-side writes into an f16 or int8 pool: K and V rows of `n` consecutive positions starting
+// at absolute position pos0 ([n, kv_heads * head_dim] f32 each, contiguous), through the
+// sequence's block table, into layer `layer`. The host validates every index (see lib.rs).
+
+// f16: one thread per element of K and V; round to nearest even (same rule as KVCacheX's host
+// codec; out-of-range values become +-inf here, where the host codec would reject them).
+extern "C" __global__ void kvx_write_kv_f16(
+    const float* __restrict__ k, const float* __restrict__ v, unsigned short* __restrict__ pool,
+    const unsigned int* __restrict__ table, unsigned int n, unsigned int pos0, unsigned int width,
+    unsigned int block_size, unsigned long long block_elems, unsigned long long plane_elems,
+    unsigned int layer) {
+    const unsigned long long total = (unsigned long long)n * width;
+    const unsigned long long k_plane = 2ull * layer * plane_elems;
+    for (unsigned long long idx = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x; idx < total;
+         idx += (unsigned long long)gridDim.x * blockDim.x) {
+        const unsigned int t = pos0 + (unsigned int)(idx / width);
+        const unsigned int e = (unsigned int)(idx % width);
+        const unsigned long long dst = (unsigned long long)table[t / block_size] * block_elems
+            + (unsigned long long)(t % block_size) * width + e + k_plane;
+        pool[dst] = kvx_f2h(k[idx]);
+        pool[dst + plane_elems] = kvx_f2h(v[idx]);
+    }
+}
+
+// int8 (int8-absmax-token-head): one warp per (position, kv head, plane): s = max|x| / 127,
+// q = clamp(round(x * (127 / max|x|)), -127, 127) with roundf = round half away from zero, the
+// operations of KVCacheX's host quantize_into; an all-zero vector stores s = 0, q = 0.
+#define KVX_WR_THREADS 128
+extern "C" __global__ void kvx_write_kv_i8(
+    const float* __restrict__ k, const float* __restrict__ v, signed char* __restrict__ pool,
+    float* __restrict__ scales, const unsigned int* __restrict__ table, unsigned int n,
+    unsigned int pos0, unsigned int kv_heads, unsigned int head_dim, unsigned int block_size,
+    unsigned long long block_elems, unsigned long long plane_elems, unsigned int layer) {
+    const unsigned int lane = threadIdx.x & 31u;
+    const unsigned long long warps = (unsigned long long)n * kv_heads * 2ull;
+    const unsigned long long width = (unsigned long long)kv_heads * head_dim;
+    const unsigned long long k_plane = 2ull * layer * plane_elems;
+    for (unsigned long long w = ((unsigned long long)blockIdx.x * blockDim.x + threadIdx.x) / 32u; w < warps;
+         w += ((unsigned long long)gridDim.x * blockDim.x) / 32u) {
+        const unsigned int which = (unsigned int)(w & 1ull);            // 0 = K, 1 = V
+        const unsigned long long hv = w >> 1;
+        const unsigned int i = (unsigned int)(hv / kv_heads), kvh = (unsigned int)(hv % kv_heads);
+        const float* src = (which ? v : k) + (unsigned long long)i * width + (unsigned long long)kvh * head_dim;
+        float amax = 0.0f;
+        for (unsigned int d = lane; d < head_dim; d += 32u) amax = fmaxf(amax, fabsf(src[d]));
+#pragma unroll
+        for (unsigned int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+        const unsigned int t = pos0 + i;
+        const unsigned long long dst = (unsigned long long)table[t / block_size] * block_elems
+            + (unsigned long long)(t % block_size) * width + (unsigned long long)kvh * head_dim + k_plane
+            + (which ? plane_elems : 0ull);
+        if (amax == 0.0f) {
+            for (unsigned int d = lane; d < head_dim; d += 32u) pool[dst + d] = 0;
+            if (lane == 0) scales[dst / head_dim] = 0.0f;
+        } else {
+            const float inv = 127.0f / amax;
+            for (unsigned int d = lane; d < head_dim; d += 32u) {
+                const float r = fminf(fmaxf(roundf(src[d] * inv), -127.0f), 127.0f);
+                pool[dst + d] = (signed char)r;
+            }
+            if (lane == 0) scales[dst / head_dim] = amax / 127.0f;
+        }
     }
 }

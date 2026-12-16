@@ -33,7 +33,13 @@ const KERNEL_NAME: &str = "kvx_paged_attention_f32";
 /// CUDA source of the split-K kernels ([`Algorithm::SplitK`]).
 pub const SPLITK_SRC: &str = include_str!("kernel_splitk.cu");
 const SPLITK_NAME: &str = "kvx_paged_attention_splitk_f32";
+const SPLITK_F16_NAME: &str = "kvx_paged_attention_splitk_f16";
+const SPLITK_I8_NAME: &str = "kvx_paged_attention_splitk_i8";
 const COMBINE_NAME: &str = "kvx_splitk_combine_f32";
+const WRITE_F16_NAME: &str = "kvx_write_kv_f16";
+const WRITE_I8_NAME: &str = "kvx_write_kv_i8";
+/// Must equal `KVX_WR_THREADS` in `kernel_splitk.cu`.
+const WRITE_THREADS: u32 = 128;
 /// Must equal `KVX_SK_MAX_HPB` in `kernel_splitk.cu`.
 pub const SPLITK_MAX_HEADS_PER_BLOCK: usize = 4;
 /// Largest head_dim the split-K kernel supports (`KVX_SK_MAX_HEAD_DIM`).
@@ -237,6 +243,49 @@ pub struct Query<'a> {
     pub scale: f32,
 }
 
+/// A KVCacheX device pool in one of its element formats (`kvcachex::DevicePool`). f16 is IEEE
+/// binary16 bits; int8 is `int8-absmax-token-head`: one f32 scale per (block, layer, K/V plane,
+/// slot, kv head) vector of `head_dim` values, scale index = element index / head_dim.
+#[derive(Debug, Clone, Copy)]
+pub enum KvPool<'a> {
+    F32(&'a CudaSlice<f32>),
+    F16(&'a CudaSlice<u16>),
+    Int8 {
+        q: &'a CudaSlice<i8>,
+        scales: &'a CudaSlice<f32>,
+    },
+}
+
+/// A writable f16 or int8 pool for [`PagedAttention::write_kv`] (f32 pools are written with
+/// plain device copies by KVCacheX itself).
+#[derive(Debug)]
+pub enum KvPoolMut<'a> {
+    F16(&'a mut CudaSlice<u16>),
+    Int8 {
+        q: &'a mut CudaSlice<i8>,
+        scales: &'a mut CudaSlice<f32>,
+    },
+}
+
+impl KvPool<'_> {
+    /// Elements of the payload (values, not bytes).
+    fn elems(&self) -> usize {
+        match self {
+            KvPool::F32(b) => b.len(),
+            KvPool::F16(b) => b.len(),
+            KvPool::Int8 { q, .. } => q.len(),
+        }
+    }
+
+    pub fn format_name(&self) -> &'static str {
+        match self {
+            KvPool::F32(_) => "f32",
+            KvPool::F16(_) => "f16",
+            KvPool::Int8 { .. } => "int8",
+        }
+    }
+}
+
 /// PTX per (source, target architecture), compiled once per process.
 static PTX_CACHE: Mutex<Vec<(&'static str, String, Ptx)>> = Mutex::new(Vec::new());
 
@@ -282,6 +331,11 @@ pub struct PagedAttention {
     func: CudaFunction,
     /// Split-K only: the combine kernel.
     combine: Option<CudaFunction>,
+    /// Split-K only: the f16 and int8 attention kernels and the f16/int8 write kernels.
+    func_f16: Option<CudaFunction>,
+    func_i8: Option<CudaFunction>,
+    write_f16: Option<CudaFunction>,
+    write_i8: Option<CudaFunction>,
     sms: usize,
     chunk_override: Option<usize>,
     /// Split-K partials, grown on demand: (m, l) pairs and accumulators.
@@ -330,6 +384,14 @@ impl PagedAttention {
                 Some(module.load_function(COMBINE_NAME)?),
             ),
         };
+        let extra = |name: &str| -> Result<Option<CudaFunction>, Error> {
+            match algorithm {
+                Algorithm::Reference => Ok(None),
+                Algorithm::SplitK => Ok(Some(module.load_function(name)?)),
+            }
+        };
+        let (func_f16, func_i8) = (extra(SPLITK_F16_NAME)?, extra(SPLITK_I8_NAME)?);
+        let (write_f16, write_i8) = (extra(WRITE_F16_NAME)?, extra(WRITE_I8_NAME)?);
         let sms = ctx
             .attribute(cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)?
             .max(1) as usize;
@@ -338,6 +400,10 @@ impl PagedAttention {
             algorithm,
             func,
             combine,
+            func_f16,
+            func_i8,
+            write_f16,
+            write_i8,
             sms,
             chunk_override: None,
             part_ml: None,
@@ -398,12 +464,41 @@ impl PagedAttention {
         q: &CudaView<'_, f32>,
         out: &mut CudaViewMut<'_, f32>,
     ) -> Result<(), Error> {
+        self.forward_pool(KvPool::F32(pool), layout, query, q, out)
+    }
+
+    /// [`Self::forward`] over a pool in any format. f16 and int8 pools need
+    /// [`Algorithm::SplitK`]: the kernel dequantizes K/V in registers as it loads them.
+    pub fn forward_pool(
+        &mut self,
+        pool: KvPool<'_>,
+        layout: &PoolLayout,
+        query: &Query<'_>,
+        q: &CudaView<'_, f32>,
+        out: &mut CudaViewMut<'_, f32>,
+    ) -> Result<(), Error> {
         // ---- Validation: after this block, every address the kernel forms is in bounds. ----
         let (plane, block_elems, total) = layout.sizes()?;
-        if pool.len() != total {
+        if pool.elems() != total {
             return Err(invalid(format!(
-                "pool has {} elements, layout needs {total}",
-                pool.len()
+                "{} pool has {} elements, layout needs {total}",
+                pool.format_name(),
+                pool.elems()
+            )));
+        }
+        if let KvPool::Int8 { scales, .. } = &pool {
+            if scales.len() != total / layout.head_dim {
+                return Err(invalid(format!(
+                    "int8 pool has {} scales, layout needs {}",
+                    scales.len(),
+                    total / layout.head_dim
+                )));
+            }
+        }
+        if !matches!(pool, KvPool::F32(_)) && self.algorithm != Algorithm::SplitK {
+            return Err(invalid(format!(
+                "a {} pool needs the split-K algorithm (the reference kernel is f32-only)",
+                pool.format_name()
             )));
         }
         if !query.scale.is_finite() {
@@ -490,22 +585,7 @@ impl PagedAttention {
         let scale = query.scale;
 
         // ---- Block table: upload the needed prefix unless the device already holds it. ----
-        if self.table.as_ref().is_none_or(|t| t.len() < need) {
-            self.table = Some(self.stream.alloc_zeros::<u32>(need.max(64))?);
-            self.uploaded.clear();
-        }
-        let dev_table = self
-            .table
-            .as_mut()
-            .ok_or_else(|| invalid("block table buffer missing"))?;
-        if self.uploaded.get(..need) != Some(table) {
-            // Forget the cached copy first: if the upload fails, the device table is unknown.
-            self.uploaded.clear();
-            let mut dst = dev_table.slice_mut(..need);
-            self.stream.memcpy_htod(table, &mut dst)?;
-            self.uploaded.extend_from_slice(table);
-            self.uploads += 1;
-        }
+        self.upload_table(table)?;
         let dev_table = self
             .table
             .as_ref()
@@ -539,6 +619,9 @@ impl PagedAttention {
                 out,
             );
         }
+        let KvPool::F32(pool) = pool else {
+            return Err(invalid("reference kernel needs an f32 pool"));
+        };
         let cfg = LaunchConfig {
             grid_dim: (grid as u32, 1, 1),
             block_dim: (THREADS, 1, 1),
@@ -573,13 +656,187 @@ impl PagedAttention {
         Ok(())
     }
 
+    /// Makes the device block table hold `table` (its first `table.len()` entries), uploading only
+    /// when it differs from what the device already has. Callers validate `table` first.
+    fn upload_table(&mut self, table: &[u32]) -> Result<(), Error> {
+        let need = table.len();
+        if self.table.as_ref().is_none_or(|t| t.len() < need) {
+            self.table = Some(self.stream.alloc_zeros::<u32>(need.max(64))?);
+            self.uploaded.clear();
+        }
+        let dev_table = self
+            .table
+            .as_mut()
+            .ok_or_else(|| invalid("block table buffer missing"))?;
+        if self.uploaded.get(..need) != Some(table) {
+            // Forget the cached copy first: if the upload fails, the device table is unknown.
+            self.uploaded.clear();
+            let mut dst = dev_table.slice_mut(..need);
+            self.stream.memcpy_htod(table, &mut dst)?;
+            self.uploaded.extend_from_slice(table);
+            self.uploads += 1;
+        }
+        Ok(())
+    }
+
+    /// Writes K and V rows of `n = k.len() / (kv_heads * head_dim)` consecutive positions starting
+    /// at absolute position `pos0` (f32, `[n, kv_heads * head_dim]`, contiguous, on the device)
+    /// into layer `layer` of an f16 or int8 pool, through `block_table` (the sequence's block ids
+    /// in position order, covering positions `0 .. pos0 + n`). One launch; queued on this
+    /// object's stream, nothing synchronized. f16 rounds to nearest even (values beyond binary16
+    /// range become +-inf, where KVCacheX's host codec would reject them); int8 uses the
+    /// `int8-absmax-token-head` rule bit for bit (finite inputs). Split-K objects only.
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_kv(
+        &mut self,
+        pool: KvPoolMut<'_>,
+        layout: &PoolLayout,
+        layer: usize,
+        pos0: usize,
+        block_table: &[u32],
+        k: &CudaView<'_, f32>,
+        v: &CudaView<'_, f32>,
+    ) -> Result<(), Error> {
+        let (plane, block_elems, total) = layout.sizes()?;
+        let width = layout.kv_heads * layout.head_dim;
+        let elems = match &pool {
+            KvPoolMut::F16(b) => b.len(),
+            KvPoolMut::Int8 { q, scales } => {
+                if scales.len() != total / layout.head_dim {
+                    return Err(invalid(format!(
+                        "int8 pool has {} scales, layout needs {}",
+                        scales.len(),
+                        total / layout.head_dim
+                    )));
+                }
+                q.len()
+            }
+        };
+        if elems != total {
+            return Err(invalid(format!(
+                "pool has {elems} elements, layout needs {total}"
+            )));
+        }
+        if layer >= layout.layers {
+            return Err(invalid(format!("layer {layer} >= {}", layout.layers)));
+        }
+        if k.len() != v.len() || k.is_empty() || !k.len().is_multiple_of(width) {
+            return Err(invalid(format!(
+                "k/v have {}/{} elements; need equal non-zero multiples of {width}",
+                k.len(),
+                v.len()
+            )));
+        }
+        let n = k.len() / width;
+        let positions = pos0.checked_add(n).ok_or_else(|| invalid("pos0 + n overflows"))?;
+        let need = positions.div_ceil(layout.block_size);
+        let table = block_table.get(..need).ok_or_else(|| {
+            invalid(format!(
+                "block table has {} entries, {positions} positions need {need}",
+                block_table.len()
+            ))
+        })?;
+        if let Some(bad) = table.iter().find(|&&b| b as usize >= layout.num_blocks) {
+            return Err(invalid(format!(
+                "block id {bad} >= pool size {}",
+                layout.num_blocks
+            )));
+        }
+        let as_u32 =
+            |x: usize, what: &str| u32::try_from(x).map_err(|_| invalid(format!("{what} {x} exceeds u32")));
+        as_u32(positions, "positions")?;
+        let (n32, pos32, width32) = (as_u32(n, "n")?, as_u32(pos0, "pos0")?, as_u32(width, "width")?);
+        let (kvh, hd) = (
+            as_u32(layout.kv_heads, "kv_heads")?,
+            as_u32(layout.head_dim, "head_dim")?,
+        );
+        let (bs, layer32) = (as_u32(layout.block_size, "block_size")?, as_u32(layer, "layer")?);
+        let (block_elems, plane) = (block_elems as u64, plane as u64);
+        self.upload_table(table)?;
+        let dev_table = self
+            .table
+            .as_ref()
+            .ok_or_else(|| invalid("block table buffer missing"))?;
+        match pool {
+            KvPoolMut::F16(buf) => {
+                let func = self
+                    .write_f16
+                    .as_ref()
+                    .ok_or_else(|| invalid("write kernels need split-K"))?;
+                let blocks = (n * width).div_ceil(256).clamp(1, 4096) as u32;
+                let cfg = LaunchConfig {
+                    grid_dim: (blocks, 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                let mut launch = self.stream.launch_builder(func);
+                launch
+                    .arg(k)
+                    .arg(v)
+                    .arg(buf)
+                    .arg(dev_table)
+                    .arg(&n32)
+                    .arg(&pos32)
+                    .arg(&width32)
+                    .arg(&bs)
+                    .arg(&block_elems)
+                    .arg(&plane)
+                    .arg(&layer32);
+                // SAFETY: arguments match `kvx_write_kv_f16` in order and type. Every element index
+                // idx < n * width reads k/v in bounds (both hold n * width floats); every position
+                // t = pos0 + idx / width < positions has an uploaded table entry < num_blocks, so
+                // the destination (block, layer, K or V plane, slot, element) is inside the pool,
+                // whose length was checked against the layout. Grid-stride loop: any grid size.
+                #[allow(unsafe_code)]
+                let _timing_events = unsafe { launch.launch(cfg) }?;
+            }
+            KvPoolMut::Int8 { q, scales } => {
+                let func = self
+                    .write_i8
+                    .as_ref()
+                    .ok_or_else(|| invalid("write kernels need split-K"))?;
+                let warps = n * layout.kv_heads * 2;
+                let blocks = (warps * 32).div_ceil(WRITE_THREADS as usize).clamp(1, 4096) as u32;
+                let cfg = LaunchConfig {
+                    grid_dim: (blocks, 1, 1),
+                    block_dim: (WRITE_THREADS, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                let mut launch = self.stream.launch_builder(func);
+                launch
+                    .arg(k)
+                    .arg(v)
+                    .arg(q)
+                    .arg(scales)
+                    .arg(dev_table)
+                    .arg(&n32)
+                    .arg(&pos32)
+                    .arg(&kvh)
+                    .arg(&hd)
+                    .arg(&bs)
+                    .arg(&block_elems)
+                    .arg(&plane)
+                    .arg(&layer32);
+                // SAFETY: arguments match `kvx_write_kv_i8` in order and type. One warp per (position
+                // i < n, kv head, plane): its source vector lies inside k/v (n * width floats); its
+                // destination vector (table entry for t = pos0 + i < positions, validated < num_blocks)
+                // lies inside the payload (length checked), and its scale index = destination /
+                // head_dim is inside `scales` (length total / head_dim, checked). The block size is a
+                // multiple of 32, so warps are whole (the shuffle needs all 32 lanes).
+                #[allow(unsafe_code)]
+                let _timing_events = unsafe { launch.launch(cfg) }?;
+            }
+        }
+        Ok(())
+    }
+
     /// Split-K launch: the attention kernel over `plan.splits` chunks, then (with more than one
     /// split) the combine kernel. Arguments were validated by [`Self::forward`].
     fn launch_split_k(
         &mut self,
         plan: SplitPlan,
         a: SplitArgs,
-        pool: &CudaSlice<f32>,
+        pool: KvPool<'_>,
         q: &CudaView<'_, f32>,
         out: &mut CudaViewMut<'_, f32>,
     ) -> Result<(), Error> {
@@ -627,10 +884,25 @@ impl PagedAttention {
             block_dim: (THREADS, 1, 1),
             shared_mem_bytes: 0,
         };
-        let mut launch = self.stream.launch_builder(&self.func);
+        let func = match pool {
+            KvPool::F32(_) => &self.func,
+            KvPool::F16(_) => self
+                .func_f16
+                .as_ref()
+                .ok_or_else(|| invalid("f16 kernel missing"))?,
+            KvPool::Int8 { .. } => self
+                .func_i8
+                .as_ref()
+                .ok_or_else(|| invalid("int8 kernel missing"))?,
+        };
+        let mut launch = self.stream.launch_builder(func);
+        launch.arg(q);
+        match &pool {
+            KvPool::F32(p) => launch.arg(*p),
+            KvPool::F16(p) => launch.arg(*p),
+            KvPool::Int8 { q: payload, scales } => launch.arg(*payload).arg(*scales),
+        };
         launch
-            .arg(q)
-            .arg(pool)
             .arg(table)
             .arg(&mut *out)
             .arg(&mut *part_acc)
@@ -647,8 +919,11 @@ impl PagedAttention {
             .arg(&chunk)
             .arg(&splits)
             .arg(&a.scale);
-        // SAFETY: the arguments match `kvx_paged_attention_splitk_f32` in kernel_splitk.cu in
-        // order and type. `forward` validated the pool size, layer, head counts, head_dim (at
+        // SAFETY: the arguments match `kvx_paged_attention_splitk_{f32,f16,i8}` in kernel_splitk.cu
+        // in order and type (the int8 entry takes the scale buffer after the payload; the f16
+        // payload is u16 bits, the int8 payload i8). `forward_pool` checked that the payload has
+        // the layout's element count and, for int8, that there is one scale per head_dim elements,
+        // so every scale index (element index / head_dim) is in bounds too. `forward` validated the pool size, layer, head counts, head_dim (at
         // most KVX_SK_MAX_HEAD_DIM) and every table entry for the attended positions, so every
         // K/V address is in bounds; `plan_split_k` makes hpb a divisor of n_heads / kv_heads that
         // is at most KVX_SK_MAX_HPB, so every head index is < n_heads; positions are only read for

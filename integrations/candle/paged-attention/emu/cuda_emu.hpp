@@ -29,6 +29,23 @@ inline dim3 blockDim, gridDim;
 using std::min;
 using std::max;
 
+#define KVX_EMULATION 1
+
+// binary16 conversions for the emulated kernels, through the host compiler's _Float16 (IEEE
+// round-to-nearest-even; hardware conversion on Apple Silicon). Independent of the PTX `cvt`
+// instructions the GPU build uses; bit-exactness of those is checked by the GPU tests.
+inline float kvx_emu_h2f(unsigned short h) {
+    _Float16 x;
+    std::memcpy(&x, &h, 2);
+    return (float)x;
+}
+inline unsigned short kvx_emu_f2h(float f) {
+    _Float16 x = (_Float16)f;
+    unsigned short h;
+    std::memcpy(&h, &x, 2);
+    return h;
+}
+
 inline float __int_as_float(unsigned x) {
     float f;
     std::memcpy(&f, &x, 4);

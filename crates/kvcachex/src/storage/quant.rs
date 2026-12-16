@@ -138,7 +138,11 @@ impl QuantizedKvStorage {
             .is_some_and(|&s| s != NIL)
     }
 
-    pub(crate) fn quantize_into(src: &[f32], q: &mut [i8], scales: &mut [f32], head_dim: usize) {
+    /// The `int8-absmax-token-head` codec: quantizes `src` in vectors of `head_dim` values into
+    /// `q` (same length) and one scale per vector. Public so that device implementations (the
+    /// CUDA write kernel in `kvx-paged-attention`) can be checked against it bit for bit.
+    /// Inputs must be finite (callers validate; see [`StorageError::Unrepresentable`]).
+    pub fn quantize_into(src: &[f32], q: &mut [i8], scales: &mut [f32], head_dim: usize) {
         for ((x, qq), s) in src
             .chunks_exact(head_dim)
             .zip(q.chunks_exact_mut(head_dim))
@@ -159,7 +163,8 @@ impl QuantizedKvStorage {
         }
     }
 
-    pub(crate) fn dequantize_into(q: &[i8], scales: &[f32], out: &mut [f32], head_dim: usize) {
+    /// Inverse of [`Self::quantize_into`]: `out = q * scale` per vector of `head_dim` values.
+    pub fn dequantize_into(q: &[i8], scales: &[f32], out: &mut [f32], head_dim: usize) {
         for ((o, qq), &s) in out
             .chunks_exact_mut(head_dim)
             .zip(q.chunks_exact(head_dim))

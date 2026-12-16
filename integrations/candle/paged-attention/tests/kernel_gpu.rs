@@ -602,3 +602,282 @@ fn splitk_rejects_head_dims_above_its_limit() {
         "{r:?}"
     );
 }
+
+// ---- f16 / int8 pools (2026-12-16): device write kernels + fused-dequantization split-K ----
+
+use kvcachex::storage::format::{f16_bits_to_f32, f32_to_f16_bits};
+use kvcachex::QuantizedKvStorage;
+use kvx_paged_attention::{KvPool, KvPoolMut};
+
+/// Decoded logical K and V, then the f16 payload, the int8 payload and the int8 scales (the
+/// buffers of the other format are one-element placeholders).
+type BuiltPool = (Vec<f32>, Vec<f32>, CudaSlice<u16>, CudaSlice<i8>, CudaSlice<f32>);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Fmt {
+    F16,
+    I8,
+}
+
+/// Builds an f16 or int8 pool for case `x` by writing its logical K/V with `write_kv` from the
+/// device (two calls: a prefix, then the rest), checks every written element bit for bit against
+/// KVCacheX's host codec and every other element for the poison value, and returns the decoded
+/// logical K/V (what attention must see) plus the device buffers.
+fn build_pool(k: &mut PagedAttention, stream: &Arc<CudaStream>, x: &Inputs, fmt: Fmt) -> BuiltPool {
+    let l = x.layout;
+    let total = pool_elems(&l);
+    let (hd, width) = (l.head_dim, l.kv_heads * l.head_dim);
+    let positions = x.shape.positions();
+    let mut ph = stream
+        .clone_htod(&vec![0x7e00u16; if fmt == Fmt::F16 { total } else { 1 }])
+        .unwrap();
+    let mut pq = stream
+        .clone_htod(&vec![-128i8; if fmt == Fmt::I8 { total } else { 1 }])
+        .unwrap();
+    let mut ps = stream
+        .clone_htod(&vec![f32::NAN; if fmt == Fmt::I8 { total / hd } else { 1 }])
+        .unwrap();
+    let cut = positions / 2;
+    for (p0, cnt) in [(0, cut), (cut, positions - cut)] {
+        if cnt == 0 {
+            continue;
+        }
+        let kd = stream.clone_htod(&x.k[p0 * width..(p0 + cnt) * width]).unwrap();
+        let vd = stream.clone_htod(&x.v[p0 * width..(p0 + cnt) * width]).unwrap();
+        let pool = match fmt {
+            Fmt::F16 => KvPoolMut::F16(&mut ph),
+            Fmt::I8 => KvPoolMut::Int8 {
+                q: &mut pq,
+                scales: &mut ps,
+            },
+        };
+        k.write_kv(pool, &l, LAYER, p0, &x.table, &kd.as_view(), &vd.as_view())
+            .unwrap_or_else(|e| panic!("write_kv: {e}"));
+    }
+    let (h_ph, h_pq, h_ps) = (
+        stream.clone_dtoh(&ph).unwrap(),
+        stream.clone_dtoh(&pq).unwrap(),
+        stream.clone_dtoh(&ps).unwrap(),
+    );
+    let plane = l.block_size * width;
+    let block_elems = 2 * l.layers * plane;
+    let mut written = vec![false; total];
+    let (mut kd, mut vd) = (vec![0f32; positions * width], vec![0f32; positions * width]);
+    for t in 0..positions {
+        let base = x.table[t / l.block_size] as usize * block_elems + (t % l.block_size) * width;
+        for (which, (src, dec)) in [(&x.k, &mut kd), (&x.v, &mut vd)].into_iter().enumerate() {
+            let pb = base + (2 * LAYER + which) * plane;
+            let s = &src[t * width..(t + 1) * width];
+            match fmt {
+                Fmt::F16 => {
+                    for e in 0..width {
+                        assert_eq!(h_ph[pb + e], f32_to_f16_bits(s[e]), "f16 bits t {t} e {e}");
+                        dec[t * width + e] = f16_bits_to_f32(h_ph[pb + e]);
+                        written[pb + e] = true;
+                    }
+                }
+                Fmt::I8 => {
+                    let mut wq = vec![0i8; width];
+                    let mut ws = vec![0f32; l.kv_heads];
+                    QuantizedKvStorage::quantize_into(s, &mut wq, &mut ws, hd);
+                    for h in 0..l.kv_heads {
+                        let sv = (pb + h * hd) / hd;
+                        assert_eq!(h_ps[sv].to_bits(), ws[h].to_bits(), "int8 scale t {t} head {h}");
+                        for e in 0..hd {
+                            assert_eq!(
+                                h_pq[pb + h * hd + e],
+                                wq[h * hd + e],
+                                "int8 q t {t} head {h} e {e}"
+                            );
+                            dec[t * width + h * hd + e] = h_pq[pb + h * hd + e] as f32 * h_ps[sv];
+                            written[pb + h * hd + e] = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (i, w) in written.iter().enumerate() {
+        if *w {
+            continue;
+        }
+        match fmt {
+            Fmt::F16 => assert_eq!(
+                h_ph[i], 0x7e00,
+                "f16 element {i} outside the written slots changed"
+            ),
+            Fmt::I8 => {
+                assert_eq!(
+                    h_pq[i], -128,
+                    "int8 element {i} outside the written slots changed"
+                );
+                if i % hd == 0 {
+                    assert!(
+                        h_ps[i / hd].is_nan(),
+                        "int8 scale {} outside the written slots changed",
+                        i / hd
+                    );
+                }
+            }
+        }
+    }
+    (kd, vd, ph, pq, ps)
+}
+
+fn check_format(
+    k: &mut PagedAttention,
+    stream: &Arc<CudaStream>,
+    test: &str,
+    c: &Case,
+    fmt: Fmt,
+) -> ErrorStats {
+    let x = inputs(c);
+    let (kd, vd, ph, pq, ps) = build_pool(k, stream, &x, fmt);
+    let scale = 1.0 / (c.head_dim as f32).sqrt();
+    let q = stream.clone_htod(&x.q).unwrap();
+    let mut out = stream.alloc_zeros::<f32>(x.q.len()).unwrap();
+    let query = Query {
+        layer: LAYER,
+        n_heads: x.shape.n_heads,
+        index_pos: x.shape.index_pos,
+        block_table: &x.table,
+        scale,
+    };
+    let pool = match fmt {
+        Fmt::F16 => KvPool::F16(&ph),
+        Fmt::I8 => KvPool::Int8 { q: &pq, scales: &ps },
+    };
+    k.forward_pool(pool, &x.layout, &query, &q.as_view(), &mut out.as_view_mut())
+        .unwrap_or_else(|e| panic!("{}: {e}", c.label()));
+    let got = stream.clone_dtoh(&out).unwrap();
+    // The reference attends over the DECODED values, so only the kernel's arithmetic is judged,
+    // with the same tolerance as the f32 tests; the format's own error is reported separately.
+    let want = dense_attention(&x.shape, &x.q, &kd, &vd, scale);
+    let e = compare(&got, &want, atol_for(x.shape.positions()), RTOL);
+    record(test, &format!("{}_{fmt:?}", c.label()), x.shape.positions(), &e);
+    e
+}
+
+fn assert_all_format(k: &mut PagedAttention, stream: &Arc<CudaStream>, test: &str, cases: &[Case], fmt: Fmt) {
+    let mut failures = Vec::new();
+    let mut worst = 0f64;
+    for c in cases {
+        let e = check_format(k, stream, test, c, fmt);
+        worst = worst.max(e.max_abs);
+        if !e.ok() {
+            failures.push(format!("{}: {e:?}", c.label()));
+        }
+    }
+    println!(
+        "{test} {fmt:?}: {} cases, {} failed; worst max |diff| {worst:e}",
+        cases.len(),
+        failures.len()
+    );
+    assert!(
+        failures.is_empty(),
+        "{test} {fmt:?}: failing cases:\n{}",
+        failures.join("\n")
+    );
+}
+
+#[test]
+fn f16_and_int8_pools_write_bit_exact_and_attend_like_the_reference() {
+    let stream = gpu();
+    for fmt in [Fmt::F16, Fmt::I8] {
+        for chunk in [None, Some(7)] {
+            let mut k = splitk(&stream, chunk);
+            let t = format!("splitk_{chunk:?}");
+            assert_all_format(
+                &mut k,
+                &stream,
+                &format!("{t}_mha_gqa_mqa"),
+                &head_config_sweep(),
+                fmt,
+            );
+            assert_all_format(
+                &mut k,
+                &stream,
+                &format!("{t}_full_prefill"),
+                &full_prefill_cases(),
+                fmt,
+            );
+        }
+    }
+}
+
+#[test]
+fn f16_and_int8_pools_at_long_contexts() {
+    let stream = gpu();
+    let mut cases = Vec::new();
+    for (i, len) in [4096, 32_769, 65_537].into_iter().enumerate() {
+        for (n_heads, kv_heads, head_dim) in [(32, 8, 64), (24, 8, 128), (32, 8, 128)] {
+            cases.push(Case {
+                n_heads,
+                kv_heads,
+                head_dim,
+                block_size: 16,
+                index_pos: len - 1,
+                n: 1,
+                q_scale: 2.0,
+                seed: 900 + i as u32,
+            });
+        }
+    }
+    let mut k = splitk(&stream, None);
+    for fmt in [Fmt::F16, Fmt::I8] {
+        assert_all_format(&mut k, &stream, "formats_long", &cases, fmt);
+    }
+}
+
+#[test]
+fn format_pools_are_rejected_by_the_reference_kernel_and_checked_for_size() {
+    let stream = gpu();
+    let c = head_config_sweep()[0];
+    let x = inputs(&c);
+    let total = pool_elems(&x.layout);
+    let ph = stream.alloc_zeros::<u16>(total).unwrap();
+    let short = stream.alloc_zeros::<u16>(total - 1).unwrap();
+    let q = stream.clone_htod(&x.q).unwrap();
+    let mut out = stream.alloc_zeros::<f32>(x.q.len()).unwrap();
+    let query = Query {
+        layer: LAYER,
+        n_heads: x.shape.n_heads,
+        index_pos: x.shape.index_pos,
+        block_table: &x.table,
+        scale: 1.0,
+    };
+    let mut reference = kernel(&stream);
+    assert!(matches!(
+        reference.forward_pool(
+            KvPool::F16(&ph),
+            &x.layout,
+            &query,
+            &q.as_view(),
+            &mut out.as_view_mut()
+        ),
+        Err(Error::Invalid(_))
+    ));
+    let mut sk = splitk(&stream, None);
+    assert!(matches!(
+        sk.forward_pool(
+            KvPool::F16(&short),
+            &x.layout,
+            &query,
+            &q.as_view(),
+            &mut out.as_view_mut()
+        ),
+        Err(Error::Invalid(_))
+    ));
+    let pq = stream.alloc_zeros::<i8>(total).unwrap();
+    let few = stream.alloc_zeros::<f32>(total / x.layout.head_dim - 1).unwrap();
+    assert!(matches!(
+        sk.forward_pool(
+            KvPool::Int8 { q: &pq, scales: &few },
+            &x.layout,
+            &query,
+            &q.as_view(),
+            &mut out.as_view_mut()
+        ),
+        Err(Error::Invalid(_))
+    ));
+}

@@ -729,6 +729,37 @@ impl<S: KvStorage> PagedKvCache<S> {
 
 #[cfg(feature = "cuda-api")]
 impl PagedKvCache<cuda::CudaKvStorage> {
+    /// Prepares positions `start .. start + n` of `seq` for an in-place write by a caller's device
+    /// kernel (for example the f16/int8 write kernels of `kvx-paged-attention`): makes every touched
+    /// block writable exactly as [`Self::write_range_device`] does (copy-on-write of shared blocks),
+    /// then returns the sequence's block table (block indices, position order) and the storage.
+    /// The caller must write only positions `start .. start + n` through that table, on
+    /// [`cuda::CudaKvStorage::stream`].
+    pub fn device_write_target(
+        &mut self,
+        seq: SeqId,
+        start: usize,
+        n: usize,
+    ) -> Result<(Vec<u32>, &mut cuda::CudaKvStorage), CacheError> {
+        self.check_poison()?;
+        if n == 0 {
+            return Err(CacheError::Storage(StorageError::ShapeMismatch {
+                what: "device write length",
+                expected: 1,
+                got: 0,
+            }));
+        }
+        let end = self.range_end(seq, start, n)?;
+        let bs = self.manager.config().block_size as usize;
+        let mut pos = start;
+        while pos < end {
+            let (_, slot) = self.manager.writable_slot(seq, pos)?;
+            pos += (bs - slot as usize).min(end - pos);
+        }
+        let table = self.manager.block_table(seq)?.iter().map(|b| b.index()).collect();
+        Ok((table, &mut self.storage))
+    }
+
     /// Device-to-device version of [`PagedKvCache::write_range`]: K/V for positions
     /// `start..start + n` of one layer come from device buffers (`n = k.len() / token_width`).
     /// Copies are queued on the storage's stream; nothing crosses PCIe.

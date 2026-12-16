@@ -65,7 +65,9 @@ pub use pool::{BlockId, BlockPool};
 pub use shared::SharedCacheManager;
 pub use stats::{CacheStats, Counters};
 #[cfg(feature = "cuda-api")]
-pub use storage::cuda::{CudaDeviceInfo, CudaKvStorage};
+pub use storage::cuda::{
+    CudaBuffers, CudaDeviceInfo, CudaKvFormat, CudaKvStorage, DevicePool, DevicePoolMut,
+};
 pub use storage::quant::{QuantStats, QuantizedKvStorage};
 pub use storage::{
     BlockLayout, CpuKvStorage, KvRun, KvStorage, PagedKvCache, Residency, SlotsRef, StorageError,
