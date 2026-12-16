@@ -368,6 +368,11 @@ fn run() -> Result<(), String> {
                     ));
                 }
                 eprintln!("  {name} L{len} n{nq}: done");
+                // Rewrite the JSON after every case, so a run stopped by a step time limit keeps
+                // the cases it finished (s23 timed out with nothing written).
+                if let Some(p) = a.get("json") {
+                    std::fs::write(p, format!("[\n{}\n]\n", json.join(",\n"))).map_err(|e| e.to_string())?;
+                }
             }
         }
     }
