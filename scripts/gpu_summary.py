@@ -88,7 +88,8 @@ def main():
             if s["exit_code"] == 0 and s["tests"]["failed"]:
                 problems.append(f"{s['step']}: failed tests despite exit 0")
         if s["exit_code"] != 0:
-            problems.append(f"{s['step']}: exit {s['exit_code']} (logs/{s['log']})")
+            why = "timed out" if s.get("timed_out") else f"exit {s['exit_code']}"
+            problems.append(f"{s['step']}: {why} (logs/{s['log']})")
     # GPU tests that pass with zero tests executed would mean nothing ran on the GPU.
     for name in ["cuda-storage-tests", "kernel-gpu-tests", "candle-cuda-tests"]:
         s = next((x for x in steps if x["step"] == name), None)

@@ -88,24 +88,40 @@ echo "run directory: $RUN"
 
 # ---- step runner ------------------------------------------------------------------------------
 failures=0
+# Every step runs under `timeout` (when the host has it) so a hung kernel or test cannot stall the
+# run: KVX_STEP_TIMEOUT seconds (default 2400), then SIGTERM, then SIGKILL 30 s later. A step that
+# times out is recorded with exit code 124 and "timed_out": true, and counts as failed; its log ends
+# where it hung (the GPU test steps run with --test-threads=1, so libtest has printed the name of the
+# test that was running).
+STEP_TIMEOUT="${KVX_STEP_TIMEOUT:-2400}"
+TIMEOUT=()
+command -v timeout >/dev/null 2>&1 && TIMEOUT=(timeout -k 30 "$STEP_TIMEOUT")
 # step <name> <kind: test|bench|setup> <workdir> <command...>
 step() {
   local name="$1" kind="$2" dir="$3"; shift 3
   local log="$RUN/logs/$name.log" t0 t1 rc
-  echo "==> [$kind] $name: (cd ${dir#$ROOT/} && $*)"
+  echo "==> [$kind] $name: (cd ${dir#$ROOT/} && $*) [$(date -u +%H:%M:%S)]"
   t0="$(date +%s)"
-  ( cd "$dir" && { echo "\$ (cd ${dir#$ROOT/} && $*)"; "$@"; } ) > "$log" 2>&1
+  ( cd "$dir" && { echo "\$ (cd ${dir#$ROOT/} && $*)"; "${TIMEOUT[@]}" "$@"; } ) > "$log" 2>&1
   rc=$?
   t1="$(date +%s)"
-  python3 - "$STEPS" "$name" "$kind" "$rc" "$((t1 - t0))" "${dir#$ROOT/}" "$log" "$*" <<'PY'
+  python3 - "$STEPS" "$name" "$kind" "$rc" "$((t1 - t0))" "${dir#$ROOT/}" "$log" "$*" "${#TIMEOUT[@]}" <<'PY'
 import json, sys
-path, name, kind, rc, secs, wd, log, cmd = sys.argv[1:9]
+path, name, kind, rc, secs, wd, log, cmd, bounded = sys.argv[1:10]
+rec = {"step": name, "kind": kind, "exit_code": int(rc), "seconds": int(secs),
+       "workdir": wd, "command": cmd, "log": log.split("/logs/", 1)[-1]}
+if int(bounded) and int(rc) in (124, 137):
+    rec["timed_out"] = True
 with open(path, "a") as f:
-    f.write(json.dumps({"step": name, "kind": kind, "exit_code": int(rc), "seconds": int(secs),
-                        "workdir": wd, "command": cmd, "log": log.split("/logs/", 1)[-1]}) + "\n")
+    f.write(json.dumps(rec) + "\n")
 PY
   if [ "$rc" -eq 0 ]; then echo "    ok (${name}, $((t1 - t0)) s)"; else
-    echo "    FAILED (${name}, exit $rc) — see logs/$name.log"; tail -n 15 "$log" | sed 's/^/    | /'
+    if [ "${#TIMEOUT[@]}" -gt 0 ] && { [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; }; then
+      echo "    TIMED OUT (${name}, limit ${STEP_TIMEOUT} s) — see logs/$name.log"
+    else
+      echo "    FAILED (${name}, exit $rc) — see logs/$name.log"
+    fi
+    tail -n 15 "$log" | sed 's/^/    | /'
     failures=$((failures + 1))
   fi
   return 0
