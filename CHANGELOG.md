@@ -16,8 +16,20 @@ Short form. Details, evidence and migration notes are in [RELEASE_NOTES.md](RELE
   64/128) over K/V tiles read through the block table. Tiles are converted to f16 as they load, from
   any of the three formats, so results carry f16 rounding (about 2e-3 × max|V|).
 - `kvx-format-bench` (kernel time only) and a `bench-formats` step in `run_gpu_validation.sh --full`.
-- Evidence so far is CPU emulation of the kernel sources (`emu/emu_formats.cpp`, `emu/emu_flash.cpp`).
-  The new GPU tests in `tests/kernel_gpu.rs` are written but **not yet run on a GPU**.
+- GPU evidence (Tesla T4, two MiniInfer sessions at c949b89, 2026-12-16): `kernel-gpu-tests` passed,
+  including the f16/int8 write, attention, long-context (to 65,537 positions) and rejection tests, and
+  so did the storage, Candle CUDA and real-model steps. CPU emulation of the kernel sources:
+  `emu/emu_formats.cpp`, `emu/emu_flash.cpp`.
+
+### Fixed
+- `run_gpu_validation.sh --full` seemed to hang for 8-10 h in `bench-formats`. It was not a GPU hang.
+  `kvx-format-bench` checked every row of each 512-row chunk against `reference::dense_attention`,
+  whose P·V loop read V one strided column per output element. Both sessions advanced at the same
+  rate, about 0.5 TFLOP of reference work per hour. Fixes:
+  - The reference now reads V row by row and spreads its rows over threads. Values are unchanged,
+    and a unit test compares against the old formulation.
+  - The bench checks 64 spread rows of each 512-row chunk.
+  - Every validation step now has a time limit (`KVX_STEP_TIMEOUT`, default 2400 s).
 
 ## 0.2.0 (release candidate, 2026-12-09; not yet tagged)
 

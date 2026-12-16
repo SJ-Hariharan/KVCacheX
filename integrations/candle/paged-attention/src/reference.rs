@@ -42,30 +42,70 @@ impl Shape {
 /// `q`: `[n][n_heads][head_dim]`; `k`, `v`: `[t][kv_heads][head_dim]` for `t < index_pos + n`.
 /// Query `i` attends positions `0 ..= index_pos + i`; head `h` reads KV head
 /// `h / (n_heads / kv_heads)`.
+///
+/// Every output element is the same f64 expression as before 2026-12-16 (scores, max, exp, sum
+/// over `t` in ascending order), so the values are identical (a unit test keeps the old
+/// formulation and compares bit patterns up to the sign of zero). Two changes made it fast enough for
+/// 512-row checks at 64K positions: V is read row by row (each `t` adds to all `head_dim`
+/// accumulators) instead of one strided column per output element, and the independent
+/// (query, head) rows are spread over threads.
 pub fn dense_attention(s: &Shape, q: &[f32], k: &[f32], v: &[f32], scale: f32) -> Vec<f32> {
     assert_eq!(q.len(), s.q_elems(), "q length");
     assert!(k.len() >= s.kv_elems() && v.len() >= s.kv_elems(), "k/v length");
     assert!(s.kv_heads > 0 && s.n_heads.is_multiple_of(s.kv_heads));
     let (hd, group) = (s.head_dim, s.n_heads / s.kv_heads);
-    let at = |x: &[f32], t: usize, kvh: usize, d: usize| x[(t * s.kv_heads + kvh) * hd + d] as f64;
     let mut out = vec![0f32; q.len()];
-    for i in 0..s.n {
+    let rows = s.n * s.n_heads;
+    if rows == 0 || hd == 0 {
+        return out;
+    }
+    // One (query, head) row: writes its head_dim outputs.
+    let row = |r: usize, dst: &mut [f32]| {
+        let (i, h) = (r / s.n_heads, r % s.n_heads);
         let len = s.index_pos + i + 1;
-        for h in 0..s.n_heads {
-            let kvh = h / group;
-            let qv = &q[(i * s.n_heads + h) * hd..][..hd];
-            let scores: Vec<f64> = (0..len)
-                .map(|t| (0..hd).map(|d| qv[d] as f64 * at(k, t, kvh, d)).sum::<f64>() * scale as f64)
-                .collect();
-            let m = scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-            let e: Vec<f64> = scores.iter().map(|x| (x - m).exp()).collect();
-            let z: f64 = e.iter().sum();
-            for d in 0..hd {
-                let acc: f64 = (0..len).map(|t| e[t] * at(v, t, kvh, d)).sum();
-                out[(i * s.n_heads + h) * hd + d] = (acc / z) as f32;
+        let kvh = h / group;
+        let qv = &q[r * hd..][..hd];
+        let scores: Vec<f64> = (0..len)
+            .map(|t| {
+                let kr = &k[(t * s.kv_heads + kvh) * hd..][..hd];
+                (0..hd).map(|d| qv[d] as f64 * kr[d] as f64).sum::<f64>() * scale as f64
+            })
+            .collect();
+        let m = scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+        let e: Vec<f64> = scores.iter().map(|x| (x - m).exp()).collect();
+        let z: f64 = e.iter().sum();
+        let mut acc = vec![0f64; hd];
+        for (t, &et) in e.iter().enumerate() {
+            let vr = &v[(t * s.kv_heads + kvh) * hd..][..hd];
+            for (a, &x) in acc.iter_mut().zip(vr) {
+                *a += et * x as f64;
             }
         }
+        for (o, a) in dst.iter_mut().zip(&acc) {
+            *o = (a / z) as f32;
+        }
+    };
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(rows);
+    // Small calls stay on this thread.
+    if threads <= 1 || rows * (s.index_pos + s.n) * hd < (1 << 22) {
+        for (r, dst) in out.chunks_mut(hd).enumerate() {
+            row(r, dst);
+        }
+        return out;
     }
+    let per = rows.div_ceil(threads);
+    std::thread::scope(|sc| {
+        for (c, part) in out.chunks_mut(per * hd).enumerate() {
+            let row = &row;
+            sc.spawn(move || {
+                for (j, dst) in part.chunks_mut(hd).enumerate() {
+                    row(c * per + j, dst);
+                }
+            });
+        }
+    });
     out
 }
 
@@ -597,6 +637,60 @@ mod tests {
             failures.len(),
             failures.join("\n")
         );
+    }
+
+    /// The pre-2026-12-16 formulation (one strided V column per output element), kept as the
+    /// oracle for the row-order, threaded `dense_attention`.
+    fn dense_attention_column_order(s: &Shape, q: &[f32], k: &[f32], v: &[f32], scale: f32) -> Vec<f32> {
+        let (hd, group) = (s.head_dim, s.n_heads / s.kv_heads);
+        let at = |x: &[f32], t: usize, kvh: usize, d: usize| x[(t * s.kv_heads + kvh) * hd + d] as f64;
+        let mut out = vec![0f32; q.len()];
+        for i in 0..s.n {
+            let len = s.index_pos + i + 1;
+            for h in 0..s.n_heads {
+                let kvh = h / group;
+                let qv = &q[(i * s.n_heads + h) * hd..][..hd];
+                let scores: Vec<f64> = (0..len)
+                    .map(|t| (0..hd).map(|d| qv[d] as f64 * at(k, t, kvh, d)).sum::<f64>() * scale as f64)
+                    .collect();
+                let m = scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+                let e: Vec<f64> = scores.iter().map(|x| (x - m).exp()).collect();
+                let z: f64 = e.iter().sum();
+                for d in 0..hd {
+                    let acc: f64 = (0..len).map(|t| e[t] * at(v, t, kvh, d)).sum();
+                    out[(i * s.n_heads + h) * hd + d] = (acc / z) as f32;
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn dense_attention_equals_the_column_order_formulation() {
+        // Small (single-thread path) and large enough for the threaded path.
+        for (n_heads, kv_heads, hd, index_pos, n) in [(4, 2, 16, 5, 3), (8, 2, 64, 1024, 64)] {
+            let s = Shape {
+                n_heads,
+                kv_heads,
+                head_dim: hd,
+                index_pos,
+                n,
+            };
+            let q: Vec<f32> = (0..s.q_elems())
+                .map(|i| ((i * 7919 % 1000) as f32 / 500.0) - 1.0)
+                .collect();
+            let k: Vec<f32> = (0..s.kv_elems())
+                .map(|i| ((i * 104729 % 997) as f32 / 498.5) - 1.0)
+                .collect();
+            let v: Vec<f32> = (0..s.kv_elems())
+                .map(|i| ((i * 1299709 % 991) as f32 / 495.5) - 1.0)
+                .collect();
+            let a = dense_attention(&s, &q, &k, &v, 0.125);
+            let b = dense_attention_column_order(&s, &q, &k, &v, 0.125);
+            for (i, (x, y)) in a.iter().zip(&b).enumerate() {
+                assert!(x == y && x.is_finite(), "element {i}: {x:e} vs {y:e}");
+            }
+        }
     }
 
     #[test]

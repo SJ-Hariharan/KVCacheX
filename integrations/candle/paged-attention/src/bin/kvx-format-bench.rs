@@ -5,7 +5,8 @@
 //! f16/int8 pools are written by the device write kernels. Each arm is checked against the dense
 //! reference before it is timed (split-K: atol 1e-4·sqrt(L/256) + rtol 1e-3 over the decoded
 //! values; flash: 2e-3 × max|V| over the decoded values rounded to f16) and the run fails on a
-//! mismatch. Timing: CUDA events around `iters` launches, `rounds` rounds, arms rotated each round;
+//! mismatch. Decode calls are checked in full; 512-row chunks on 64 spread rows (first and last
+//! included), since the CPU reference for all 512 rows at 32K-64K took hours. Timing: CUDA events around `iters` launches, `rounds` rounds, arms rotated each round;
 //! median and IQR per launch.
 //!
 //!   cargo run --release -p kvx-paged-attention --features standalone --bin kvx-format-bench -- \
@@ -279,29 +280,51 @@ fn run() -> Result<(), String> {
                         kern.forward_pool(pool, &layout, &query, &qd.as_view(), &mut out.as_view_mut())
                             .map_err(|e| e.to_string())
                     };
+                // Rows checked against the CPU reference: all of a decode call, 64 spread rows
+                // (first and last included) of a 512-row chunk. The full-row CPU reference for
+                // 512 rows at 32K-64K positions took hours (s21/s22); the kernel GPU tests check
+                // every row of their cases.
+                let check_rows: Vec<usize> = if nq <= 64 {
+                    (0..nq).collect()
+                } else {
+                    (0..64).map(|j| j * (nq - 1) / 63).collect()
+                };
+                let row_elems = nh * d;
+                let reference = |kd: &[f32], vd: &[f32]| -> Vec<f32> {
+                    let mut want = Vec::with_capacity(check_rows.len() * row_elems);
+                    for &r in &check_rows {
+                        let s1 = Shape {
+                            n: 1,
+                            index_pos: len - nq + r,
+                            ..shape
+                        };
+                        want.extend(dense_attention(
+                            &s1,
+                            &qh[r * row_elems..(r + 1) * row_elems],
+                            kd,
+                            vd,
+                            scale,
+                        ));
+                    }
+                    want
+                };
                 for (ai, &(kn, f, flash)) in arms.iter().enumerate() {
                     let kern = if flash { &mut kf } else { &mut k };
                     launch(kern, f, &mut out)?;
-                    let got = stream.clone_dtoh(&out).map_err(|e| e.to_string())?;
+                    let got_all = stream.clone_dtoh(&out).map_err(|e| e.to_string())?;
+                    let got: Vec<f32> = check_rows
+                        .iter()
+                        .flat_map(|&r| got_all[r * row_elems..(r + 1) * row_elems].iter().copied())
+                        .collect();
                     let (dk, dv) = &pools.dec[f];
                     let e = if flash {
                         let r = |x: &f32| f16_bits_to_f32(f32_to_f16_bits(*x));
                         let (rk, rv): (Vec<f32>, Vec<f32>) =
                             (dk.iter().map(r).collect(), dv.iter().map(r).collect());
                         let vmax = rv.iter().fold(0f32, |m, x| m.max(x.abs())) as f64;
-                        compare(
-                            &got,
-                            &dense_attention(&shape, &qh, &rk, &rv, scale),
-                            2e-3 * vmax,
-                            0.0,
-                        )
+                        compare(&got, &reference(&rk, &rv), 2e-3 * vmax, 0.0)
                     } else {
-                        compare(
-                            &got,
-                            &dense_attention(&shape, &qh, dk, dv, scale),
-                            1e-4 * (len as f64 / 256.0).sqrt(),
-                            1e-3,
-                        )
+                        compare(&got, &reference(dk, dv), 1e-4 * (len as f64 / 256.0).sqrt(), 1e-3)
                     };
                     if !e.ok() {
                         return Err(format!("{name} L{len} n{nq} {kn}/{}: mismatch {e:?}", fname[f]));
