@@ -198,6 +198,24 @@ pub fn encode_checked(format: StorageFormat, src: &[f32], dst: &mut [u16]) -> Re
     Ok(())
 }
 
+/// Encodes finite CUDA binary16 payloads using the same IEEE round-to-nearest-even codec as the
+/// host storage. CUDA pools intentionally allow overflow and non-finite values just like F32;
+/// use [`encode_checked`] when the checked CPU storage policy is desired.
+pub fn encode_f16(src: &[f32], dst: &mut [u16]) {
+    assert_eq!(src.len(), dst.len());
+    for (d, &s) in dst.iter_mut().zip(src) {
+        *d = f32_to_f16_bits(s);
+    }
+}
+
+/// Decodes IEEE binary16 payloads into exact `f32` values.
+pub fn decode_f16(src: &[u16], dst: &mut [f32]) {
+    assert_eq!(src.len(), dst.len());
+    for (d, &s) in dst.iter_mut().zip(src) {
+        *d = f16_bits_to_f32(s);
+    }
+}
+
 /// Decodes 16-bit `src` of `format` (F16 or BF16) into `dst`.
 pub fn decode(format: StorageFormat, src: &[u16], dst: &mut [f32]) {
     assert_eq!(src.len(), dst.len());

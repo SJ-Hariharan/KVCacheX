@@ -2,6 +2,12 @@
 
 Short form. Details, evidence and migration notes are in [RELEASE_NOTES.md](RELEASE_NOTES.md).
 
+## Unreleased
+
+### Added
+- CUDA storage can allocate F16 and int8 payload buffers and transfer host slots through the existing
+  half and int8 codecs. Fused split-K reads, device-side int8 writes, and GPU validation are pending.
+
 ## 0.2.0 (release candidate, 2026-12-09; not yet tagged)
 
 ### Added

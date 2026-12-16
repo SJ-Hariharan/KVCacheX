@@ -30,7 +30,7 @@ else following [GPU_VALIDATION.md](GPU_VALIDATION.md). Nothing is independently 
 | component | status | evidence |
 |---|---|---|
 | memory geometry (MHA / GQA / MQA; dtype sizes) | implemented | CPU-verified (estimates; real pools report `storage_bytes`) |
-| storage formats: f32 / f16 / bf16 on the CPU (checked round-to-nearest-even conversions, exact byte accounting) | implemented | CPU-verified (exhaustive over all 65,536 half patterns); CUDA storage is f32 only |
+| storage formats: f32 / f16 / bf16 on the CPU and f32 / f16 / int8 buffers in CUDA storage | partially implemented | CPU codecs are verified; CUDA F16/int8 host transfer support is implemented, while fused attention reads, device int8 writes, and GPU execution remain pending |
 | int8 KV (`QuantizedKvStorage`: per-token-per-head absmax, f32 residual for unsealed blocks) | implemented, CPU reference | CPU-verified; quality vs native on stories15M in [results/candle-kv-variants/](results/candle-kv-variants/QUALITY.md). Not KIVI; no GPU kernel |
 | cache identity (`ModelIdentity` + exactly interned `RequestIdentity`: tenant, adapter, salt) | implemented | CPU-verified; see [docs/security.md](docs/security.md) |
 | CPU paged attention (`PagedKvCache::attend`: causal prefill/decode, GQA/MQA, sliding window, block-table walk) | implemented, reference (untuned) | CPU-verified vs a dense f64 reference and, end to end, vs Candle's native cache (greedy text identical on stories15M) |

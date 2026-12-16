@@ -138,7 +138,7 @@ impl QuantizedKvStorage {
             .is_some_and(|&s| s != NIL)
     }
 
-    fn quantize_into(src: &[f32], q: &mut [i8], scales: &mut [f32], head_dim: usize) {
+    pub(crate) fn quantize_into(src: &[f32], q: &mut [i8], scales: &mut [f32], head_dim: usize) {
         for ((x, qq), s) in src
             .chunks_exact(head_dim)
             .zip(q.chunks_exact_mut(head_dim))
@@ -159,7 +159,7 @@ impl QuantizedKvStorage {
         }
     }
 
-    fn dequantize_into(q: &[i8], scales: &[f32], out: &mut [f32], head_dim: usize) {
+    pub(crate) fn dequantize_into(q: &[i8], scales: &[f32], out: &mut [f32], head_dim: usize) {
         for ((o, qq), &s) in out
             .chunks_exact_mut(head_dim)
             .zip(q.chunks_exact(head_dim))

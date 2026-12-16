@@ -682,7 +682,7 @@ fn paged_attention_reads_pools_written_by_paged_kv_cache() {
             };
             kernel
                 .forward(
-                    c.storage().device_buffer(),
+                    c.storage().device_buffer().expect("f32 test pool"),
                     &layout,
                     &query,
                     &q.as_view(),

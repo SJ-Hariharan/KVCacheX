@@ -244,7 +244,11 @@ impl KvTensors for KvState<CudaKvStorage> {
         let q = q.contiguous()?;
         let y = q.apply_op1_no_bwd(&PagedAttend {
             kernel: RefCell::new(kernel),
-            pool: self.cache.storage().device_buffer(),
+            pool: self
+                .cache
+                .storage()
+                .device_buffer()
+                .expect("paged attention currently requires F32 pool storage"),
             layout,
             table,
             layer: layer as usize,
