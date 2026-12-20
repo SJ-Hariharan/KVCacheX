@@ -254,6 +254,7 @@ Recorded runs in this repository:
 
 | GPU | date (UTC) | commit | mode | status | directory |
 |---|---|---|---|---|---|
+| Tesla T4 (Kaggle) | 2026-12-20 | `6064bdb` | full | PASS | [`results/gpu-validation/tesla-t4-20261220T174401Z-6064bdb305e7/`](results/gpu-validation/tesla-t4-20261220T174401Z-6064bdb305e7/benchmark-summary.md) (summary, run info and the `bench-formats` log; see its `TRANSFER.md`) |
 | Tesla T4 (Kaggle) | 2026-12-11 | `9baf876` | full | PASS | [`results/gpu-validation/tesla-t4-20261211T165252Z-9baf8767c4cf/`](results/gpu-validation/tesla-t4-20261211T165252Z-9baf8767c4cf/benchmark-summary.md) (all logs; large raw sample files listed by sha256, see its `TRANSFER.md`) |
 | Tesla T4 (Kaggle) | 2026-12-09 | `92dd8a0` | full | PASS | [`results/gpu-validation/tesla-t4-20261209T185215Z-92dd8a05bb03/`](results/gpu-validation/tesla-t4-20261209T185215Z-92dd8a05bb03/benchmark-summary.md) (summary files only; see its `TRANSFER.md`) |
 

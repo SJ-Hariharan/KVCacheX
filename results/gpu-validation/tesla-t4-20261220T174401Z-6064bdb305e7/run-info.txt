@@ -1,0 +1,6 @@
+mode=full device=0 skip_model=0 allow_dirty=0
+commit=6064bdb305e76b677f2f4b2046b53eeebced9250
+branch=HEAD
+started_utc=20261220T174401Z
+--- git status (tracked) ---
+--- git diff --stat ---
