@@ -66,6 +66,14 @@ jobs:
             for f in f32_d64 f32_d128 f16_d64 f16_d128 i8_d64 i8_d128; do
               grep -q "kvx_flash_prefill_$f" "/tmp/kvx_fl_${arch}.ptx"
             done
+            # Batched paged decode + batched writes (its own NVRTC module).
+            nvcc --ptx -arch="$arch" -o "/tmp/kvx_b_${arch}.ptx" "$src/kernel_batch.cu"
+            for f in f32_d64 f32_d128 f32_d256 f16_d64 f16_d128 f16_d256 i8_d64 i8_d128 i8_d256; do
+              grep -q "kvx_batch_decode_$f" "/tmp/kvx_b_${arch}.ptx"
+            done
+            for f in kvx_batch_combine_f32 kvx_batch_write_f32 kvx_batch_write_f16 kvx_batch_write_i8; do
+              grep -q "$f" "/tmp/kvx_b_${arch}.ptx"
+            done
             echo "ok $arch"
           done
       - name: KVCacheX core with the CUDA backend (clippy, all targets)

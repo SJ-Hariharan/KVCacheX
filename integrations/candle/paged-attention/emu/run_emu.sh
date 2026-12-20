@@ -14,3 +14,7 @@ ${CXX:-clang++} -std=c++20 -O2 -pthread -Wall -Wno-unknown-pragmas -o "$out2" "$
 out3=${TMPDIR:-/tmp}/kvx_emu_flash
 ${CXX:-clang++} -std=c++20 -O2 -pthread -Wall -Wno-unknown-pragmas -o "$out3" "$here/emu_flash.cpp"
 "$out3"
+# Batched paged decode + batched writes (kernel_batch.cu), differential vs the split-K kernel.
+out4=${TMPDIR:-/tmp}/kvx_emu_batch
+${CXX:-clang++} -std=c++20 -O2 -pthread -Wall -Wno-unknown-pragmas -o "$out4" "$here/emu_batch.cpp"
+"$out4"

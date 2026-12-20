@@ -760,6 +760,23 @@ impl PagedKvCache<cuda::CudaKvStorage> {
         Ok((table, &mut self.storage))
     }
 
+    /// Batched form of [`Self::device_write_target`] for one decode step: checks every
+    /// `(seq, pos)` exactly as that method does (slot reserved, position not yet computed, block
+    /// writable: copy-on-write already happened in [`Self::append_tokens`]) and returns the
+    /// storage. The caller must write only those positions (through the sequences' block
+    /// tables, e.g. one `kvx-paged-attention` batch plan), on [`cuda::CudaKvStorage::stream`].
+    /// The checks are O(writes) and allocate nothing, so a runtime can call this once per layer.
+    pub fn device_batch_write_target(
+        &mut self,
+        writes: &[(SeqId, usize)],
+    ) -> Result<&mut cuda::CudaKvStorage, CacheError> {
+        self.check_poison()?;
+        for &(seq, pos) in writes {
+            self.manager.writable_slot(seq, pos)?;
+        }
+        Ok(&mut self.storage)
+    }
+
     /// Device-to-device version of [`PagedKvCache::write_range`]: K/V for positions
     /// `start..start + n` of one layer come from device buffers (`n = k.len() / token_width`).
     /// Copies are queued on the storage's stream; nothing crosses PCIe.

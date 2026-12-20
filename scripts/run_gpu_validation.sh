@@ -151,6 +151,7 @@ step kvx-gpu-info test "$ROOT" cargo run --locked --release -p kvx --features cu
 # C. Paged-attention kernel vs the CPU reference (no Candle needed; NVRTC at run time).
 step kernel-reference-cpu-tests test "$CANDLE" cargo test --locked --release -p kvx-paged-attention --features standalone
 step kernel-gpu-tests test "$CANDLE" cargo test --locked --release -p kvx-paged-attention --features gpu-tests --test kernel_gpu -- --test-threads=1 --nocapture
+step batch-gpu-tests test "$CANDLE" cargo test --locked --release -p kvx-paged-attention --features gpu-tests --test batch_gpu -- --test-threads=1 --nocapture
 # D. Candle integration: CPU reference, then CUDA (needs nvcc to build Candle's kernels).
 step candle-cpu-tests test "$CANDLE" cargo test --locked --release
 step candle-cuda-tests test "$CANDLE" cargo test --locked --release --features cuda --test gpu -- --test-threads=1
@@ -175,6 +176,9 @@ if [ "$mode" = "full" ]; then
   # 512-row prefill chunk through split-K vs the paged flash kernel, Llama-3.x attention shapes.
   step bench-formats bench "$CANDLE" cargo run --locked --release -p kvx-paged-attention --features standalone \
     --bin kvx-format-bench -- --device "$device" --rounds 5 --json "$RUN/bench/formats.json"
+  # B3. Batched vs per-sequence paged decode (attention part of a decode step, host cost included).
+  step bench-batch bench "$CANDLE" cargo run --locked --release -p kvx-paged-attention --features standalone \
+    --bin kvx-batch-bench -- --device "$device" --rounds 5 --json "$RUN/bench/batch.json"
   # C. End-to-end Candle integration (stories15M, f32): native CUDA vs KVCacheX CUDA, paged and gather.
   if [ "$skip_model" -eq 1 ]; then
     not_run bench-e2e bench "--skip-model"

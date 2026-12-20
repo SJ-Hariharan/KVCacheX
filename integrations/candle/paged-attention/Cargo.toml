@@ -38,6 +38,11 @@ required-features = ["standalone"]
 name = "kvx-format-bench"
 required-features = ["standalone"]
 
+[[bin]]
+# Batched vs per-sequence paged decode (attention part of a decode step, host launch cost included).
+name = "kvx-batch-bench"
+required-features = ["standalone"]
+
 [dependencies]
 cudarc = { version = "=0.19.10", default-features = false, features = ["std", "driver", "nvrtc"] }
 

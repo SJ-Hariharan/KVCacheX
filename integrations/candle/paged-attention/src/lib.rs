@@ -25,6 +25,7 @@ use cudarc::driver::{
 };
 use cudarc::nvrtc::{CompileOptions, Ptx};
 
+pub mod batch;
 pub mod reference;
 
 /// CUDA source of the reference kernel ([`Algorithm::Reference`]).
@@ -267,6 +268,9 @@ pub enum KvPool<'a> {
 /// plain device copies by KVCacheX itself).
 #[derive(Debug)]
 pub enum KvPoolMut<'a> {
+    /// Only [`batch::BatchDecoder::write`] takes an f32 pool ([`PagedAttention::write_kv`]
+    /// rejects it: KVCacheX writes f32 pools with device copies).
+    F32(&'a mut CudaSlice<f32>),
     F16(&'a mut CudaSlice<u16>),
     Int8 {
         q: &'a mut CudaSlice<i8>,
@@ -809,6 +813,11 @@ impl PagedAttention {
         let (plane, block_elems, total) = layout.sizes()?;
         let width = layout.kv_heads * layout.head_dim;
         let elems = match &pool {
+            KvPoolMut::F32(_) => {
+                return Err(invalid(
+                    "write_kv takes f16/int8 pools; KVCacheX writes f32 pools with device copies",
+                ))
+            }
             KvPoolMut::F16(b) => b.len(),
             KvPoolMut::Int8 { q, scales } => {
                 if scales.len() != total / layout.head_dim {
@@ -867,6 +876,7 @@ impl PagedAttention {
             .as_ref()
             .ok_or_else(|| invalid("block table buffer missing"))?;
         match pool {
+            KvPoolMut::F32(_) => return Err(invalid("f32 pool on the f16/int8 write path")),
             KvPoolMut::F16(buf) => {
                 let func = self
                     .write_f16
