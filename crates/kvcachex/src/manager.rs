@@ -509,6 +509,17 @@ impl CacheManager {
         Ok((b, off))
     }
 
+    /// [`Self::writable_slot`] with the "not shared" invariant checked in release builds too:
+    /// a block referenced by more than one sequence is rejected as read-only (callers that write
+    /// many sequences at once, e.g. the batched device write, cannot rely on a debug assertion).
+    pub fn exclusive_writable_slot(&self, seq: SeqId, pos: usize) -> Result<(BlockId, u32), CacheError> {
+        let (b, off) = self.writable_slot(seq, pos)?;
+        if self.pool.ref_count(b.index()) != 1 {
+            return Err(CacheError::ReadOnlyPosition { seq, pos });
+        }
+        Ok((b, off))
+    }
+
     /// Drops cached content from free blocks (e.g. after a model weight change).
     pub fn clear_prefix_cache(&mut self) -> u32 {
         self.pool.clear_cached_free()
@@ -829,6 +840,21 @@ mod tests {
         assert!(m.writable_slot(a.seq, 1).is_err());
         assert!(m.writable_slot(a.seq, 2).is_ok());
         assert!(m.writable_slot(a.seq, 4).is_err());
+    }
+
+    #[test]
+    fn exclusive_writable_slot_matches_writable_slot_on_unshared_blocks() {
+        // The shared-block branch is defensive: through the public API a position >= computed
+        // is never in a shared block (fork needs a fully computed parent; append copies on
+        // write). Here: same answers as writable_slot for unshared blocks.
+        let mut m = mgr(16, 4, true);
+        let a = m.create_sequence(0, &prompt(6, 0)).unwrap();
+        m.mark_computed(a.seq, 4).unwrap();
+        assert!(m.exclusive_writable_slot(a.seq, 3).is_err());
+        assert_eq!(
+            m.exclusive_writable_slot(a.seq, 4).unwrap(),
+            m.writable_slot(a.seq, 4).unwrap()
+        );
     }
 
     #[test]

@@ -771,8 +771,18 @@ impl PagedKvCache<cuda::CudaKvStorage> {
         writes: &[(SeqId, usize)],
     ) -> Result<&mut cuda::CudaKvStorage, CacheError> {
         self.check_poison()?;
+        let mut slots = Vec::with_capacity(writes.len());
         for &(seq, pos) in writes {
-            self.manager.writable_slot(seq, pos)?;
+            let (b, off) = self.manager.exclusive_writable_slot(seq, pos)?;
+            slots.push(((b.index(), off), seq, pos));
+        }
+        // Two writes to one physical slot would race in the batched kernel.
+        slots.sort_unstable_by_key(|s| s.0);
+        if let Some(w) = slots.windows(2).find(|w| w[0].0 == w[1].0) {
+            return Err(CacheError::ReadOnlyPosition {
+                seq: w[1].1,
+                pos: w[1].2,
+            });
         }
         Ok(&mut self.storage)
     }
