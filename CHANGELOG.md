@@ -15,6 +15,10 @@ Short form. Details, evidence and migration notes are in [RELEASE_NOTES.md](RELE
   the codec functions in `storage::format` were split into `check`, `encode_*` and `decode_*`.
 - Int8 storage rejects values above 3.4e38, which would have decoded to infinity.
 
+### Fixed
+- A prompt returning to a nearly full host tier: the blocks its admission evicted pushed its own entries out of the
+  tier before they were restored. Those entries are now kept. (Results were correct, but recomputed.)
+
 ### Added
 - `tests/stored_bits.rs`: random creates, appends, forks, copy-on-write, evictions and restores leave the stored
   bits of every position equal to a direct encoding of its K/V, in all four formats.

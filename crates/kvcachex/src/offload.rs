@@ -42,7 +42,7 @@
 //! There is no asynchronous prefetch, no pinned-memory path for CUDA and no disk or remote tier;
 //! see `docs/design.md`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Instant;
 
 use crate::error::CacheError;
@@ -174,12 +174,13 @@ impl HostTier {
         self.free.push(slot);
     }
 
-    /// A free slot, evicting the least recently used entry if needed. `None` if capacity is 0.
-    fn alloc(&mut self) -> Option<usize> {
+    /// A free slot, evicting the least recently used entry whose content id is not in `keep` if needed.
+    fn alloc(&mut self, keep: &HashSet<u64>) -> Option<usize> {
         if let Some(s) = self.free.pop() {
             return Some(s);
         }
-        let (_, &slot) = self.lru.iter().next()?;
+        let droppable = |s: &&usize| !keep.contains(&self.slots[**s].as_ref().expect("live").cid);
+        let &slot = self.lru.values().find(droppable)?;
         self.drop_slot(slot);
         self.stats.host_evictions += 1;
         self.free.pop()
@@ -258,12 +259,17 @@ impl<S: KvStorage> PagedKvCache<S> {
     }
 
     /// Copies blocks the last manager call evicted into the host tier. Must run before any
-    /// write or copy into those blocks.
-    pub(crate) fn offload_evicted(&mut self) -> Result<(), CacheError> {
+    /// write or copy into those blocks. `admitted` names the sequence whose admission caused the
+    /// evictions: what [`Self::restore_from_host`] will look up for it is not dropped to make room.
+    pub(crate) fn offload_evicted(&mut self, admitted: Option<(SeqId, u64)>) -> Result<(), CacheError> {
         let evicted = self.manager.take_evictions();
         if evicted.is_empty() || self.host.is_none() {
             return Ok(());
         }
+        let keep = match admitted {
+            Some((seq, namespace)) => self.restorable(seq, namespace, &evicted)?,
+            None => HashSet::new(),
+        };
         for EvictedBlock {
             block,
             namespace,
@@ -279,7 +285,7 @@ impl<S: KvStorage> PagedKvCache<S> {
                 host.stats.offload_dedup += 1;
                 continue;
             }
-            let Some(slot) = host.alloc() else {
+            let Some(slot) = host.alloc(&keep) else {
                 host.stats.offload_failures += 1;
                 continue;
             };
@@ -320,6 +326,38 @@ impl<S: KvStorage> PagedKvCache<S> {
             host.stats.offload_ns += nanos(t0);
         }
         Ok(())
+    }
+
+    /// Content ids of the full blocks that continue the resident prefix of `seq`, in the tier or among
+    /// the blocks `evicted` just now.
+    fn restorable(
+        &self,
+        seq: SeqId,
+        namespace: u64,
+        evicted: &[EvictedBlock],
+    ) -> Result<HashSet<u64>, CacheError> {
+        let tier = &self.host.as_ref().expect("checked by the caller").index;
+        let slots = &self.host.as_ref().expect("checked by the caller").slots;
+        let (mut parent_cid, published) = self.manager.prefix_chain(seq)?;
+        let bs = self.manager.config().block_size as usize;
+        let mut keep = HashSet::new();
+        for tokens in self.manager.tokens(seq)?.chunks_exact(bs).skip(published) {
+            let key = Key {
+                namespace,
+                parent_cid,
+                tokens: tokens.to_vec(),
+            };
+            let is_next = |e: &&EvictedBlock| {
+                (e.namespace, e.parent_cid, &e.tokens[..]) == (namespace, parent_cid, tokens)
+            };
+            let in_tier = tier.get(&key).map(|&s| slots[s].as_ref().expect("live slot").cid);
+            let Some(cid) = in_tier.or_else(|| evicted.iter().find(is_next).map(|e| e.cid)) else {
+                break;
+            };
+            keep.insert(cid);
+            parent_cid = cid;
+        }
+        Ok(keep)
     }
 
     /// After admission: restores consecutive full prompt blocks from the host tier. Returns the
@@ -415,6 +453,30 @@ mod tests {
             for layer in 0..2 {
                 c.read_into(seq, pos, layer, &mut k, &mut v).unwrap();
                 assert_eq!(k, kv(t, pos, layer), "pos {pos} layer {layer}");
+            }
+        }
+    }
+
+    /// The blocks a returning prompt evicts must not push its own blocks out of a full tier.
+    #[test]
+    fn admission_keeps_the_entries_it_will_restore() {
+        let cfg = CacheConfig {
+            block_size: 4,
+            num_blocks: 4,
+            enable_prefix_caching: true,
+        };
+        let mut c = PagedKvCache::new_cpu(&geom(), cfg);
+        c.enable_host_tier(4).unwrap();
+        let (p1, p2): (Vec<u32>, Vec<u32>) = ((1..=16).collect(), (100..116).collect());
+        for round in 0..3 {
+            for p in [&p1, &p2] {
+                let a = admit(&mut c, 0, p);
+                // The tier has room for one prompt; it keeps the one that was offloaded first.
+                let restored = round > 0 && p == &p1;
+                assert_eq!(a.cached_tokens, if restored { 16 } else { 0 }, "round {round}");
+                verify(&c, a.seq, p);
+                c.release(a.seq).unwrap();
+                c.host_tier().unwrap().check_invariants().unwrap();
             }
         }
     }

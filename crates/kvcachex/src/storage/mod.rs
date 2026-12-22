@@ -606,7 +606,7 @@ impl<S: KvStorage> PagedKvCache<S> {
     fn admit(&mut self, namespace: u64, prompt: &[u32]) -> Result<Admission, CacheError> {
         self.check_poison()?;
         let mut adm = self.manager.create_sequence(namespace, prompt)?;
-        self.offload_evicted()?;
+        self.offload_evicted(Some((adm.seq, namespace)))?;
         adm.cached_tokens += self.restore_from_host(&adm, namespace)?;
         Ok(adm)
     }
@@ -620,7 +620,7 @@ impl<S: KvStorage> PagedKvCache<S> {
         self.check_poison()?;
         let copies = self.manager.append_tokens(seq, tokens)?;
         // Evicted blocks may be copy targets: offload their old contents first.
-        self.offload_evicted()?;
+        self.offload_evicted(None)?;
         for c in copies {
             if let Err(e) = self.storage.copy_block(c) {
                 self.set_poison(&e);
