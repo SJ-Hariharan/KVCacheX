@@ -21,10 +21,8 @@ use std::fmt;
 /// Element type of K/V values **for memory estimates**.
 ///
 /// This only sizes estimates (`kvx estimate`, the simulator's byte budget); it does not choose
-/// how a pool stores values. Real pools: [`crate::CpuKvStorage`] stores `f32`, `f16` or `bf16`
-/// ([`crate::StorageFormat`]); [`crate::QuantizedKvStorage`] stores int8 plus scales (sized by
-/// [`crate::KvStorage::storage_bytes`], not by `Int8` here, which ignores scales); `CudaKvStorage`
-/// stores `f32` only. There is no fp8 store.
+/// how a pool stores values; that is [`crate::StorageFormat`], whose int8 format also needs a scale per
+/// head vector ([`crate::KvStorage::storage_bytes`] counts it). There is no fp8 store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DType {
     /// 32-bit floating-point element, four bytes.

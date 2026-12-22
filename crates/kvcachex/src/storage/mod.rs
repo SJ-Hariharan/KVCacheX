@@ -3,7 +3,7 @@
 //! [`CacheManager`] decides *where* each token's KV lives. A [`KvStorage`] backend holds the
 //! values. Backends:
 //!
-//! * [`CpuKvStorage`]: host memory, the reference backend (always available).
+//! * [`CpuKvStorage`]: host memory (always available).
 //! * `CudaKvStorage` (feature `cuda`): one device allocation per cache on an NVIDIA GPU. KV values
 //!   stay on the device. Copy-on-write block copies run device-to-device. Only explicit
 //!   writes and reads cross PCIe.
@@ -11,9 +11,10 @@
 //! # Contract (see ADR-0005)
 //!
 //! * Layout of one block (row-major): `[layer][K=0|V=1][slot][kv_head * head_dim]`. The API
-//!   exchanges `f32`; a backend stores elements in its [`StorageFormat`] (`f32`, `f16` or
-//!   `bf16`, see [`mod@format`]) or, for [`quant::QuantizedKvStorage`], as packed int8 plus scales.
+//!   exchanges `f32`; a backend stores elements in its [`StorageFormat`] (see [`mod@format`]).
 //!   [`KvStorage::storage_bytes`] reports the bytes actually held.
+//! * **Values are converted once, when written.** `copy_block` and moves to and from a host tier keep
+//!   the stored bits, so a reader cannot tell how a position reached its block.
 //! * Writes and reads cover `n >= 1` *consecutive slots of one block and one layer*, which are
 //!   contiguous in this layout. A backend can move them with one transfer per K/V plane.
 //! * Reads copy into caller buffers (`read_slots_into`). Borrowed access to stored values exists
@@ -30,7 +31,6 @@ mod cpu;
 #[cfg(feature = "cuda-api")]
 pub mod cuda;
 pub mod format;
-pub mod quant;
 
 use std::fmt;
 use std::sync::OnceLock;
@@ -151,8 +151,7 @@ pub trait KvStorage {
         self.layout().width
     }
 
-    /// Physical element format of stored values. Quantized backends report the format of their
-    /// full-precision residual and describe themselves through their own API.
+    /// Physical format of stored values.
     fn format(&self) -> StorageFormat {
         StorageFormat::F32
     }
@@ -190,6 +189,51 @@ pub trait KvStorage {
 
     /// Waits for queued operations and reports deferred device errors.
     fn synchronize(&self) -> Result<(), StorageError> {
+        Ok(())
+    }
+
+    /// Empty host storage in which [`crate::offload`] keeps up to `num_blocks` evicted blocks of this one.
+    /// By default `f32`, from which every [`StorageFormat`] gets its stored bits back.
+    fn new_host_tier(&self, num_blocks: u32) -> Result<CpuKvStorage, StorageError> {
+        let layout = BlockLayout {
+            num_blocks: num_blocks as usize,
+            ..*self.layout()
+        };
+        CpuKvStorage::with_layout(layout, StorageFormat::F32, 1)
+    }
+
+    /// Copies a whole block to block `slot` of `tier`, which [`Self::new_host_tier`] made.
+    ///
+    /// The default goes through `f32`. Overriding this, [`Self::import_block`] and
+    /// [`Self::new_host_tier`] to move stored bytes saves conversions and tier memory.
+    fn export_block(
+        &self,
+        block: BlockId,
+        tier: &mut CpuKvStorage,
+        slot: BlockId,
+    ) -> Result<(), StorageError> {
+        let l = *self.layout();
+        let (mut k, mut v) = (vec![0f32; l.plane_elems()], vec![0f32; l.plane_elems()]);
+        for layer in 0..l.layers as u32 {
+            self.read_slots_into(block, 0, layer, &mut k, &mut v)?;
+            tier.write_slots(slot, 0, layer, &k, &v)?;
+        }
+        Ok(())
+    }
+
+    /// Copies block `slot` of `tier` back into `block`; the inverse of [`Self::export_block`].
+    fn import_block(
+        &mut self,
+        block: BlockId,
+        tier: &CpuKvStorage,
+        slot: BlockId,
+    ) -> Result<(), StorageError> {
+        let l = *self.layout();
+        let (mut k, mut v) = (vec![0f32; l.plane_elems()], vec![0f32; l.plane_elems()]);
+        for layer in 0..l.layers as u32 {
+            tier.read_slots_into(slot, 0, layer, &mut k, &mut v)?;
+            self.write_slots(block, 0, layer, &k, &v)?;
+        }
         Ok(())
     }
 }
@@ -377,7 +421,7 @@ impl PagedKvCache<CpuKvStorage> {
             .expect("storage built for this config")
     }
 
-    /// Host cache storing values in `format` (`f32`, `f16` or `bf16`).
+    /// Host cache storing values in `format`.
     pub fn new_cpu_with_format(
         geom: &ModelGeometry,
         cfg: CacheConfig,
@@ -390,7 +434,7 @@ impl PagedKvCache<CpuKvStorage> {
     /// Zero-copy views of the K/V of positions `range` of `seq` in `layer`, one [`KvRun`] per
     /// block the range touches, in position order. One block-table walk for the whole range
     /// (instead of one lookup per position, as [`Self::read`] does), and it works for every host
-    /// format: the runs borrow the stored values (`f32`, or F16/BF16 codes) without decoding.
+    /// format: the runs borrow the stored values without decoding.
     ///
     /// Every position in `range` must be below the sequence length. As with
     /// [`Self::read_range_into`], positions that were never written hold stale contents.

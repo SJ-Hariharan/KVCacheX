@@ -1,4 +1,4 @@
-//! Host-memory reference backend.
+//! Host-memory storage: `f32`, `f16`, `bf16` or int8.
 
 use super::format::{self, StorageFormat};
 use super::{BlockLayout, KvStorage, Residency, StorageError};
@@ -6,22 +6,31 @@ use crate::geometry::ModelGeometry;
 use crate::manager::BlockCopy;
 use crate::pool::BlockId;
 
-/// Physical buffer: `f32`, or 16-bit codes of an F16/BF16 [`StorageFormat`].
+/// Physical buffers, one variant per [`StorageFormat`].
 #[derive(Debug)]
 enum Buf {
     F32(Vec<f32>),
-    Half(Vec<u16>, StorageFormat),
+    F16(Vec<u16>),
+    BF16(Vec<u16>),
+    /// One scale per `head_dim` codes, both in layout order.
+    Int8 {
+        q: Vec<i8>,
+        scales: Vec<f32>,
+    },
 }
 
-/// KV storage in one contiguous host allocation, indexed by physical block.
+/// KV storage in host memory, indexed by physical block.
 ///
-/// Values are held in a [`StorageFormat`]: `f32` (default, exact) or F16/BF16 (half the bytes;
-/// writes round to nearest even and reject finite values the format cannot represent, see
-/// [`super::format`]). The API always exchanges `f32`.
+/// Values are held in a [`StorageFormat`]. A value is converted **once**, when it is written;
+/// after that, copy-on-write copies and moves to and from the host offload tier copy the stored
+/// bytes. What a reader sees therefore never depends on how a position reached its block. Writes
+/// that the format cannot represent are rejected before anything is stored (see
+/// [`super::format`]). The API exchanges `f32`; [`Self::read_slots_ref`] borrows the stored form.
 #[derive(Debug)]
 pub struct CpuKvStorage {
     data: Buf,
     layout: BlockLayout,
+    head_dim: usize,
 }
 
 impl CpuKvStorage {
@@ -45,35 +54,124 @@ impl CpuKvStorage {
         format: StorageFormat,
     ) -> Result<Self, StorageError> {
         let layout = BlockLayout::new(geom, block_size, num_blocks);
-        let len = layout.total_elems()?;
-        len.checked_mul(format.bytes_per_elem())
-            .ok_or(StorageError::SizeOverflow)?;
-        let data = match format {
-            StorageFormat::F32 => Buf::F32(vec![0.0; len]),
-            f => Buf::Half(vec![0; len], f),
-        };
-        Ok(CpuKvStorage { data, layout })
+        Self::with_layout(layout, format, geom.head_dim as usize)
     }
 
-    /// Bytes of K/V payload actually allocated.
+    pub(crate) fn with_layout(
+        layout: BlockLayout,
+        format: StorageFormat,
+        head_dim: usize,
+    ) -> Result<Self, StorageError> {
+        let len = layout.total_elems()?;
+        len.checked_mul(4).ok_or(StorageError::SizeOverflow)?;
+        let data = match format {
+            StorageFormat::F32 => Buf::F32(vec![0.0; len]),
+            StorageFormat::F16 => Buf::F16(vec![0; len]),
+            StorageFormat::BF16 => Buf::BF16(vec![0; len]),
+            StorageFormat::Int8 => {
+                if head_dim == 0 || !layout.width.is_multiple_of(head_dim) {
+                    return Err(StorageError::Unsupported(format!(
+                        "int8 storage with head_dim {head_dim} and token width {}",
+                        layout.width
+                    )));
+                }
+                Buf::Int8 {
+                    q: vec![0; len],
+                    scales: vec![0.0; len / head_dim],
+                }
+            }
+        };
+        Ok(CpuKvStorage {
+            data,
+            layout,
+            head_dim,
+        })
+    }
+
+    /// Bytes of K/V payload actually allocated (int8: codes and scales).
     pub fn bytes(&self) -> usize {
         match &self.data {
             Buf::F32(d) => d.len() * 4,
-            Buf::Half(d, _) => d.len() * 2,
+            Buf::F16(d) | Buf::BF16(d) => d.len() * 2,
+            Buf::Int8 { q, scales } => q.len() + scales.len() * 4,
         }
     }
 
     /// Zero-copy view of one slot's K and V. Host-only, and only for `f32` storage: other formats
-    /// return [`StorageError::Unsupported`] (use [`KvStorage::read_slots_into`]).
+    /// return [`StorageError::Unsupported`] (use [`Self::read_slots_ref`]).
     pub fn read(&self, block: BlockId, slot: u32, layer: u32) -> Result<(&[f32], &[f32]), StorageError> {
-        let w = self.layout.width;
-        let (k, v, n) = self.layout.slot_range(block, slot, layer, w, w)?;
-        match &self.data {
-            Buf::F32(d) => Ok((&d[k..k + n], &d[v..v + n])),
-            Buf::Half(_, f) => Err(StorageError::Unsupported(format!(
-                "borrowed f32 reads from {f} storage"
+        match self.read_slots_ref(block, slot, layer, 1)? {
+            (SlotsRef::F32(k), SlotsRef::F32(v)) => Ok((k, v)),
+            (k, _) => Err(StorageError::Unsupported(format!(
+                "borrowed f32 reads from {} storage",
+                k.format()
             ))),
         }
+    }
+
+    /// Zero-copy view of `n` consecutive slots `slot..slot + n` of one block and layer, in the
+    /// stored format (no decoding, so it works for every format). The run must lie inside
+    /// the block.
+    pub fn read_slots_ref(
+        &self,
+        block: BlockId,
+        slot: u32,
+        layer: u32,
+        n: usize,
+    ) -> Result<(SlotsRef<'_>, SlotsRef<'_>), StorageError> {
+        let w = self.layout.width;
+        let len = n.checked_mul(w).ok_or(StorageError::SizeOverflow)?;
+        let (k, v, len) = self.layout.slot_range(block, slot, layer, len, len)?;
+        Ok((self.view(k, len), self.view(v, len)))
+    }
+
+    /// Elements `at..at + len` (whole head vectors).
+    fn view(&self, at: usize, len: usize) -> SlotsRef<'_> {
+        let r = at..at + len;
+        match &self.data {
+            Buf::F32(d) => SlotsRef::F32(&d[r]),
+            Buf::F16(d) => SlotsRef::F16(&d[r]),
+            Buf::BF16(d) => SlotsRef::BF16(&d[r]),
+            Buf::Int8 { q, scales } => SlotsRef::Int8 {
+                q: &q[r],
+                scales: &scales[at / self.head_dim..(at + len) / self.head_dim],
+            },
+        }
+    }
+
+    /// Copies the stored bytes of a whole block of `src`, which must have the same format and
+    /// block shape.
+    fn copy_block_from(
+        &mut self,
+        dst: BlockId,
+        src: &CpuKvStorage,
+        from: BlockId,
+    ) -> Result<(), StorageError> {
+        let (d, s) = (self.layout.check_block(dst)?, src.layout.check_block(from)?);
+        let shape = |l: &BlockLayout| (l.width, l.layers, l.block_size);
+        let be = self.layout.block_elems();
+        let (d, s, hd) = (d * be, s * be, self.head_dim);
+        match (&mut self.data, &src.data) {
+            _ if shape(&self.layout) != shape(&src.layout) => {
+                return Err(StorageError::Unsupported(
+                    "block copy between different shapes".into(),
+                ))
+            }
+            (Buf::F32(x), Buf::F32(y)) => x[d..d + be].copy_from_slice(&y[s..s + be]),
+            (Buf::F16(x), Buf::F16(y)) | (Buf::BF16(x), Buf::BF16(y)) => {
+                x[d..d + be].copy_from_slice(&y[s..s + be])
+            }
+            (Buf::Int8 { q, scales }, Buf::Int8 { q: q2, scales: s2 }) if hd == src.head_dim => {
+                q[d..d + be].copy_from_slice(&q2[s..s + be]);
+                scales[d / hd..(d + be) / hd].copy_from_slice(&s2[s / hd..(s + be) / hd]);
+            }
+            _ => {
+                return Err(StorageError::Unsupported(
+                    "block copy between different formats".into(),
+                ))
+            }
+        }
+        Ok(())
     }
 }
 
@@ -81,10 +179,19 @@ impl CpuKvStorage {
 /// storage's own format: `n * token_width` elements, slot-major (`[slot][kv_head][dim]`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SlotsRef<'a> {
-    /// `f32` storage.
+    /// `f32` values.
     F32(&'a [f32]),
-    /// 16-bit codes of an F16 or BF16 [`StorageFormat`]; decode with [`format::decode`].
-    Half(&'a [u16], StorageFormat),
+    /// IEEE binary16 bits.
+    F16(&'a [u16]),
+    /// bfloat16 bits.
+    BF16(&'a [u16]),
+    /// Int8 codes; element `i` is `q[i] as f32 * scales[i / head_dim]`.
+    Int8 {
+        /// One code per element.
+        q: &'a [i8],
+        /// One scale per head vector.
+        scales: &'a [f32],
+    },
 }
 
 impl SlotsRef<'_> {
@@ -92,7 +199,8 @@ impl SlotsRef<'_> {
     pub fn len(&self) -> usize {
         match self {
             SlotsRef::F32(x) => x.len(),
-            SlotsRef::Half(x, _) => x.len(),
+            SlotsRef::F16(x) | SlotsRef::BF16(x) => x.len(),
+            SlotsRef::Int8 { q, .. } => q.len(),
         }
     }
 
@@ -105,60 +213,24 @@ impl SlotsRef<'_> {
     pub fn format(&self) -> StorageFormat {
         match self {
             SlotsRef::F32(_) => StorageFormat::F32,
-            SlotsRef::Half(_, f) => *f,
+            SlotsRef::F16(_) => StorageFormat::F16,
+            SlotsRef::BF16(_) => StorageFormat::BF16,
+            SlotsRef::Int8 { .. } => StorageFormat::Int8,
         }
     }
-}
 
-impl CpuKvStorage {
-    /// Zero-copy view of `n` consecutive slots `slot..slot + n` of one block and layer, in the
-    /// stored format (no decoding, so it works for every host format). The run must lie inside
-    /// the block.
-    pub fn read_slots_ref(
-        &self,
-        block: BlockId,
-        slot: u32,
-        layer: u32,
-        n: usize,
-    ) -> Result<(SlotsRef<'_>, SlotsRef<'_>), StorageError> {
-        let w = self.layout.width;
-        let len = n.checked_mul(w).ok_or(StorageError::SizeOverflow)?;
-        let (k, v, len) = self.layout.slot_range(block, slot, layer, len, len)?;
-        Ok(match &self.data {
-            Buf::F32(d) => (SlotsRef::F32(&d[k..k + len]), SlotsRef::F32(&d[v..v + len])),
-            Buf::Half(d, f) => (
-                SlotsRef::Half(&d[k..k + len], *f),
-                SlotsRef::Half(&d[v..v + len], *f),
-            ),
-        })
-    }
-}
-
-fn put(data: &mut Buf, ko: usize, vo: usize, k: &[f32], v: &[f32]) -> Result<(), StorageError> {
-    let n = k.len();
-    match data {
-        Buf::F32(d) => {
-            d[ko..ko + n].copy_from_slice(k);
-            d[vo..vo + n].copy_from_slice(v);
-        }
-        Buf::Half(d, f) => {
-            // Check both planes before writing either, so a rejected write changes nothing.
-            let f = *f;
-            let mut kt = vec![0u16; n];
-            let mut vt = vec![0u16; n];
-            let unrep = |what, e: format::Unrepresentable| StorageError::Unrepresentable {
-                what,
-                index: e.index,
-                value_bits: e.value.to_bits(),
-                format: e.format,
-            };
-            format::encode_checked(f, k, &mut kt).map_err(|e| unrep("k", e))?;
-            format::encode_checked(f, v, &mut vt).map_err(|e| unrep("v", e))?;
-            d[ko..ko + n].copy_from_slice(&kt);
-            d[vo..vo + n].copy_from_slice(&vt);
+    /// Decodes into `out`, which must have [`Self::len`] elements.
+    pub fn decode_into(&self, out: &mut [f32]) {
+        match self {
+            SlotsRef::F32(x) => out.copy_from_slice(x),
+            SlotsRef::F16(x) => format::decode_f16(x, out),
+            SlotsRef::BF16(x) => format::decode_bf16(x, out),
+            SlotsRef::Int8 { q, scales } if !q.is_empty() => {
+                format::decode_int8(q, scales, out, q.len() / scales.len())
+            }
+            SlotsRef::Int8 { .. } => {}
         }
     }
-    Ok(())
 }
 
 impl KvStorage for CpuKvStorage {
@@ -173,7 +245,9 @@ impl KvStorage for CpuKvStorage {
     fn format(&self) -> StorageFormat {
         match &self.data {
             Buf::F32(_) => StorageFormat::F32,
-            Buf::Half(_, f) => *f,
+            Buf::F16(_) => StorageFormat::F16,
+            Buf::BF16(_) => StorageFormat::BF16,
+            Buf::Int8 { .. } => StorageFormat::Int8,
         }
     }
 
@@ -189,8 +263,30 @@ impl KvStorage for CpuKvStorage {
         k: &[f32],
         v: &[f32],
     ) -> Result<(), StorageError> {
-        let (ko, vo, _) = self.layout.slot_range(block, slot, layer, k.len(), v.len())?;
-        put(&mut self.data, ko, vo, k, v)
+        let (ko, vo, n) = self.layout.slot_range(block, slot, layer, k.len(), v.len())?;
+        // Check both planes before writing either, so a rejected write changes nothing.
+        let f = self.format();
+        for (what, x) in [("k", k), ("v", v)] {
+            format::check(f, x).map_err(|e| StorageError::Unrepresentable {
+                what,
+                index: e.index,
+                value_bits: e.value.to_bits(),
+                format: e.format,
+            })?;
+        }
+        let hd = self.head_dim;
+        for (at, x) in [(ko, k), (vo, v)] {
+            let r = at..at + n;
+            match &mut self.data {
+                Buf::F32(d) => d[r].copy_from_slice(x),
+                Buf::F16(d) => format::encode_f16(x, &mut d[r]),
+                Buf::BF16(d) => format::encode_bf16(x, &mut d[r]),
+                Buf::Int8 { q, scales } => {
+                    format::encode_int8(x, &mut q[r], &mut scales[at / hd..(at + n) / hd], hd)
+                }
+            }
+        }
+        Ok(())
     }
 
     fn read_slots_into(
@@ -204,33 +300,60 @@ impl KvStorage for CpuKvStorage {
         let (ko, vo, n) = self
             .layout
             .slot_range(block, slot, layer, k_out.len(), v_out.len())?;
-        match &self.data {
-            Buf::F32(d) => {
-                k_out.copy_from_slice(&d[ko..ko + n]);
-                v_out.copy_from_slice(&d[vo..vo + n]);
-            }
-            Buf::Half(d, f) => {
-                format::decode(*f, &d[ko..ko + n], k_out);
-                format::decode(*f, &d[vo..vo + n], v_out);
+        self.view(ko, n).decode_into(k_out);
+        self.view(vo, n).decode_into(v_out);
+        Ok(())
+    }
+
+    /// Copies the stored bytes of exactly the first `slots` slots of every (layer, K/V) plane.
+    fn copy_block(&mut self, copy: BlockCopy) -> Result<(), StorageError> {
+        let (s, d) = self.layout.check_copy(copy)?;
+        let n = copy.slots as usize * self.layout.width;
+        let (be, pe, hd) = (
+            self.layout.block_elems(),
+            self.layout.plane_elems(),
+            self.head_dim,
+        );
+        for plane in 0..self.layout.layers * 2 {
+            let from = s * be + plane * pe;
+            let to = d * be + plane * pe;
+            match &mut self.data {
+                Buf::F32(x) => x.copy_within(from..from + n, to),
+                Buf::F16(x) | Buf::BF16(x) => x.copy_within(from..from + n, to),
+                Buf::Int8 { q, scales } => {
+                    q.copy_within(from..from + n, to);
+                    scales.copy_within(from / hd..(from + n) / hd, to / hd);
+                }
             }
         }
         Ok(())
     }
 
-    fn copy_block(&mut self, copy: BlockCopy) -> Result<(), StorageError> {
-        let (s, d) = self.layout.check_copy(copy)?;
-        // Copy exactly the first `slots` slots of every (layer, K/V) plane, in the stored format.
-        let n = copy.slots as usize * self.layout.width;
-        let (be, pe) = (self.layout.block_elems(), self.layout.plane_elems());
-        for plane in 0..self.layout.layers * 2 {
-            let so = s * be + plane * pe;
-            let dst = d * be + plane * pe;
-            match &mut self.data {
-                Buf::F32(x) => x.copy_within(so..so + n, dst),
-                Buf::Half(x, _) => x.copy_within(so..so + n, dst),
-            }
-        }
-        Ok(())
+    /// Host tiers of host storage keep its format.
+    fn new_host_tier(&self, num_blocks: u32) -> Result<CpuKvStorage, StorageError> {
+        let layout = BlockLayout {
+            num_blocks: num_blocks as usize,
+            ..self.layout
+        };
+        CpuKvStorage::with_layout(layout, self.format(), self.head_dim)
+    }
+
+    fn export_block(
+        &self,
+        block: BlockId,
+        tier: &mut CpuKvStorage,
+        slot: BlockId,
+    ) -> Result<(), StorageError> {
+        tier.copy_block_from(slot, self, block)
+    }
+
+    fn import_block(
+        &mut self,
+        block: BlockId,
+        tier: &CpuKvStorage,
+        slot: BlockId,
+    ) -> Result<(), StorageError> {
+        self.copy_block_from(block, tier, slot)
     }
 }
 

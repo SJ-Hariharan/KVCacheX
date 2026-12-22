@@ -127,28 +127,17 @@ fn half_precision_storage_halves_bytes_and_stays_close() {
 fn int8_storage_saves_memory_and_bounds_error() {
     let p = prompt(6, 27);
     let (t, want) = reference(&p, 24);
-    for residual in [0u32, 2] {
-        let mut k = KvxEngine::quantized(
-            synthetic(&test_config(), 7).unwrap(),
-            test_config(),
-            cfg(32),
-            residual,
-        )
-        .unwrap();
-        k.set_paged_attention(true);
-        let got = forced(&mut k, 0, &p, &t);
-        let d = max_diff(&got, &want);
-        assert!(d > 0.0 && d < 0.15, "int8 r={residual}: max |logit diff| {d}");
-        eprintln!("int8 r={residual}: max |logit diff| {d}");
-        let st = k.cache().storage();
-        // One byte per element plus one f32 scale per head_dim group.
-        let elems = st.f32_equivalent_bytes() / 4;
-        let hd = test_config().dim / test_config().n_heads;
-        assert_eq!(st.packed_bytes(), elems + elems / hd * 4);
-        let qs = st.stats();
-        assert!(qs.seals > 0 || residual == 0);
-        k.cache().manager().check_invariants().unwrap();
-    }
+    let mut k = engine(StorageFormat::Int8, 32);
+    k.set_paged_attention(true);
+    let got = forced(&mut k, 0, &p, &t);
+    let d = max_diff(&got, &want);
+    assert!(d > 0.0 && d < 0.15, "int8: max |logit diff| {d}");
+    eprintln!("int8: max |logit diff| {d}");
+    // One byte per element plus one f32 scale per head_dim group.
+    let elems = k.cache().storage().layout().total_elems().unwrap();
+    let hd = test_config().dim / test_config().n_heads;
+    assert_eq!(k.cache().storage().bytes(), elems + elems / hd * 4);
+    k.cache().manager().check_invariants().unwrap();
 }
 
 /// Dense gather (Candle attention) and KVCacheX paged attention read the same stored values:
@@ -159,8 +148,7 @@ fn int8_gather_and_paged_attention_agree() {
     let (t, _) = reference(&p, 10);
     let mut outs = Vec::new();
     for paged in [false, true] {
-        let mut k =
-            KvxEngine::quantized(synthetic(&test_config(), 7).unwrap(), test_config(), cfg(32), 1).unwrap();
+        let mut k = engine(StorageFormat::Int8, 32);
         k.set_paged_attention(paged);
         outs.push(forced(&mut k, 0, &p, &t));
     }
@@ -202,5 +190,4 @@ fn host_tier_restores_evicted_prefix_end_to_end() {
 fn host_backends_implement_kv_tensors() {
     fn is<T: KvTensors>() {}
     is::<KvState<kvcachex::CpuKvStorage>>();
-    is::<KvState<kvcachex::QuantizedKvStorage>>();
 }

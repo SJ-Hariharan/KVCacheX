@@ -15,13 +15,21 @@ use proptest::prelude::*;
 
 pub const BS: u32 = 4;
 
-fn kv_value(ns: u64, prefix: &[u32], layer: u32) -> (f32, f32) {
+/// K and V (`width` values each, in [-2, 2)) of the last token of `prefix`.
+fn kv_vectors(ns: u64, prefix: &[u32], layer: u32, width: usize) -> (Vec<f32>, Vec<f32>) {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ ns;
     for &t in prefix {
         h = (h ^ t as u64).wrapping_mul(0x100_0000_01b3);
     }
     h = (h ^ layer as u64).wrapping_mul(0x100_0000_01b3);
-    ((h % 1_000_003) as f32, ((h >> 32) % 1_000_003) as f32)
+    let mut next = || {
+        h = h.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let z = (h ^ (h >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        let z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        (z >> 40) as f32 / (1u32 << 22) as f32 - 2.0
+    };
+    let k = (0..width).map(|_| next()).collect();
+    (k, (0..width).map(|_| next()).collect())
 }
 
 #[derive(Debug, Clone)]
@@ -85,9 +93,8 @@ fn compute_all<S: KvStorage>(c: &mut PagedKvCache<S>, layers: u32, seq: SeqId, n
     let from = c.manager().computed(seq).unwrap();
     for p in from..toks.len() {
         for l in 0..layers {
-            let (k, v) = kv_value(ns, &toks[..=p], l);
-            let w = c.storage().token_width();
-            c.write(seq, p, l, &vec![k; w], &vec![v; w]).unwrap();
+            let (k, v) = kv_vectors(ns, &toks[..=p], l, c.storage().token_width());
+            c.write(seq, p, l, &k, &v).unwrap();
         }
     }
     c.mark_computed(seq, toks.len()).unwrap();
@@ -98,24 +105,29 @@ fn compute_all<S: KvStorage>(c: &mut PagedKvCache<S>, layers: u32, seq: SeqId, n
     }
 }
 
-fn verify<S: KvStorage>(c: &PagedKvCache<S>, layers: u32, model: &Model) {
+/// `check(cache, seq, position, layer, k, v)`: is this position stored as `k` and `v` were written?
+pub trait Check<S: KvStorage>: Fn(&PagedKvCache<S>, SeqId, usize, u32, &[f32], &[f32]) -> bool {}
+impl<S: KvStorage, F: Fn(&PagedKvCache<S>, SeqId, usize, u32, &[f32], &[f32]) -> bool> Check<S> for F {}
+
+/// For lossless storage: reading returns what was written.
+fn reads_back<S: KvStorage>(c: &PagedKvCache<S>, seq: SeqId, p: usize, l: u32, k: &[f32], v: &[f32]) -> bool {
+    let (mut k2, mut v2) = (vec![0.0f32; k.len()], vec![0.0f32; v.len()]);
+    c.read_into(seq, p, l, &mut k2, &mut v2).unwrap();
+    k == k2 && v == v2
+}
+
+fn verify<S: KvStorage>(c: &PagedKvCache<S>, layers: u32, model: &Model, check: &impl Check<S>) {
     c.manager().check_invariants().unwrap();
     if let Some(t) = c.host_tier() {
         t.check_invariants().unwrap();
     }
     let w = c.storage().token_width();
-    let (mut k, mut v) = (vec![0.0f32; w], vec![0.0f32; w]);
     for &(seq, ns) in &model.seqs {
         let toks = c.manager().tokens(seq).unwrap();
-        let computed = c.manager().computed(seq).unwrap();
-        for p in 0..computed {
+        for p in 0..c.manager().computed(seq).unwrap() {
             for l in 0..layers {
-                c.read_into(seq, p, l, &mut k, &mut v).unwrap();
-                let (ek, ev) = kv_value(ns, &toks[..=p], l);
-                assert!(
-                    k.iter().all(|&x| x == ek) && v.iter().all(|&x| x == ev),
-                    "corrupt KV: {seq} pos {p} layer {l}"
-                );
+                let (k, v) = kv_vectors(ns, &toks[..=p], l, w);
+                assert!(check(c, seq, p, l, &k, &v), "corrupt KV: {seq} pos {p} layer {l}");
             }
         }
     }
@@ -124,6 +136,21 @@ fn verify<S: KvStorage>(c: &PagedKvCache<S>, layers: u32, model: &Model) {
 /// Runs `ops` against a cache built by `make` (any storage backend) and checks every computed
 /// position's KV after every operation.
 pub fn run<S, F>(ops: Vec<Op>, num_blocks: u32, prefix: bool, make: F)
+where
+    S: KvStorage,
+    F: FnOnce(&ModelGeometry, CacheConfig) -> PagedKvCache<S>,
+{
+    run_with(ops, num_blocks, prefix, make, reads_back);
+}
+
+/// [`run`] with another check of the stored values; returns the cache, for its counters.
+pub fn run_with<S, F>(
+    ops: Vec<Op>,
+    num_blocks: u32,
+    prefix: bool,
+    make: F,
+    check: impl Check<S>,
+) -> PagedKvCache<S>
 where
     S: KvStorage,
     F: FnOnce(&ModelGeometry, CacheConfig) -> PagedKvCache<S>,
@@ -248,7 +275,7 @@ where
                 }
             }
         }
-        verify(&c, layers, &m);
+        verify(&c, layers, &m, &check);
     }
 
     for (seq, _) in m.seqs.drain(..) {
@@ -258,4 +285,5 @@ where
     assert_eq!(s.used_blocks, 0, "all blocks returned after releasing everything");
     assert_eq!(s.free_blocks, num_blocks);
     c.manager().check_invariants().unwrap();
+    c
 }

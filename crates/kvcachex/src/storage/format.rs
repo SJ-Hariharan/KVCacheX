@@ -10,8 +10,14 @@
 //! Non-finite inputs (`NaN`, `±inf`) are stored as non-finite values, exactly as `f32` storage
 //! would keep them.
 //!
-//! Quantized formats are deliberately **not** variants of [`StorageFormat`]: they need scales,
-//! grouping and a residual policy, and live in [`super::quant`].
+//! # Int8 (`int8-absmax-token-head`)
+//!
+//! Every vector of `head_dim` values (one token, layer, KV head, K or V) is stored as `head_dim` signed
+//! bytes `q` and one `f32` scale `s = max|x| / 127`; a value decodes as `q * s` (`s = 0` for an
+//! all-zero vector). The scale belongs to one token, so a slot is quantized the moment it is written
+//! and never again. KIVI (Liu et al. 2024) instead scales keys per channel across a group of tokens,
+//! which handles outlier channels better but ties a token's codes to its neighbours. Inputs must be
+//! finite and at most `3.4e38` in magnitude (larger ones would decode to infinity).
 
 use std::fmt;
 
@@ -25,17 +31,25 @@ pub enum StorageFormat {
     F16,
     /// bfloat16 (8-bit exponent like f32, 7-bit mantissa).
     BF16,
+    /// Signed bytes with one `f32` scale per head vector (see the module docs).
+    Int8,
 }
 
 impl StorageFormat {
     /// Supported physical formats.
-    pub const ALL: [StorageFormat; 3] = [StorageFormat::F32, StorageFormat::F16, StorageFormat::BF16];
+    pub const ALL: [StorageFormat; 4] = [
+        StorageFormat::F32,
+        StorageFormat::F16,
+        StorageFormat::BF16,
+        StorageFormat::Int8,
+    ];
 
-    /// Number of bytes per physical element.
-    pub const fn bytes_per_elem(self) -> usize {
+    /// Bytes one head vector of `head_dim` values takes, scale included.
+    pub const fn vector_bytes(self, head_dim: usize) -> usize {
         match self {
-            StorageFormat::F32 => 4,
-            StorageFormat::F16 | StorageFormat::BF16 => 2,
+            StorageFormat::F32 => 4 * head_dim,
+            StorageFormat::F16 | StorageFormat::BF16 => 2 * head_dim,
+            StorageFormat::Int8 => head_dim + 4,
         }
     }
 
@@ -45,16 +59,18 @@ impl StorageFormat {
             "f32" | "fp32" | "float32" => Some(StorageFormat::F32),
             "f16" | "fp16" | "float16" | "half" => Some(StorageFormat::F16),
             "bf16" | "bfloat16" => Some(StorageFormat::BF16),
+            "int8" | "i8" => Some(StorageFormat::Int8),
             _ => None,
         }
     }
 
-    /// The matching estimate dtype, so `kvx estimate` and real pools agree.
+    /// The matching estimate dtype (for int8 the estimate leaves out the scales).
     pub const fn dtype(self) -> crate::DType {
         match self {
             StorageFormat::F32 => crate::DType::F32,
             StorageFormat::F16 => crate::DType::F16,
             StorageFormat::BF16 => crate::DType::BF16,
+            StorageFormat::Int8 => crate::DType::Int8,
         }
     }
 }
@@ -65,6 +81,7 @@ impl fmt::Display for StorageFormat {
             StorageFormat::F32 => "f32",
             StorageFormat::F16 => "f16",
             StorageFormat::BF16 => "bf16",
+            StorageFormat::Int8 => "int8",
         })
     }
 }
@@ -151,60 +168,51 @@ pub fn bf16_bits_to_f32(h: u16) -> f32 {
     f32::from_bits((h as u32) << 16)
 }
 
-/// A finite value that the target format cannot represent (it would overflow to infinity).
+/// A value that the target format cannot represent: finite but too large, or not finite (int8).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Unrepresentable {
-    /// Index of the input element that would overflow.
+    /// Index of the rejected element.
     pub index: usize,
-    /// Rejected finite input value.
+    /// The rejected value.
     pub value: f32,
     /// Target physical format.
     pub format: StorageFormat,
 }
 
-/// Encodes `src` into 16-bit `dst` for `format` (F16 or BF16), refusing finite values that would
-/// overflow. On error nothing has been written to `dst`.
-///
-/// # Panics
-/// If `format` is `F32` or the lengths differ (internal callers check both).
-pub fn encode_checked(format: StorageFormat, src: &[f32], dst: &mut [u16]) -> Result<(), Unrepresentable> {
-    assert_eq!(src.len(), dst.len());
-    let enc: fn(f32) -> u16 = match format {
-        StorageFormat::F16 => f32_to_f16_bits,
-        StorageFormat::BF16 => f32_to_bf16_bits,
-        StorageFormat::F32 => panic!("encode_checked: f32 needs no encoding"),
+/// Checks that `format` can represent every value of `src` (see [`Unrepresentable`]).
+pub fn check(format: StorageFormat, src: &[f32]) -> Result<(), Unrepresentable> {
+    let bad = match format {
+        StorageFormat::F32 => None,
+        // Values of at least 65520 round to infinity in binary16.
+        StorageFormat::F16 => src.iter().position(|x| x.is_finite() && x.abs() >= 65520.0),
+        StorageFormat::BF16 => src
+            .iter()
+            .position(|&x| x.is_finite() && f32_to_bf16_bits(x) & 0x7fff == 0x7f80),
+        StorageFormat::Int8 => src.iter().position(|x| x.is_nan() || x.abs() > 3.4e38),
     };
-    // Validate first, so a rejected write leaves the destination untouched.
-    let limit = match format {
-        StorageFormat::F16 => 65520.0f32, // values >= this round to inf in binary16
-        _ => f32::MAX,                    // bf16: only values rounding past f32::MAX's bf16 neighbour
-    };
-    for (i, &x) in src.iter().enumerate() {
-        let overflow = match format {
-            StorageFormat::F16 => x.is_finite() && x.abs() >= limit,
-            _ => x.is_finite() && f32_to_bf16_bits(x) & 0x7fff == 0x7f80,
-        };
-        if overflow {
-            return Err(Unrepresentable {
-                index: i,
-                value: x,
-                format,
-            });
-        }
+    match bad {
+        None => Ok(()),
+        Some(index) => Err(Unrepresentable {
+            index,
+            value: src[index],
+            format,
+        }),
     }
-    for (d, &s) in dst.iter_mut().zip(src) {
-        *d = enc(s);
-    }
-    Ok(())
 }
 
-/// Encodes finite CUDA binary16 payloads using the same IEEE round-to-nearest-even codec as the
-/// host storage. CUDA pools intentionally allow overflow and non-finite values just like F32;
-/// use [`encode_checked`] when the checked CPU storage policy is desired.
+/// Encodes as binary16, round to nearest even; values too large become `±inf` ([`check`] first).
 pub fn encode_f16(src: &[f32], dst: &mut [u16]) {
     assert_eq!(src.len(), dst.len());
     for (d, &s) in dst.iter_mut().zip(src) {
         *d = f32_to_f16_bits(s);
+    }
+}
+
+/// Encodes as bfloat16, round to nearest even; values too large become `±inf` ([`check`] first).
+pub fn encode_bf16(src: &[f32], dst: &mut [u16]) {
+    assert_eq!(src.len(), dst.len());
+    for (d, &s) in dst.iter_mut().zip(src) {
+        *d = f32_to_bf16_bits(s);
     }
 }
 
@@ -216,21 +224,49 @@ pub fn decode_f16(src: &[u16], dst: &mut [f32]) {
     }
 }
 
-/// Decodes 16-bit `src` of `format` (F16 or BF16) into `dst`.
-pub fn decode(format: StorageFormat, src: &[u16], dst: &mut [f32]) {
+/// Decodes bfloat16 payloads into exact `f32` values.
+pub fn decode_bf16(src: &[u16], dst: &mut [f32]) {
     assert_eq!(src.len(), dst.len());
-    match format {
-        StorageFormat::F16 => {
-            for (d, &s) in dst.iter_mut().zip(src) {
-                *d = f16_bits_to_f32(s);
-            }
+    for (d, &s) in dst.iter_mut().zip(src) {
+        *d = bf16_bits_to_f32(s);
+    }
+}
+
+/// Quantizes finite `src` in vectors of `head_dim` values into `q` (same length) and one scale per
+/// vector (see the module docs). The CUDA write kernel is checked against this bit for bit.
+pub fn encode_int8(src: &[f32], q: &mut [i8], scales: &mut [f32], head_dim: usize) {
+    assert!(src.len() == q.len() && src.len() == scales.len() * head_dim);
+    for ((x, qq), s) in src
+        .chunks_exact(head_dim)
+        .zip(q.chunks_exact_mut(head_dim))
+        .zip(scales.iter_mut())
+    {
+        let amax = x.iter().fold(0f32, |m, v| m.max(v.abs()));
+        if amax == 0.0 {
+            *s = 0.0;
+            qq.fill(0);
+            continue;
         }
-        StorageFormat::BF16 => {
-            for (d, &s) in dst.iter_mut().zip(src) {
-                *d = bf16_bits_to_f32(s);
-            }
+        let inv = 127.0 / amax;
+        *s = amax / 127.0;
+        for (d, &v) in qq.iter_mut().zip(x) {
+            *d = (v * inv).round().clamp(-127.0, 127.0) as i8;
         }
-        StorageFormat::F32 => panic!("decode: f32 needs no decoding"),
+    }
+}
+
+/// `out = q * scale` per vector of `head_dim` values. [`encode_int8`] of the result gives `q` and
+/// `scales` back.
+pub fn decode_int8(q: &[i8], scales: &[f32], out: &mut [f32], head_dim: usize) {
+    assert!(out.len() == q.len() && q.len() == scales.len() * head_dim);
+    for ((o, qq), &s) in out
+        .chunks_exact_mut(head_dim)
+        .zip(q.chunks_exact(head_dim))
+        .zip(scales)
+    {
+        for (d, &v) in o.iter_mut().zip(qq) {
+            *d = v as f32 * s;
+        }
     }
 }
 
@@ -315,15 +351,72 @@ mod tests {
         assert_eq!(f32_to_bf16_bits(f32::MAX), 0x7f80); // rounds up to inf
         assert!(bf16_bits_to_f32(f32_to_bf16_bits(f32::NAN)).is_nan());
 
-        let mut d = [7u16; 3];
-        let e = encode_checked(StorageFormat::F16, &[1.0, 7e4, 2.0], &mut d).unwrap_err();
-        assert_eq!(
-            (e.index, d),
-            (1, [7, 7, 7]),
-            "rejected write leaves dst untouched"
-        );
-        assert!(encode_checked(StorageFormat::F16, &[65504.0, f32::INFINITY, f32::NAN], &mut d).is_ok());
-        assert!(encode_checked(StorageFormat::BF16, &[f32::MAX], &mut d[..1]).is_err());
-        assert!(encode_checked(StorageFormat::BF16, &[3.0e38], &mut d[..1]).is_ok());
+        let e = check(StorageFormat::F16, &[1.0, 7e4, 2.0]).unwrap_err();
+        assert_eq!((e.index, e.value), (1, 7e4));
+        assert!(check(StorageFormat::F16, &[65504.0, f32::INFINITY, f32::NAN]).is_ok());
+        assert!(check(StorageFormat::BF16, &[f32::MAX]).is_err());
+        assert!(check(StorageFormat::BF16, &[3.0e38]).is_ok());
+        assert!(check(StorageFormat::Int8, &[1e30, f32::NAN]).is_err());
+        assert!(check(StorageFormat::Int8, &[f32::NEG_INFINITY]).is_err());
+        assert!(check(StorageFormat::Int8, &[f32::MAX]).is_err());
+        assert!(check(StorageFormat::Int8, &[3.4e38, -0.0]).is_ok());
+    }
+
+    fn vals(seed: u32, n: usize) -> Vec<f32> {
+        (0..n as u32)
+            .map(|i| {
+                i.wrapping_mul(2_654_435_761)
+                    .wrapping_add(seed.wrapping_mul(40503))
+            })
+            .map(|x| ((x >> 8) as f32 / (1u32 << 24) as f32) * 4.0 - 2.0)
+            .collect()
+    }
+
+    #[test]
+    fn int8_error_is_at_most_half_a_step() {
+        let x = vals(1, 64);
+        let (mut q, mut s, mut y) = (vec![0i8; 64], vec![0f32; 8], vec![0f32; 64]);
+        encode_int8(&x, &mut q, &mut s, 8);
+        decode_int8(&q, &s, &mut y, 8);
+        for (x, y) in x.chunks(8).zip(y.chunks(8)) {
+            let amax = x.iter().fold(0f32, |m, v| m.max(v.abs()));
+            for (x, y) in x.iter().zip(y) {
+                assert!((x - y).abs() <= amax / 254.0 * 1.0001);
+                // The largest value of each vector is reproduced (up to f32 rounding).
+                assert!(x.abs() < amax || (x - y).abs() <= amax * 1e-6);
+            }
+        }
+        encode_int8(&[0.0; 8], &mut q[..8], &mut s[..1], 8);
+        assert_eq!((s[0], &q[..8]), (0.0, &[0i8; 8][..]));
+        let ext = [1e30, -1e30, 1.0, 0.0, -1.0, f32::MIN_POSITIVE, 3.0, -3.0];
+        encode_int8(&ext, &mut q[..8], &mut s[..1], 8);
+        assert_eq!(q[..8], [127, -127, 0, 0, 0, 0, 0, 0]);
+        // Subnormal and huge inputs stay finite.
+        for m in [1e-45f32, 1e-39, 3.4e38] {
+            encode_int8(&[m, -m, 0.0, m / 2.0], &mut q[..4], &mut s[..1], 4);
+            decode_int8(&q[..4], &s[..1], &mut y[..4], 4);
+            assert!(y[..4].iter().all(|y| y.is_finite()), "{m:e}: {:?}", &y[..4]);
+        }
+    }
+
+    /// Decoding and encoding again gives the same codes and scale, so int8 blocks survive a trip
+    /// through `f32`. The scale could only move if its significand were 64 modulo 128, and dividing by
+    /// 127 never yields one: checked here for every significand of `max|x|` (all normal exponents
+    /// behave alike).
+    #[test]
+    fn int8_survives_decoding_and_encoding_again() {
+        for m in 0..1u32 << 23 {
+            let amax = f32::from_bits(0x3f80_0000 | m);
+            let s = amax / 127.0;
+            assert_eq!((127.0 * s / 127.0).to_bits(), s.to_bits(), "max|x| = {amax:e}");
+        }
+        let (mut q, mut s, mut y) = ([0i8; 256], [0f32; 2], [0f32; 256]);
+        let (mut q2, mut s2) = (q, s);
+        for i in 0..2000 {
+            encode_int8(&vals(i, 256), &mut q, &mut s, 128);
+            decode_int8(&q, &s, &mut y, 128);
+            encode_int8(&y, &mut q2, &mut s2, 128);
+            assert_eq!((q, s.map(f32::to_bits)), (q2, s2.map(f32::to_bits)));
+        }
     }
 }

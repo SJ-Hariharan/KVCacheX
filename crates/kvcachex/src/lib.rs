@@ -1,8 +1,9 @@
 //! # KVCacheX
 //!
-//! A paged KV-cache manager for LLM inference: fixed-size blocks, per-sequence block tables,
-//! reference-counted sharing (fork and copy-on-write), exact prefix caching, and LRU eviction
-//! of cached blocks.
+//! Paged storage for the K/V tensors of an LLM inference engine: fixed-size blocks, per-sequence block
+//! tables, reference-counted sharing (fork and copy-on-write), exact prefix caching, LRU eviction and a
+//! host offload tier. A value is converted to the storage format once, when it is written; sharing,
+//! copying, evicting and restoring never change its bits.
 //!
 //! The crate manages **attention KV-cache memory**: the Key/Value tensors an inference engine
 //! keeps per token. It is not API-level prompt caching.
@@ -10,9 +11,8 @@
 //! * [`geometry`]: per-token and per-block memory sizes for MHA, GQA and MQA models.
 //! * [`BlockPool`]: block ownership, the free/LRU queue and the prefix index.
 //! * [`CacheManager`]: sequence lifecycle (create, append, mark computed, fork, release).
-//! * [`storage`]: tensor storage behind a trait: a CPU reference backend (`f32`, `f16`, `bf16`),
-//!   an int8 quantized CPU backend with a full-precision residual, and, with feature `cuda`, a
-//!   CUDA device backend (`CudaKvStorage`, `f32`).
+//! * [`storage`]: tensor storage behind a trait: host memory (`f32`, `f16`, `bf16`, int8) and,
+//!   with feature `cuda`, a CUDA device backend (`CudaKvStorage`: `f32`, `f16`, int8).
 //! * [`attention`]: CPU reference paged attention (causal prefill/decode, GQA/MQA, sliding
 //!   window) that reads K/V through the block table.
 //! * [`baseline`]: a contiguous reservation allocator used as the comparison baseline.
@@ -68,7 +68,6 @@ pub use stats::{CacheStats, Counters};
 pub use storage::cuda::{
     CudaBuffers, CudaDeviceInfo, CudaKvFormat, CudaKvStorage, DevicePool, DevicePoolMut,
 };
-pub use storage::quant::{QuantStats, QuantizedKvStorage};
 pub use storage::{
     BlockLayout, CpuKvStorage, KvRun, KvStorage, PagedKvCache, Residency, SlotsRef, StorageError,
     StorageFormat,

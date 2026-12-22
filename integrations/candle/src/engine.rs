@@ -14,9 +14,7 @@ use std::collections::HashMap;
 use candle_core::{Device, IndexOp, Result, Tensor};
 use candle_nn::VarBuilder;
 use candle_transformers::models::llama2_c::{Cache, Config, Llama};
-use kvcachex::{
-    CacheConfig, CacheStats, CpuKvStorage, KvStorage, PagedKvCache, QuantizedKvStorage, SeqId, StorageFormat,
-};
+use kvcachex::{CacheConfig, CacheStats, CpuKvStorage, KvStorage, PagedKvCache, SeqId, StorageFormat};
 
 use crate::model::{geometry, KvState, KvTensors, PagedLlama};
 
@@ -164,19 +162,9 @@ impl KvxEngine<CpuKvStorage> {
         Self::with_cache(vb, cfg, cache)
     }
 
-    /// CPU engine storing K/V as `format` (`f32`, `f16` or `bf16`).
+    /// CPU engine storing K/V as `format`.
     pub fn with_format(vb: VarBuilder, cfg: Config, kv: CacheConfig, format: StorageFormat) -> Result<Self> {
         let cache = PagedKvCache::new_cpu_with_format(&geometry(&cfg), kv, format).map_err(kvx)?;
-        Self::with_cache(vb, cfg, cache)
-    }
-}
-
-impl KvxEngine<QuantizedKvStorage> {
-    /// CPU engine storing K/V as int8 with `residual_blocks` full-precision residual blocks.
-    pub fn quantized(vb: VarBuilder, cfg: Config, kv: CacheConfig, residual_blocks: u32) -> Result<Self> {
-        let st = QuantizedKvStorage::new(&geometry(&cfg), kv.block_size, kv.num_blocks, residual_blocks)
-            .map_err(|e| kvx(e.into()))?;
-        let cache = PagedKvCache::with_storage(kv, st).map_err(kvx)?;
         Self::with_cache(vb, cfg, cache)
     }
 }
@@ -228,8 +216,7 @@ impl<S: KvStorage> KvxEngine<S> {
         self.kv.cache.manager().stats()
     }
 
-    /// Bytes per block as actually stored (format-aware; a quantized pool's residual is
-    /// spread over its blocks).
+    /// Bytes per block as actually stored.
     fn block_bytes(&self) -> usize {
         let blocks = self.kv.cache.storage().layout().num_blocks.max(1);
         self.kv.cache.storage().storage_bytes() / blocks

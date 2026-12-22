@@ -44,6 +44,10 @@ pub struct BlockId {
 }
 
 impl BlockId {
+    /// Block `index` of a storage without a pool (the host tier numbers its own slots).
+    pub(crate) const fn physical(index: u32) -> Self {
+        BlockId { index, generation: 0 }
+    }
     /// Physical index, usable as an offset into KV storage.
     pub const fn index(self) -> u32 {
         self.index

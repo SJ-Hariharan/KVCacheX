@@ -21,10 +21,7 @@
 use candle_core::{DType, Device, IndexOp, Module, Result, Tensor, D};
 use candle_nn::{embedding, linear_no_bias as linear, rms_norm, Embedding, Linear, RmsNorm, VarBuilder};
 use candle_transformers::models::llama2_c::{Cache, Config};
-use kvcachex::{
-    geometry::ModelGeometry, AttentionParams, CpuKvStorage, KvStorage, PagedKvCache, QuantizedKvStorage,
-    SeqId,
-};
+use kvcachex::{geometry::ModelGeometry, AttentionParams, CpuKvStorage, KvStorage, PagedKvCache, SeqId};
 
 /// Moves K/V between Candle tensors and a KVCacheX cache.
 pub trait KvTensors {
@@ -97,11 +94,9 @@ impl<S: KvStorage> KvState<S> {
     }
 }
 
-/// Storage backends whose values live in host memory: the CPU reference path runs on any of
-/// them (`f32`/`f16`/`bf16` [`CpuKvStorage`], int8 [`QuantizedKvStorage`]).
+/// Storage backends whose values live in host memory: the CPU reference path runs on them.
 pub trait HostKv: KvStorage {}
 impl HostKv for CpuKvStorage {}
-impl HostKv for QuantizedKvStorage {}
 
 /// Host-memory K/V (the CPU reference path).
 impl<S: HostKv> KvTensors for KvState<S> {

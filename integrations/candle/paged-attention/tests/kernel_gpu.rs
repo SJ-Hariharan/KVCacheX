@@ -605,8 +605,7 @@ fn splitk_rejects_head_dims_above_its_limit() {
 
 // ---- f16 / int8 pools (2026-12-16): device write kernels + fused-dequantization split-K ----
 
-use kvcachex::storage::format::{f16_bits_to_f32, f32_to_f16_bits};
-use kvcachex::QuantizedKvStorage;
+use kvcachex::storage::format::{encode_int8, f16_bits_to_f32, f32_to_f16_bits};
 use kvx_paged_attention::{KvPool, KvPoolMut, FLASH_HEAD_DIMS};
 
 /// Decoded logical K and V, then the f16 payload, the int8 payload and the int8 scales (the
@@ -679,7 +678,7 @@ fn build_pool(k: &mut PagedAttention, stream: &Arc<CudaStream>, x: &Inputs, fmt:
                 Fmt::I8 => {
                     let mut wq = vec![0i8; width];
                     let mut ws = vec![0f32; l.kv_heads];
-                    QuantizedKvStorage::quantize_into(s, &mut wq, &mut ws, hd);
+                    encode_int8(s, &mut wq, &mut ws, hd);
                     for h in 0..l.kv_heads {
                         let sv = (pb + h * hd) / hd;
                         assert_eq!(h_ps[sv].to_bits(), ws[h].to_bits(), "int8 scale t {t} head {h}");

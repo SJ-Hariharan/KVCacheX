@@ -485,7 +485,7 @@ impl KvStorage for CudaKvStorage {
         match &self.buffers {
             CudaBuffers::F32(_) => StorageFormat::F32,
             CudaBuffers::F16(_) => StorageFormat::F16,
-            CudaBuffers::Int8 { .. } => StorageFormat::F32,
+            CudaBuffers::Int8 { .. } => StorageFormat::Int8,
         }
     }
 
@@ -517,8 +517,7 @@ impl KvStorage for CudaKvStorage {
             CudaBuffers::F16(buf) => {
                 let len = buf.len();
                 for (off, src, what) in [(ko, k, "H2D copy (F16 K)"), (vo, v, "H2D copy (F16 V)")] {
-                    let mut packed = vec![0u16; n];
-                    super::format::encode_checked(StorageFormat::F16, src, &mut packed).map_err(|e| {
+                    super::format::check(StorageFormat::F16, src).map_err(|e| {
                         StorageError::Unrepresentable {
                             what,
                             index: e.index,
@@ -526,6 +525,8 @@ impl KvStorage for CudaKvStorage {
                             format: StorageFormat::F16,
                         }
                     })?;
+                    let mut packed = vec![0u16; n];
+                    super::format::encode_f16(src, &mut packed);
                     let mut dst = buf.try_slice_mut(off..off + n).ok_or(StorageError::OutOfRange {
                         what: "device offset",
                         value: off + n,
@@ -551,7 +552,7 @@ impl KvStorage for CudaKvStorage {
                     }
                     let mut packed = vec![0i8; n];
                     let mut ss = vec![0f32; n / hd];
-                    super::quant::QuantizedKvStorage::quantize_into(src, &mut packed, &mut ss, hd);
+                    super::format::encode_int8(src, &mut packed, &mut ss, hd);
                     let mut qdst = q.try_slice_mut(off..off + n).ok_or(StorageError::OutOfRange {
                         what: "device offset",
                         value: off + n,
@@ -638,7 +639,7 @@ impl KvStorage for CudaKvStorage {
                     self.stream
                         .memcpy_dtoh(&sslice, &mut ss)
                         .map_err(|e| dev("D2H scales", e))?;
-                    super::quant::QuantizedKvStorage::dequantize_into(&packed, &ss, out, hd);
+                    super::format::decode_int8(&packed, &ss, out, hd);
                 }
             }
         }

@@ -237,7 +237,6 @@ pub fn dense_reference(p: &AttentionParams, start: usize, q: &[f32], k: &[f32], 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::quant::QuantizedKvStorage;
     use crate::storage::{CpuKvStorage, StorageFormat};
     use crate::{CacheConfig, DType};
 
@@ -342,7 +341,7 @@ mod tests {
             num_blocks: 8,
             enable_prefix_caching: true,
         };
-        for f in [StorageFormat::F16, StorageFormat::BF16] {
+        for f in [StorageFormat::F16, StorageFormat::BF16, StorageFormat::Int8] {
             check(
                 PagedKvCache::new_cpu_with_format(&g, cfg, f).unwrap(),
                 &g,
@@ -351,8 +350,6 @@ mod tests {
                 2e-6,
             );
         }
-        let qs = QuantizedKvStorage::new(&g, 8, 8, 1).unwrap();
-        check(PagedKvCache::with_storage(cfg, qs).unwrap(), &g, 29, None, 2e-6);
     }
 
     #[test]

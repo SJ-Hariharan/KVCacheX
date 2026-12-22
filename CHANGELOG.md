@@ -4,7 +4,20 @@ Short form. Details, evidence and migration notes are in [RELEASE_NOTES.md](RELE
 
 ## Unreleased
 
+### Changed (breaking)
+- Int8 is a format of `CpuKvStorage` (`StorageFormat::Int8`). `QuantizedKvStorage` and its full-precision
+  residual are gone: they kept recent blocks in f32 and quantized them later, so a prefix hit read other
+  values than the request that computed them. Now every value is converted once, when written.
+- The host offload tier of CPU storage keeps blocks in the storage's own format (int8: about a quarter of the
+  previous memory) instead of f32. `KvStorage` gained `new_host_tier`, `export_block` and `import_block`,
+  with defaults that go through f32 as before.
+- `SlotsRef` has one variant per format; `StorageFormat::bytes_per_elem` became `vector_bytes(head_dim)`;
+  the codec functions in `storage::format` were split into `check`, `encode_*` and `decode_*`.
+- Int8 storage rejects values above 3.4e38, which would have decoded to infinity.
+
 ### Added
+- `tests/stored_bits.rs`: random creates, appends, forks, copy-on-write, evictions and restores leave the stored
+  bits of every position equal to a direct encoding of its K/V, in all four formats.
 - CUDA storage can allocate f16 and int8 payload buffers (`CudaKvFormat`). Host slots go through the
   existing half and int8 codecs. Typed views: `device_pool`, `device_pool_mut`.
 - Split-K attention over f16 and int8 pools (`KvPool`, `PagedAttention::forward_pool`). K/V are

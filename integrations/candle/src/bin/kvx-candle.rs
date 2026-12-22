@@ -43,13 +43,12 @@ impl Args {
     }
 }
 
-const COMMON: [&str; 7] = [
+const COMMON: [&str; 6] = [
     "model",
     "tokenizer",
     "device",
     "attention",
     "kv-format",
-    "residual-blocks",
     "host-tier",
 ];
 const QUALITY: [&str; 3] = ["gen", "json", "block-size"];
@@ -122,12 +121,12 @@ const USAGE: &str = "usage:
                    [--warmup N] [--reps N] [--block-size N] [--kv-blocks N|min] [--json PATH]
   kvx-candle quality [--gen N] [--block-size N] [--json PATH]
 common: [--model PATH] [--tokenizer PATH] [--device cpu|cuda] [--attention paged|gather]
-        [--kv-format f32|f16|bf16|int8] [--residual-blocks N] [--host-tier BLOCKS]
+        [--kv-format f32|f16|bf16|int8] [--host-tier BLOCKS]
   defaults: models/stories15M.bin, models/tokenizer.bin, cpu, f32, no host tier; cuda needs
   --features cuda. --attention: how KVCacheX's engine reads K/V: in place through the block
   table (paged: the CUDA kernel, or KVCacheX's CPU reference) or gathered into a dense buffer
   for Candle's attention (gather). Default: paged on CUDA, gather on CPU. --kv-format other
-  than f32 is CPU only; int8 keeps --residual-blocks (default 1) full-precision blocks.
+  than f32 is CPU only.
   quality: teacher-forced logit error, greedy agreement and perplexity of every KV variant
   against Candle's native cache on fixed TinyStories-style prompts (CPU).";
 
@@ -151,32 +150,25 @@ fn parse_attention(args: &Args) -> std::result::Result<bool, String> {
 #[derive(Debug, Clone)]
 struct KvOpts {
     paged: bool,
-    format: String,
-    residual: u32,
+    format: StorageFormat,
     host_tier: usize,
 }
 
 impl KvOpts {
     fn parse(args: &Args) -> std::result::Result<Self, String> {
         let format = args.str("kv-format", "f32");
-        if format != "int8" && StorageFormat::parse(&format).is_none() {
-            return Err(format!("unknown --kv-format {format} (f32|f16|bf16|int8)"));
-        }
+        let format = StorageFormat::parse(&format)
+            .ok_or_else(|| format!("unknown --kv-format {format} (f32|f16|bf16|int8)"))?;
         Ok(KvOpts {
             paged: parse_attention(args)?,
             format,
-            residual: args.num("residual-blocks", 1)? as u32,
             host_tier: args.num("host-tier", 0)?,
         })
     }
 
-    /// Label for reports, e.g. `f32/gather` or `int8(r=1)/paged/host=64`.
+    /// Label for reports, e.g. `f32/gather` or `int8/paged/host=64`.
     fn label(&self) -> String {
-        let mut l = if self.format == "int8" {
-            format!("int8(r={})", self.residual)
-        } else {
-            self.format.clone()
-        };
+        let mut l = self.format.to_string();
         l += if self.paged { "/paged" } else { "/gather" };
         if self.host_tier > 0 {
             l += &format!("/host={}", self.host_tier);
@@ -299,7 +291,7 @@ fn with_kvx_engine<R>(
 ) -> Result<R> {
     #[cfg(feature = "cuda")]
     if vb.device().is_cuda() {
-        if opts.format != "f32" {
+        if opts.format != StorageFormat::F32 {
             return Err(msg(format!(
                 "--kv-format {} is CPU only (CUDA storage is f32)",
                 opts.format
@@ -309,16 +301,10 @@ fn with_kvx_engine<R>(
         return f(&mut e);
     }
     let (vb, cfg) = (vb.clone(), cfg.clone());
-    match opts.format.as_str() {
-        "int8" => f(&mut configure(
-            KvxEngine::quantized(vb, cfg, kv, opts.residual)?,
-            opts,
-        )?),
-        other => {
-            let fmt = StorageFormat::parse(other).ok_or_else(|| msg(format!("bad format {other}")))?;
-            f(&mut configure(KvxEngine::with_format(vb, cfg, kv, fmt)?, opts)?)
-        }
-    }
+    f(&mut configure(
+        KvxEngine::with_format(vb, cfg, kv, opts.format)?,
+        opts,
+    )?)
 }
 
 /// A KVCacheX engine behind `dyn`, with the cache-level views the commands report.
@@ -365,7 +351,7 @@ fn kvx_engine(
 ) -> Result<Box<dyn Engine>> {
     #[cfg(feature = "cuda")]
     if vb.device().is_cuda() {
-        if opts.format != "f32" {
+        if opts.format != StorageFormat::F32 {
             return Err(msg(format!(
                 "--kv-format {} is CPU only (CUDA storage is f32)",
                 opts.format
@@ -377,16 +363,10 @@ fn kvx_engine(
         )?));
     }
     let (vb, cfg) = (vb.clone(), cfg.clone());
-    Ok(match opts.format.as_str() {
-        "int8" => Box::new(configure(
-            KvxEngine::quantized(vb, cfg, kv, opts.residual)?,
-            opts,
-        )?),
-        other => {
-            let fmt = StorageFormat::parse(other).ok_or_else(|| msg(format!("bad format {other}")))?;
-            Box::new(configure(KvxEngine::with_format(vb, cfg, kv, fmt)?, opts)?)
-        }
-    })
+    Ok(Box::new(configure(
+        KvxEngine::with_format(vb, cfg, kv, opts.format)?,
+        opts,
+    )?))
 }
 
 /// Untimed run that returns the KVCacheX counters (cache metadata; same on every device).
@@ -988,19 +968,17 @@ fn quality(args: &Args) -> std::result::Result<(), String> {
     let (native_nll, nt) = nll(&mut native, 1000, &eval).map_err(err)?;
     let native_ppl = (native_nll / nt as f64).exp();
 
-    let variant = |format: &str, residual: u32, paged: bool| KvOpts {
+    let variant = |format: StorageFormat, paged: bool| KvOpts {
         paged,
-        format: format.into(),
-        residual,
+        format,
         host_tier: 0,
     };
     let variants = [
-        variant("f32", 0, false),
-        variant("f32", 0, true),
-        variant("f16", 0, true),
-        variant("bf16", 0, true),
-        variant("int8", 1, true),
-        variant("int8", 0, true),
+        variant(StorageFormat::F32, false),
+        variant(StorageFormat::F32, true),
+        variant(StorageFormat::F16, true),
+        variant(StorageFormat::BF16, true),
+        variant(StorageFormat::Int8, true),
     ];
     let mut out = Vec::new();
     for opts in &variants {

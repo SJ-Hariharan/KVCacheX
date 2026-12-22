@@ -37,8 +37,8 @@
 //!
 //! # Scope
 //!
-//! The tier stores `f32` values (what [`KvStorage::read_slots_into`] returns), whatever the
-//! primary format, and moves one block per layer per transfer (batched by block, not per token).
+//! A tier of host storage holds blocks in the primary format and moves their stored bytes. Other backends
+//! go through an `f32` tier, which gives every format its bits back but takes more memory.
 //! There is no asynchronous prefetch, no pinned-memory path for CUDA and no disk or remote tier;
 //! see `docs/design.md`.
 
@@ -47,7 +47,8 @@ use std::time::Instant;
 
 use crate::error::CacheError;
 use crate::manager::{Admission, EvictedBlock, SeqId};
-use crate::storage::{KvStorage, PagedKvCache, StorageError};
+use crate::pool::BlockId;
+use crate::storage::{CpuKvStorage, KvStorage, PagedKvCache, StorageError};
 
 /// Counters of the host tier (all monotonic except the occupancy fields).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -101,9 +102,7 @@ struct Entry {
 /// Bounded host pool of evicted blocks (see the module docs).
 #[derive(Debug)]
 pub struct HostTier {
-    /// `f32` elements per block (`layers * 2 * block_size * width`).
-    block_elems: usize,
-    data: Vec<f32>,
+    store: CpuKvStorage,
     slots: Vec<Option<Entry>>,
     free: Vec<usize>,
     index: HashMap<Key, usize>,
@@ -114,15 +113,11 @@ pub struct HostTier {
 }
 
 impl HostTier {
-    /// Allocates a bounded tier with fixed `f32` element capacity per block.
-    pub fn new(capacity_blocks: usize, block_elems: usize) -> Result<Self, StorageError> {
-        let len = capacity_blocks
-            .checked_mul(block_elems)
-            .ok_or(StorageError::SizeOverflow)?;
-        len.checked_mul(4).ok_or(StorageError::SizeOverflow)?;
-        Ok(HostTier {
-            block_elems,
-            data: vec![0.0; len],
+    /// A tier keeping its blocks in `store`, one entry per block.
+    fn new(store: CpuKvStorage) -> Self {
+        let capacity_blocks = store.layout().num_blocks;
+        HostTier {
+            store,
             slots: (0..capacity_blocks).map(|_| None).collect(),
             free: (0..capacity_blocks).rev().collect(),
             index: HashMap::new(),
@@ -133,7 +128,7 @@ impl HostTier {
                 capacity_blocks,
                 ..TierStats::default()
             },
-        })
+        }
     }
 
     /// Returns tier counters and current occupancy.
@@ -146,7 +141,11 @@ impl HostTier {
 
     /// Bytes held by the tier's data pool.
     pub fn bytes(&self) -> usize {
-        self.data.len() * 4
+        self.store.bytes()
+    }
+
+    fn block_bytes(&self) -> u64 {
+        (self.store.bytes() / self.slots.len().max(1)) as u64
     }
 
     /// Maximum number of blocks held by this tier.
@@ -198,10 +197,6 @@ impl HostTier {
         Some((slot, self.slots[slot].as_ref().expect("live").cid))
     }
 
-    fn slot_data(&self, slot: usize) -> &[f32] {
-        &self.data[slot * self.block_elems..(slot + 1) * self.block_elems]
-    }
-
     /// Drops every entry (e.g. after a weight change).
     pub fn clear(&mut self) {
         for s in 0..self.slots.len() {
@@ -242,8 +237,8 @@ fn nanos(t: Instant) -> u64 {
 impl<S: KvStorage> PagedKvCache<S> {
     /// Attaches a host tier of `capacity_blocks` blocks. Evictions from then on are offloaded.
     pub fn enable_host_tier(&mut self, capacity_blocks: usize) -> Result<(), CacheError> {
-        let l = *self.storage.layout();
-        let tier = HostTier::new(capacity_blocks, l.block_elems())?;
+        let n = u32::try_from(capacity_blocks).map_err(|_| StorageError::SizeOverflow)?;
+        let tier = HostTier::new(self.storage.new_host_tier(n)?);
         self.manager.set_record_evictions(true);
         self.host = Some(tier);
         Ok(())
@@ -269,10 +264,6 @@ impl<S: KvStorage> PagedKvCache<S> {
         if evicted.is_empty() || self.host.is_none() {
             return Ok(());
         }
-        let l = *self.storage.layout();
-        let plane = l.plane_elems();
-        let mut kb = vec![0f32; plane];
-        let mut vb = vec![0f32; plane];
         for EvictedBlock {
             block,
             namespace,
@@ -292,22 +283,10 @@ impl<S: KvStorage> PagedKvCache<S> {
                 host.stats.offload_failures += 1;
                 continue;
             };
-            let mut failed = None;
-            for layer in 0..l.layers {
-                let r = self
-                    .storage
-                    .read_slots_into(block, 0, layer as u32, &mut kb, &mut vb);
-                if let Err(e) = r {
-                    failed = Some(e);
-                    break;
-                }
-                let host = self.host.as_mut().expect("checked");
-                let base = slot * host.block_elems + layer * 2 * plane;
-                host.data[base..base + plane].copy_from_slice(&kb);
-                host.data[base + plane..base + 2 * plane].copy_from_slice(&vb);
-            }
-            let host = self.host.as_mut().expect("checked");
-            if let Some(e) = failed {
+            let copied = self
+                .storage
+                .export_block(block, &mut host.store, BlockId::physical(slot as u32));
+            if let Err(e) = copied {
                 host.free.push(slot);
                 host.stats.offload_failures += 1;
                 if e.is_fatal() {
@@ -337,7 +316,7 @@ impl<S: KvStorage> PagedKvCache<S> {
             host.by_cid.insert(cid, slot);
             host.lru.insert(host.tick, slot);
             host.stats.offloaded_blocks += 1;
-            host.stats.offload_bytes += (host.block_elems * 4) as u64;
+            host.stats.offload_bytes += host.block_bytes();
             host.stats.offload_ns += nanos(t0);
         }
         Ok(())
@@ -356,31 +335,21 @@ impl<S: KvStorage> PagedKvCache<S> {
         if published * bs != adm.cached_tokens {
             return Ok(0);
         }
-        let l = *self.storage.layout();
-        let plane = l.plane_elems();
         let mut cids = Vec::new();
         let mut b = published;
         let t0 = Instant::now();
-        let mut buf = vec![0f32; l.block_elems()];
         while (b + 1) * bs <= len {
             let toks = self.manager.tokens(seq)?[b * bs..(b + 1) * bs].to_vec();
             let host = self.host.as_mut().expect("checked");
             let Some((slot, cid)) = host.lookup(namespace, parent, &toks) else {
                 break;
             };
-            buf.copy_from_slice(host.slot_data(slot));
             let (block, _) = self.manager.writable_slot(seq, b * bs)?;
-            let mut err = None;
-            for layer in 0..l.layers {
-                let base = layer * 2 * plane;
-                let (k, v) = (&buf[base..base + plane], &buf[base + plane..base + 2 * plane]);
-                if let Err(e) = self.storage.write_slots(block, 0, layer as u32, k, v) {
-                    err = Some(e);
-                    break;
-                }
-            }
-            if let Some(e) = err {
-                self.host.as_mut().expect("checked").stats.restore_failures += 1;
+            let copied = self
+                .storage
+                .import_block(block, &host.store, BlockId::physical(slot as u32));
+            if let Err(e) = copied {
+                host.stats.restore_failures += 1;
                 if e.is_fatal() {
                     self.storage_result::<()>(Err(e))?;
                 }
@@ -398,7 +367,7 @@ impl<S: KvStorage> PagedKvCache<S> {
         let n = cids.len();
         host.stats.restored_blocks += n as u64;
         host.stats.restored_tokens += (n * bs) as u64;
-        host.stats.restore_bytes += (n * host.block_elems * 4) as u64;
+        host.stats.restore_bytes += n as u64 * host.block_bytes();
         host.stats.restore_ns += nanos(t0);
         Ok(n * bs)
     }

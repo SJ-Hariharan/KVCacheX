@@ -2,7 +2,6 @@
 //! `read_range_into`, in every host format, across block boundaries, partial blocks, forks
 //! with copy-on-write, and invalid arguments.
 
-use kvcachex::storage::format;
 use kvcachex::{
     CacheConfig, CacheError, CpuKvStorage, KvRun, KvStorage, ModelGeometry, PagedKvCache, SlotsRef,
     StorageFormat,
@@ -38,14 +37,9 @@ fn row(layer: u32, pos: usize, w: usize, v: bool) -> Vec<f32> {
 }
 
 fn decoded(r: &SlotsRef) -> Vec<f32> {
-    match r {
-        SlotsRef::F32(x) => x.to_vec(),
-        SlotsRef::Half(x, f) => {
-            let mut out = vec![0f32; x.len()];
-            format::decode(*f, x, &mut out);
-            out
-        }
-    }
+    let mut out = vec![0f32; r.len()];
+    r.decode_into(&mut out);
+    out
 }
 
 /// Checks `read_runs(range)` against `read_range_into` for every layer.
