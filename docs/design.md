@@ -102,8 +102,11 @@ input, cache salt) must be encoded in the caller's `namespace`.
 ### 4.3 Publish only computed blocks
 `create_sequence` allocates slots, but blocks enter the prefix index only after
 `mark_computed` covers them *and* they are full. A request arriving while another is still
-in prefill therefore cannot hit (and read) unwritten KV. Duplicates computed concurrently stay
-private, and the chain continues through the canonical copy's cid.
+in prefill therefore cannot hit (and read) unwritten KV. When two requests compute the same prefix at the
+same time, the first copy of each block to be published is the one later requests find. The other stays
+private, and the chain continues through the published copy's cid. A later hit can therefore combine blocks
+of both requests. That is invisible if the engine computes the same K/V bits for the same prefix however it
+batches or chunks; otherwise the combination is one that neither request read.
 
 ### 4.4 Write safety
 Positions `< computed` are read-only. Uncomputed positions are always in blocks with
@@ -123,10 +126,10 @@ throughput falls as threads are added (see the report). The intended model, as i
 scheduler thread owning the manager and making all decisions for a batch.
 
 ## 5. Storage layout and backends
-Both backends use one allocation. Each block is `[layer][K|V][slot][kv_head × head_dim]` in `f32`,
+Both backends allocate everything up front. Each block is `[layer][K|V][slot][kv_head × head_dim]`,
 so one block's K plane for a layer is contiguous, as a paged attention kernel would read it, and
-consecutive slots of one (layer, K/V) plane move in one transfer. Elements are f32 regardless of
-the modeled dtype.
+consecutive slots of one (layer, K/V) plane move in one transfer. Elements are f32, f16, bf16 (CPU only) or int8
+with one f32 scale per head vector ([ADR-0008](adr/0008-convert-once-int8-storage.md)).
 
 The `KvStorage` contract (ADR-0005) is fallible and transfer-explicit:
 * `write_slots`, `read_slots_into`, `copy_block` and `synchronize` return `StorageError`;
@@ -138,8 +141,8 @@ copy-on-write may have left inconsistent.
 
 | backend | where KV lives | write | read | COW copy | validated |
 |---|---|---|---|---|---|
-| `CpuKvStorage` | host `Vec<f32>` | memcpy | memcpy (or zero-copy borrow) | memcpy of the copied slots | yes (all CPU suites) |
-| `CudaKvStorage` (`cuda`) | one device allocation (`CudaSlice<f32>`) | H2D | D2H + sync | **D2D**, whole block | yes, Colab Tesla T4, 9/9 device tests in two runs (`results/gpu/`) |
+| `CpuKvStorage` | host memory | encode | decode (or zero-copy borrow of the stored form) | memcpy of the copied slots | yes (all CPU suites) |
+| `CudaKvStorage` (`cuda`) | one device allocation (int8: two) | H2D | D2H + sync | **D2D**, whole block | yes, Colab Tesla T4, 9/9 device tests in two runs (`results/gpu/`) |
 
 ## 6. Invariants (checked by `check_invariants`, tests, and the simulator's `--check-every`)
 1. `used + free == total`; the free queue holds exactly the blocks with `ref_count == 0`, with consistent links and counters.
@@ -147,15 +150,15 @@ copy-on-write may have left inconsistent.
 3. Every block in a block table is live (generation matches, `ref_count > 0`).
 4. `blocks.len() == ceil(len / block_size)`, and fill levels match sequence lengths.
 5. Blocks containing uncomputed positions are exclusively owned and not cached.
-6. Every cached block is indexed exactly once, its stored hash matches its tokens, and cids are unique.
+6. Every cached block is indexed exactly once, its stored hash matches its tokens, and blocks with the same cid hold the same tokens.
 7. A shared cached block's tokens equal the tokens of every sequence that holds it.
 
 ## 7. Known limitations / future work
 * Unreachable cached children (their parent was evicted first) wait until LRU eviction. Cascading invalidation would free them sooner.
-* No chunked prefill, swap-to-CPU offload, or quantized storage. The `KvStorage` trait and the `BlockCopy` model are the extension points.
+* Only full, computed prefix blocks that no sequence uses move to the host tier. A live sequence cannot be swapped out.
 * The CUDA backend is validated on one GPU model only (Colab Tesla T4, driver CUDA 13.0) via
   `notebooks/kvcachex_colab.ipynb`. The development machine (Apple M1) cannot run it. Metal is out of scope.
-* The CUDA backend stores f32 only, uses pageable host buffers and a single stream, and copies whole blocks for COW.
+* The CUDA backend uses pageable host buffers and a single stream, and copies whole blocks for COW.
 * Generation counters are u32 (wrap after 4·10⁹ reuses of one block).
 
 ## References

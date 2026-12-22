@@ -112,4 +112,4 @@ Add a field `cow_copied_slots: u64` to `Counters` (stats.rs) and, in `append_tok
 (manager.rs), add each returned `BlockCopy`'s `slots` to it; `stats()` already exposes
 `Counters` through `CacheStats.counters`. Then extend the fork/COW test (manager.rs:757 or
 `tests/read_runs.rs:119`) to assert it equals the partial tail length after one fork + append.
-Run `cargo test --workspace --release` and check `check_invariants` still passes.
+Run `cargo test --workspace` and check `check_invariants` still passes.

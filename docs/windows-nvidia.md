@@ -116,8 +116,8 @@ Never overwrite an earlier JSON: the benchmark refuses to. Use a new directory f
 
 ## 8. Known gaps on this path
 
-- CUDA storage and the kernel are **f32 only**. `--kv-format f16|bf16|int8` is CPU only, and the CUDA engine
-  rejects it with an error.
+- CUDA storage and the split-K kernels support f32, f16 and int8, but the `kvx-candle` engine used here runs f32 on
+  CUDA only: it rejects `--kv-format f16|bf16|int8` with an error.
 - The host tier uses pageable host memory and synchronous copies. Pinned memory and asynchronous prefetch
   are not implemented, so there is nothing to compare against pageable memory yet.
 - WSL2: CUDA on WSL2 works with the Windows driver (no Linux driver inside WSL). Follow the Linux runbook

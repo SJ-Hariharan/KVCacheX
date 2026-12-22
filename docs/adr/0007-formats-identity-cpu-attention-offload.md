@@ -42,8 +42,8 @@ handling of evicted prefixes other than dropping them.
 
 - `StorageError` gained `Unrepresentable` and `Unsupported`; `CacheError` gained `Identity`. Exhaustive
   matches on these enums outside the crate need new arms (see RELEASE_NOTES migration notes).
-- CUDA is unchanged: f32 only, and the CUDA engine rejects other formats. The host tier works over
-  `CudaKvStorage` through the generic trait (D2H offload, H2D restore). A randomized GPU test exists, but it
-  has not run on a GPU.
+- (As of 0.2; f16 and int8 came to CUDA later, see the CHANGELOG.) CUDA is unchanged: f32 only, and the CUDA engine rejects other formats. The host tier works over
+  `CudaKvStorage` through the generic trait (D2H offload, H2D restore). A randomized GPU test
+  exists; it first passed on a T4 on 2026-12-11.
 - Not done, by design: f16/bf16/int8 CUDA kernels, asynchronous or pinned-memory transfers, disk/remote tiers,
   priority/LFU eviction (no trace shows LRU losing), and a radix tree.

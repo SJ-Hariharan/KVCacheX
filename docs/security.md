@@ -23,10 +23,10 @@ A prefix cache shares memory between requests. That is the point, and it is also
 - **Exact identity interning.** With `PagedKvCache::set_identity`, `create_sequence_as(&RequestIdentity, ..)`
   maps each distinct `(tenant, adapter, salt)` to its own namespace through an exact map, never a hash.
   Raw namespaces in the interned range are rejected, so a hand-picked namespace cannot alias an interned
-  one.
+  one. The identity can be set only once and before the first sequence, so a namespace is never given out twice.
 - **One model identity per cache.** `ModelIdentity` (model, weight revision, layout, KV format, position
-  encoding, window, tokenizer) is fixed when the identity is set. `set_identity` checks it against the
-  storage layout.
+  encoding, window, tokenizer) is fixed when the identity is set. `set_identity` checks the layer count, the
+  K/V width and the format against the storage; the rest is what you declare.
 - **Publish after compute, never evict pinned blocks.** Only full, computed blocks are shared. Blocks
   that a live sequence references are never evicted or offloaded. A poisoned cache (after a device error)
   refuses to serve KV.
@@ -38,8 +38,13 @@ A prefix cache shares memory between requests. That is the point, and it is also
 - Choose the **tenant** boundary deliberately. Sharing across tenants saves memory but enables the timing
   leak above. The safe default is one tenant per security principal. Share a system prompt across tenants
   only if that prompt is not secret.
-- Rebuild the cache, or call `clear_prefix_cache` **and** set a new identity, when weights change.
-  `clear_prefix_cache` drops only *free* cached blocks and the host tier, so live sequences keep theirs.
+- Build a new cache when weights change. `clear_prefix_cache` is not enough: it drops only *free* cached blocks
+  and the host tier, so blocks of live sequences can still be hit.
+- Call `mark_computed` only for positions whose K/V you wrote in every layer. Blocks are not zeroed when they are
+  reused: a position you did not write still holds an earlier sequence's K/V, possibly another tenant's. Reading
+  such a position returns it, and marking it computed publishes it.
+- A salt that is different for every request gives each one a namespace that is never freed. Use it for values
+  that repeat.
 - The host tier holds evicted K/V in plain process memory. It is not encrypted or zeroed on drop. Treat
   process memory dumps as containing prompt-derived data.
 

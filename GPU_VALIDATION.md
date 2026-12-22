@@ -8,7 +8,7 @@ an hour (most of it compile time), and a GitHub account.
 
 ```bash
 git clone https://github.com/SJ-Hariharan/KVCacheX.git && cd KVCacheX
-git checkout kvx/gpu-validation-release
+git checkout kvx/v0.5-exact                  # the development branch; main is 0.2
 ./scripts/run_gpu_validation.sh --quick      # correctness only (~15-30 min, mostly builds)
 ./scripts/run_gpu_validation.sh --full       # correctness + benchmarks (~30-60 min more)
 ```
@@ -73,7 +73,7 @@ So the **"CUDA Version" in the top right of `nvidia-smi` must be ≥ the `releas
 
 ## 3. Known limitations (expected behaviour, not bugs)
 
-* All K/V storage and the kernel are **f32** only. `kvx estimate --dtype f16` sizes estimates, not storage.
+* The end-to-end Candle engine runs **f32** K/V on CUDA. f16 and int8 are covered by the storage and kernel tests.
 * The reference kernel supports at most **12,160 attended positions** per call (one f32 score per position;
   dynamic plus the 512-byte static reduction buffer must fit in 48 KiB of shared memory; the limit was 12,288
   until 2026-12-08, which overflowed by 512 bytes and failed the launch on a T4). The split-K kernel has no such
@@ -89,7 +89,7 @@ So the **"CUDA Version" in the top right of `nvidia-smi` must be ≥ the `releas
 ```bash
 git clone https://github.com/SJ-Hariharan/KVCacheX.git
 cd KVCacheX
-git checkout kvx/gpu-validation-release
+git checkout kvx/v0.5-exact
 git log -1 --format='%H %s'          # note this commit SHA; the results record it too
 ```
 

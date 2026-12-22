@@ -1,7 +1,7 @@
 # KVCacheX
 
-Paged storage for the K/V cache of LLM inference engines written in Rust. Sequences share prompt prefixes, fork
-with copy-on-write and move to host memory and back, and **no stored bit changes on the way**.
+Paged storage for the K/V cache of LLM inference engines written in Rust. Sequences share prompt prefixes and fork
+with copy-on-write, evicted prefixes can move to host memory and back, and **no stored bit changes on the way**.
 
 An inference engine keeps the attention keys and values of every token it has processed. KVCacheX stores them in
 fixed-size blocks. Each sequence has a block table, equal prompt prefixes point at the same blocks, a block is
@@ -13,13 +13,17 @@ It is a library for engine authors, not an engine: it has no model code, schedul
 ## What it guarantees
 
 - **Stored bits never change after the write.** K/V is converted to the storage format once, when it is written.
-  Forks, copy-on-write, eviction and restore move bytes. A request that hits a prefix reads exactly what the
-  request that computed it reads. `tests/stored_bits.rs` compares every position with a direct encoding of its
-  K/V after random sequences of these operations, in every CPU format.
+  Sharing, forks, copy-on-write, eviction and restore keep the bits of every block. `tests/stored_bits.rs` gives
+  every write its own values, runs random sequences of these operations, and compares each position with a direct
+  encoding of the write it came from, in every CPU format.
+- **A cached prefix is made of blocks that requests wrote for that exact prefix.** If two requests compute the same prefix
+  at the same time, a later hit can combine blocks of both. That matters only if your engine gives the same prefix
+  different bits depending on batching or chunking.
 - **A prefix hit is a real match.** Tokens are compared, not only hashes. CI also runs the tests in a mode where
   every block has the same hash.
 - **Tenants can be kept apart.** If you give the cache a model identity, each request's tenant, adapter and salt decide
-  which prefixes it can share ([docs/security.md](docs/security.md)).
+  which prefixes it can share ([docs/security.md](docs/security.md)). Blocks are not zeroed when they are reused, so
+  the engine must not read positions it has not written.
 - **Failures leave the cache intact or closed.** Running out of blocks changes nothing. A failed copy poisons the
   cache instead of serving wrong K/V.
 
@@ -46,8 +50,8 @@ kvcachex = { git = "https://github.com/SJ-Hariharan/KVCacheX", rev = "<commit>" 
 ```
 
 It is not on crates.io, and the API still changes between versions, so pin a commit. `main` holds 0.2; this README
-describes the branch it is on ([CHANGELOG.md](CHANGELOG.md)). `rust-toolchain.toml` names the
-compiler it is tested with.
+describes the branch it is on ([CHANGELOG.md](CHANGELOG.md)). It needs Rust 1.88; `rust-toolchain.toml` names the
+version it is tested with.
 
 This example is compiled and run as a doctest (`cargo test --doc -p kvcachex`), so it stays in sync with the API.
 
@@ -85,6 +89,9 @@ fn main() -> Result<(), CacheError> {
     Ok(())
 }
 ```
+
+If the whole prompt is cached, that loop writes nothing, but you still need logits: run the last token through the
+model with its K/V from the cache, and don't write it (`write` refuses cached positions).
 
 ### Formats, identity, attention and the host tier
 
@@ -140,23 +147,30 @@ An engine with its own attention kernel borrows the stored rows with `PagedKvCac
 
 ## Costs and limits
 
-- **Blocks are slower to read than one flat buffer on a CPU.** In MiniInfer on an Apple M1 (SmolLM2-360M, f16 K/V),
-  decoding from blocks runs at 0.89x of the contiguous cache's speed at 512 tokens and 0.69x at 2048. Prefill is
-  within 4%. If you have one sequence and nothing to share, use a flat buffer.
-- **Int8 costs no speed there** (1.00-1.04x of f16 blocks) at 0.53x of the memory. Perplexity moved by at most 0.05% on
-  two small models. Check your own: a scale per head vector suits outlier channels badly.
-- One thread at a time: the shared wrapper is a mutex and does not scale with threads.
-- Host transfers are synchronous. There is no disk tier and no eviction policy other than LRU.
-- GPU code has only run on Tesla T4s (and, through MiniInfer, one RTX 4070 laptop), always by the author. The last
-  full GPU validation is for commit `6064bdb`, and batched decode ran through MiniInfer at `8f7034e`. Changes after that
-  are compiled in CI but have not run on a GPU.
+- **Blocks are slower to read than one flat buffer on a CPU.** In MiniInfer on an Apple M1 (SmolLM2-360M, f16 K/V,
+  medians of 5 paired rounds), decoding from blocks runs at 0.89x of the contiguous cache's speed at 512 tokens
+  (rounds: 0.88-0.91x) and 0.69x at 2048 (0.68-0.81x), and prefill at 0.97x (0.91-1.06x). If you have one sequence and
+  nothing to share, use a flat buffer.
+- **Int8 costs no speed there** (medians 1.00-1.04x of f16 blocks on two models, rounds 0.90-1.06x) at 0.53x of the
+  memory. Perplexity differed from f16 by at most 0.05% on two small models and about 4000 tokens each. Check your
+  own model: a scale per head vector suits outlier channels badly.
+- One thread at a time. `SharedCacheManager` is a mutex around the metadata only; a cache with its K/V needs your own
+  lock.
+- Only full prefix blocks that no sequence uses move to host memory, synchronously. A live sequence cannot be swapped
+  out. There is no disk tier and no eviction policy other than LRU.
+- GPU code has only run on Tesla T4s (and, through MiniInfer, one
+  [RTX 4070 laptop](https://github.com/SJ-Hariharan/MiniInfer/blob/dfe1123/results/raw/windows_cuda/REPORT.md)), always by
+  the author. The last full GPU validation is for
+  [commit `6064bdb`](results/gpu-validation/tesla-t4-20261220T174401Z-6064bdb305e7/benchmark-summary.md), and batched
+  decode ran [through MiniInfer at `8f7034e`](https://github.com/SJ-Hariharan/MiniInfer/blob/dfe1123/results/raw/kaggle-t4-2026-12-21/s31/README.md).
+  Changes after that are compiled in CI but have not run on a GPU.
 
-The int8 and speed figures are from [MiniInfer's raw results](https://github.com/SJ-Hariharan/MiniInfer/tree/eng/v0.7-exact/results/raw/m1-exact-2026-12-22/speed).
+The int8 and speed figures are from [MiniInfer's raw results](https://github.com/SJ-Hariharan/MiniInfer/tree/dfe1123/results/raw/m1-exact-2026-12-22/speed).
 
 ## Test it
 
 ```bash
-cargo test --workspace --release
+cargo test --workspace
 cargo run --release -p kvcachex --example engine_loop    # a toy engine around the cache
 cargo run --release -p kvx -- estimate --model llama-3-8b --seq-len 4096 --batch 32 --budget-gib 16
 ```
@@ -179,12 +193,12 @@ without one: [GPU_VALIDATION.md](GPU_VALIDATION.md).
 
 ## How this was built
 
-<!-- DRAFT: edit before release. Describe your own role in your own words. -->
+<!-- Owner: before release, describe your own role here in your own words (what you specified, decided, reviewed and
+     measured yourself). -->
 This project was developed with AI coding agents (Claude Code and OpenAI Codex) under my direction.
-[EDIT: describe your role — e.g. what you specified, decided, reviewed, and measured yourself.]
-Every change passes the same gates: formatting, Clippy with warnings as errors, the CPU test suites in
-normal and forced-hash-collision modes, and CUDA compilation in CI; GPU claims link to raw records from
-runs on real hardware. The agents' working notes are kept in [archive/agent-notes/](archive/agent-notes/).
+CI checks formatting, Clippy with warnings as errors, the CPU test suites in normal and forced-hash-collision modes, and
+CUDA compilation. GPU claims link to raw records from runs on real hardware. The agents' working notes are kept in
+[archive/agent-notes/](archive/agent-notes/).
 
 ## License
 

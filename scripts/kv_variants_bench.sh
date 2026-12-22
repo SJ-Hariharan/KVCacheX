@@ -4,7 +4,7 @@
 #   ./scripts/kv_variants_bench.sh
 # Writes:
 #   quality.json / QUALITY.md   teacher-forced logit error, greedy agreement, eval perplexity and
-#                               bytes per slot for f32 (gather, paged), f16, bf16, int8 (r=1, r=0)
+#                               bytes per slot for f32 (gather, paged), f16, bf16, int8
 #   raw/attention_*.json        throughput of gather vs KVCacheX CPU paged attention (f32), same requests
 #   raw/offload_*.json          memory pressure: a minimum-size pool with and without a host tier
 # Env: REPS (5), WARMUP (1), RAYON_NUM_THREADS (4), KVX_HW (hardware label).

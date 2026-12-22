@@ -4,8 +4,8 @@
 through shell calls; no Rust Jupyter kernel is needed. It does not mount Drive, ask for secrets,
 start background workers, or open tunnels.
 
-KVCacheX manages KV-cache memory. It has no attention or model kernels, so the notebook validates
-**storage correctness and transfer costs on the GPU**, not inference.
+The notebook validates **storage correctness and transfer costs on the GPU**, not inference. The attention
+kernels are tested by [GPU_VALIDATION.md](../GPU_VALIDATION.md).
 
 ## 1. Package the source (on your machine)
 
@@ -15,9 +15,8 @@ KVCacheX manages KV-cache memory. It has no attention or model kernels, so the n
 
 The archive takes the files git would track (`.gitignore` drops `target/` and `.cargo-home/`).
 It also removes `.git`, `.claude/`, editor folders, `.DS_Store`, `.env*`, keys/credentials and
-nested archives. The script then checks the archive and fails if a forbidden path got in. Uploading this ZIP is the primary path: the notebook needs no credentials for it. The optional clone
-cell (3b) works only for a repository Colab can read without signing in, and the GitHub repository is
-currently private.
+nested archives. The script then checks the archive and fails if a forbidden path got in. Uploading this ZIP
+tests the source you have; the optional clone cell (3b) tests what is on GitHub.
 
 ## 2. Open the notebook in Colab
 

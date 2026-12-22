@@ -23,7 +23,7 @@ It is a separate Cargo workspace, so Candle never enters the default KVCacheX bu
 From the repository root:
 
 ```bash
-source ./env.sh                       # optional: local toolchain setup (see the main README)
+source ./env.sh                       # optional: only if the toolchain is installed inside the checkout
 ./scripts/fetch_tiny_models.sh        # ~61 MB into integrations/candle/models/, SHA-256 verified
 cd integrations/candle
 cargo test --release                  # correctness vs Candle's native cache (synthetic weights, no download needed)
