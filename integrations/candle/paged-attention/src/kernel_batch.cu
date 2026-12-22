@@ -410,7 +410,7 @@ extern "C" __global__ void kvx_batch_write_i8(
         const unsigned long long dst = (unsigned long long)table[t / block_size] * block_elems
             + (unsigned long long)(t % block_size) * width + (unsigned long long)kvh * head_dim + k_plane
             + (which ? plane_elems : 0ull);
-        if (amax == 0.0f) {
+        if (amax < 127.0f * 1.17549435e-38f) {
             for (unsigned int d = lane; d < head_dim; d += 32u) pool[dst + d] = 0;
             if (lane == 0) scales[dst / head_dim] = 0.0f;
         } else {

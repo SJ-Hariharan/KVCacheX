@@ -3,6 +3,7 @@ name = "kvcachex"
 description = "Paged KV-cache block manager with exact prefix caching for LLM inference"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [lints]

@@ -99,7 +99,7 @@ pub enum StorageError {
         format: StorageFormat,
     },
     /// The backend does not support this operation or configuration (for example a borrowed
-    /// `f32` read from `f16` storage, or a non-`f32` format on the CUDA backend).
+    /// `f32` read from `f16` storage, or `bf16` on the CUDA backend).
     Unsupported(String),
 }
 
@@ -193,7 +193,8 @@ pub trait KvStorage {
     }
 
     /// Empty host storage in which [`crate::offload`] keeps up to `num_blocks` evicted blocks of this one.
-    /// By default `f32`, from which every [`StorageFormat`] gets its stored bits back.
+    /// By default `f32`, from which every [`StorageFormat`] gets its stored bits back. A backend with a
+    /// lossy format of its own must make sure that encoding a decoded value gives the same bits.
     fn new_host_tier(&self, num_blocks: u32) -> Result<CpuKvStorage, StorageError> {
         let layout = BlockLayout {
             num_blocks: num_blocks as usize,
@@ -204,8 +205,8 @@ pub trait KvStorage {
 
     /// Copies a whole block to block `slot` of `tier`, which [`Self::new_host_tier`] made.
     ///
-    /// The default goes through `f32`. Overriding this, [`Self::import_block`] and
-    /// [`Self::new_host_tier`] to move stored bytes saves conversions and tier memory.
+    /// The default goes through `f32`. [`CpuKvStorage`] moves its stored bytes instead, which saves
+    /// conversions and tier memory; it has no public raw access for other backends to do the same.
     fn export_block(
         &self,
         block: BlockId,
@@ -414,6 +415,15 @@ pub struct KvRun<'a> {
     pub v: SlotsRef<'a>,
 }
 
+/// The sizes for which [`CacheManager::new`] would panic.
+fn check_config(cfg: CacheConfig) -> Result<(), StorageError> {
+    if cfg.block_size == 0 || cfg.num_blocks == u32::MAX {
+        let sizes = format!("{} blocks of {} slots", cfg.num_blocks, cfg.block_size);
+        return Err(StorageError::Unsupported(sizes));
+    }
+    Ok(())
+}
+
 impl PagedKvCache<CpuKvStorage> {
     /// Creates a zeroed CPU `f32` cache matching `geom` and `cfg`.
     pub fn new_cpu(geom: &ModelGeometry, cfg: CacheConfig) -> Self {
@@ -421,12 +431,14 @@ impl PagedKvCache<CpuKvStorage> {
             .expect("storage built for this config")
     }
 
-    /// Host cache storing values in `format`.
+    /// Host cache storing values in `format`. Sizes that overflow are errors; running out of memory aborts,
+    /// as with any `Vec`.
     pub fn new_cpu_with_format(
         geom: &ModelGeometry,
         cfg: CacheConfig,
         format: StorageFormat,
     ) -> Result<Self, CacheError> {
+        check_config(cfg)?;
         let st = CpuKvStorage::try_with_format(geom, cfg.block_size, cfg.num_blocks, format)?;
         Self::with_storage(cfg, st)
     }
@@ -494,6 +506,7 @@ impl<S: KvStorage> PagedKvCache<S> {
     /// Combines a manager for `cfg` with `storage`. The storage must have the same block size
     /// and at least as many blocks as the manager.
     pub fn with_storage(cfg: CacheConfig, storage: S) -> Result<Self, CacheError> {
+        check_config(cfg)?;
         let l = storage.layout();
         if l.block_size != cfg.block_size as usize || l.num_blocks < cfg.num_blocks as usize {
             return Err(CacheError::StorageMismatch {
@@ -512,17 +525,28 @@ impl<S: KvStorage> PagedKvCache<S> {
         })
     }
 
-    /// Binds the cache to one model identity ([`crate::identity`]). From then on, use
-    /// [`Self::create_sequence_as`]; raw namespaces at or above
+    /// Binds the cache to one model identity ([`crate::identity`]), once and before the first sequence.
+    /// From then on, use [`Self::create_sequence_as`]; raw namespaces at or above
     /// [`crate::identity::REGISTRY_NAMESPACE_BASE`] are refused so they cannot alias interned ones.
-    /// The identity's layer count and `num_kv_heads * head_dim` must match the storage layout.
+    /// The identity's layer count, `num_kv_heads * head_dim` and format name (up to the first `-`) must
+    /// match the storage.
     pub fn set_identity(&mut self, model: ModelIdentity) -> Result<(), CacheError> {
+        if self.registry.is_some() || self.manager.counters().sequences_created > 0 {
+            return Err(CacheError::Identity(IdentityError::AlreadyInUse));
+        }
         let l = self.storage.layout();
         let width = model.num_kv_heads as usize * model.head_dim as usize;
         if model.num_layers as usize != l.layers || width != l.width {
             return Err(CacheError::Identity(IdentityError::GeometryMismatch(format!(
                 "identity has {} layers x width {width}, storage has {} x {}",
                 model.num_layers, l.layers, l.width
+            ))));
+        }
+        let format = self.storage.format().to_string();
+        if model.kv_format.split('-').next() != Some(&format) {
+            return Err(CacheError::Identity(IdentityError::GeometryMismatch(format!(
+                "identity has {} K/V, storage holds {format}",
+                model.kv_format
             ))));
         }
         self.registry = Some(NamespaceRegistry::new(model));
@@ -665,9 +689,17 @@ impl<S: KvStorage> PagedKvCache<S> {
         }
         let n = k.len() / w;
         let end = self.range_end(seq, start, n)?;
-        // Validate every position before writing any of them.
+        // Validate every position, the layer and every value before writing any of them.
         self.manager.writable_slot(seq, start)?;
         self.manager.writable_slot(seq, end - 1)?;
+        if layer as usize >= self.storage.layout().layers {
+            return Err(CacheError::Storage(StorageError::OutOfRange {
+                what: "layer",
+                value: layer as usize,
+                limit: self.storage.layout().layers,
+            }));
+        }
+        format::check_kv(self.storage.format(), k, v)?;
         let bs = self.manager.config().block_size as usize;
         let mut pos = start;
         while pos < end {
@@ -774,9 +806,9 @@ impl<S: KvStorage> PagedKvCache<S> {
 #[cfg(feature = "cuda-api")]
 impl PagedKvCache<cuda::CudaKvStorage> {
     /// Prepares positions `start .. start + n` of `seq` for an in-place write by a caller's device
-    /// kernel (for example the f16/int8 write kernels of `kvx-paged-attention`): makes every touched
-    /// block writable exactly as [`Self::write_range_device`] does (copy-on-write of shared blocks),
-    /// then returns the sequence's block table (block indices, position order) and the storage.
+    /// kernel (for example the f16/int8 write kernels of `kvx-paged-attention`): checks that every
+    /// position may be written ([`Self::append_tokens`] already copied a shared tail block), then
+    /// returns the sequence's block table (block indices, position order) and the storage.
     /// The caller must write only positions `start .. start + n` through that table, on
     /// [`cuda::CudaKvStorage::stream`].
     pub fn device_write_target(
@@ -809,7 +841,7 @@ impl PagedKvCache<cuda::CudaKvStorage> {
     /// writable: copy-on-write already happened in [`Self::append_tokens`]) and returns the
     /// storage. The caller must write only those positions (through the sequences' block
     /// tables, e.g. one `kvx-paged-attention` batch plan), on [`cuda::CudaKvStorage::stream`].
-    /// The checks are O(writes) and allocate nothing, so a runtime can call this once per layer.
+    /// The checks take O(writes log writes), so a runtime can call this once per layer.
     pub fn device_batch_write_target(
         &mut self,
         writes: &[(SeqId, usize)],

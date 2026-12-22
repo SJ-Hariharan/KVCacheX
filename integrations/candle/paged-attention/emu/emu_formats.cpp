@@ -28,11 +28,11 @@ static unsigned hpb_for(unsigned g) {
 static const unsigned short H_POISON = 0x7e00;  // a binary16 NaN
 static const signed char Q_POISON = -128;       // never produced by the codec (clamp to -127)
 
-// The host int8 codec (crates/kvcachex/src/storage/quant.rs, quantize_into), restated.
+// The host int8 codec (crates/kvcachex/src/storage/format.rs, encode_int8), restated.
 static void quant_ref(const float* x, unsigned d, signed char* q, float* s) {
     float amax = 0.0f;
     for (unsigned i = 0; i < d; ++i) amax = std::max(amax, std::fabs(x[i]));
-    if (amax == 0.0f) {
+    if (amax < 127.0f * 1.17549435e-38f) {
         for (unsigned i = 0; i < d; ++i) q[i] = 0;
         *s = 0.0f;
         return;
@@ -56,8 +56,8 @@ static bool run(const Case& c, std::mt19937& rng, double* worst) {
     for (auto& x : k) x = u(rng);
     for (auto& x : v) x = u(rng);
     for (auto& x : q) x = u(rng);
-    // One all-zero head vector exercises the int8 zero rule.
-    for (unsigned e = 0; e < c.head_dim; ++e) k[e] = 0.0f;
+    // An all-zero head vector and a tiny one exercise the int8 zero rule.
+    for (unsigned e = 0; e < c.head_dim; ++e) k[e] = 0.0f, v[e] *= 1e-37f;
     std::vector<unsigned> perm(num_blocks);
     std::iota(perm.begin(), perm.end(), 0u);
     std::shuffle(perm.begin(), perm.end(), rng);

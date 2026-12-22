@@ -53,11 +53,11 @@ inline void kvx_emu_mma_m16n8k8(float* c, unsigned a0, unsigned a1, unsigned b) 
 
 static double h16(double x) { return (double)kvx_emu_h2f(kvx_emu_f2h((float)x)); }
 
-// kvcachex quantize_into, restated.
+// kvcachex encode_int8, restated.
 static void quant_ref(const float* x, unsigned D, signed char* q, float* s) {
     float amax = 0.0f;
     for (unsigned i = 0; i < D; ++i) amax = std::max(amax, std::fabs(x[i]));
-    if (amax == 0.0f) {
+    if (amax < 127.0f * 1.17549435e-38f) {
         *s = 0.0f;
         for (unsigned i = 0; i < D; ++i) q[i] = 0;
         return;

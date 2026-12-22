@@ -14,12 +14,15 @@
 //!
 //! Every vector of `head_dim` values (one token, layer, KV head, K or V) is stored as `head_dim` signed
 //! bytes `q` and one `f32` scale `s = max|x| / 127`; a value decodes as `q * s` (`s = 0` for an
-//! all-zero vector). The scale belongs to one token, so a slot is quantized the moment it is written
+//! all-zero vector). Vectors whose largest value is below 1.5e-36 are stored as zero, so that every scale is a
+//! normal number and decoding, then encoding again, gives the same bits. The scale belongs to one token, so a slot is quantized the moment it is written
 //! and never again. KIVI (Liu et al. 2024) instead scales keys per channel across a group of tokens,
 //! which handles outlier channels better but ties a token's codes to its neighbours. Inputs must be
 //! finite and at most `3.4e38` in magnitude (larger ones would decode to infinity).
 
 use std::fmt;
+
+use super::StorageError;
 
 /// Element format in which a backend physically stores K/V values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -181,14 +184,19 @@ pub struct Unrepresentable {
 
 /// Checks that `format` can represent every value of `src` (see [`Unrepresentable`]).
 pub fn check(format: StorageFormat, src: &[f32]) -> Result<(), Unrepresentable> {
+    fn find(src: &[f32], bad: impl Fn(f32) -> bool) -> Option<usize> {
+        // No early exit in the first pass, so that the usual case vectorizes.
+        let any = src.iter().fold(false, |any, &x| any | bad(x));
+        any.then(|| src.iter().position(|&x| bad(x)))?
+    }
     let bad = match format {
         StorageFormat::F32 => None,
         // Values of at least 65520 round to infinity in binary16.
-        StorageFormat::F16 => src.iter().position(|x| x.is_finite() && x.abs() >= 65520.0),
-        StorageFormat::BF16 => src
-            .iter()
-            .position(|&x| x.is_finite() && f32_to_bf16_bits(x) & 0x7fff == 0x7f80),
-        StorageFormat::Int8 => src.iter().position(|x| x.is_nan() || x.abs() > 3.4e38),
+        StorageFormat::F16 => find(src, |x| (x.abs() >= 65520.0) & (x.abs() < f32::INFINITY)),
+        StorageFormat::BF16 => find(src, |x| {
+            (x.abs() < f32::INFINITY) & (f32_to_bf16_bits(x) & 0x7fff == 0x7f80)
+        }),
+        StorageFormat::Int8 => find(src, |x| x.is_nan() | (x.abs() > 3.4e38)),
     };
     match bad {
         None => Ok(()),
@@ -198,6 +206,19 @@ pub fn check(format: StorageFormat, src: &[f32]) -> Result<(), Unrepresentable> 
             format,
         }),
     }
+}
+
+/// [`check`] of the K and V of one write, as the error every backend returns for it.
+pub fn check_kv(format: StorageFormat, k: &[f32], v: &[f32]) -> Result<(), StorageError> {
+    for (what, x) in [("k", k), ("v", v)] {
+        check(format, x).map_err(|e| StorageError::Unrepresentable {
+            what,
+            index: e.index,
+            value_bits: e.value.to_bits(),
+            format: e.format,
+        })?;
+    }
+    Ok(())
 }
 
 /// Encodes as binary16, round to nearest even; values too large become `±inf` ([`check`] first).
@@ -232,6 +253,9 @@ pub fn decode_bf16(src: &[u16], dst: &mut [f32]) {
     }
 }
 
+/// Vectors with a smaller `max|x|` are stored as zero: `max|x| / 127` would be subnormal.
+const INT8_MIN_MAX: f32 = 127.0 * f32::MIN_POSITIVE;
+
 /// Quantizes finite `src` in vectors of `head_dim` values into `q` (same length) and one scale per
 /// vector (see the module docs). The CUDA write kernel is checked against this bit for bit.
 pub fn encode_int8(src: &[f32], q: &mut [i8], scales: &mut [f32], head_dim: usize) {
@@ -242,7 +266,7 @@ pub fn encode_int8(src: &[f32], q: &mut [i8], scales: &mut [f32], head_dim: usiz
         .zip(scales.iter_mut())
     {
         let amax = x.iter().fold(0f32, |m, v| m.max(v.abs()));
-        if amax == 0.0 {
+        if amax < INT8_MIN_MAX {
             *s = 0.0;
             qq.fill(0);
             continue;
@@ -401,8 +425,8 @@ mod tests {
 
     /// Decoding and encoding again gives the same codes and scale, so int8 blocks survive a trip
     /// through `f32`. The scale could only move if its significand were 64 modulo 128, and dividing by
-    /// 127 never yields one: checked here for every significand of `max|x|` (all normal exponents
-    /// behave alike).
+    /// 127 never yields one: checked here for every significand of `max|x|`. All exponents behave alike,
+    /// because the scale is a normal number for every vector that is not stored as zero.
     #[test]
     fn int8_survives_decoding_and_encoding_again() {
         for m in 0..1u32 << 23 {
@@ -412,8 +436,26 @@ mod tests {
         }
         let (mut q, mut s, mut y) = ([0i8; 256], [0f32; 2], [0f32; 256]);
         let (mut q2, mut s2) = (q, s);
-        for i in 0..2000 {
-            encode_int8(&vals(i, 256), &mut q, &mut s, 128);
+        let edges = [
+            0.0,
+            1e-45,
+            1e-38,
+            1.4929e-36,
+            1.4931e-36,
+            3.7321948e-37,
+            1e-30,
+            1e30,
+            3.4e38,
+        ];
+        for i in 0..2000 + edges.len() {
+            let mut x = vals(i as u32, 256);
+            if let Some(max) = edges.get(i) {
+                // `vals` lie in [-2, 2]; the first element makes `max` the largest.
+                x.iter_mut().for_each(|x| *x *= max / 2.0);
+                (x[0], x[128]) = (*max, -max);
+            }
+            encode_int8(&x, &mut q, &mut s, 128);
+            assert!(s.iter().all(|s| *s == 0.0 || s.is_normal()));
             decode_int8(&q, &s, &mut y, 128);
             encode_int8(&y, &mut q2, &mut s2, 128);
             assert_eq!((q, s.map(f32::to_bits)), (q2, s2.map(f32::to_bits)));

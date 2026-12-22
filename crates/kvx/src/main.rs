@@ -176,13 +176,8 @@ fn cmd_estimate(args: &Args) -> Result<(), String> {
         g.attention_kind(),
         g.dtype
     );
-    if g.dtype != DType::F32 {
-        println!(
-            "note             sized for {} elements; KVCacheX storage backends currently store f32 \
-             ({}x these KV bytes)",
-            g.dtype,
-            4 / g.dtype.bytes()
-        );
+    if g.dtype == DType::Int8 {
+        println!("note             int8 storage adds one f32 scale per head vector, not counted here");
     }
     println!(
         "bytes/token      {} ({:.1} KiB)",

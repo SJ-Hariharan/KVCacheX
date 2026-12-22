@@ -35,7 +35,7 @@ static unsigned hpb_for(unsigned g) {
 static void quant_ref(const float* x, unsigned d, signed char* q, float* s) {
     float amax = 0.0f;
     for (unsigned i = 0; i < d; ++i) amax = std::max(amax, std::fabs(x[i]));
-    if (amax == 0.0f) {
+    if (amax < 127.0f * 1.17549435e-38f) {
         for (unsigned i = 0; i < d; ++i) q[i] = 0;
         *s = 0.0f;
         return;
@@ -146,6 +146,7 @@ static bool run(const BCase& c, std::mt19937& rng, double* worst, double* worst_
     // ---- new rows; skipped rows are already stored (written by the host codec here) ----
     std::vector<float> kn(B * width), vn(B * width), q((size_t)B * c.n_heads * hd);
     for (auto& e : kn) e = u(rng);
+    for (unsigned e = 0; e < hd; ++e) kn[e] *= 1e-37f;  // int8 and f16 store zeros
     for (auto& e : vn) e = u(rng);
     for (auto& e : q) e = u(rng);
     for (unsigned b = 0; b < B; ++b) {

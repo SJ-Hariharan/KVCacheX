@@ -183,7 +183,9 @@ fn run_case(stream: &Arc<CudaStream>, c: &Case, fmt: Fmt, seed: u32) {
             write_single(stream, &mut k1, &mut pools, fmt, &l, layer, t, from, &kk, &vv);
         }
     }
-    let kn = pseudo(seed + 1000, b * width);
+    let mut kn = pseudo(seed + 1000, b * width);
+    // So small that int8 and f16 store zeros.
+    kn[..c.head_dim].iter_mut().for_each(|k| *k *= 1e-37);
     let vn = pseudo(seed + 2000, b * width);
     let q = pseudo(seed + 3000, b * c.n_heads * c.head_dim);
     // ---- writes: batched into `pools`, single-sequence into a copy ----

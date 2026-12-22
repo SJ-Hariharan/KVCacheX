@@ -9,9 +9,10 @@
 mod common;
 
 use kvcachex::storage::cuda::{device_count, device_info};
+use kvcachex::storage::format as codec;
 use kvcachex::{
-    geometry::ModelGeometry, BlockCopy, CacheConfig, CacheManager, CudaKvStorage, KvStorage, PagedKvCache,
-    Residency, StorageError,
+    geometry::ModelGeometry, BlockCopy, CacheConfig, CacheManager, CudaKvFormat, CudaKvStorage, KvStorage,
+    PagedKvCache, Residency, SeqId, StorageError,
 };
 use proptest::prelude::*;
 use std::sync::Arc;
@@ -351,6 +352,40 @@ proptest! {
             c.enable_host_tier(6).unwrap();
             c
         });
+    }
+
+    /// The same for f16 and int8, whose blocks go through f32 on the way: reading gives the bits that
+    /// decoding a direct encoding of the written values gives.
+    #[test]
+    fn random_ops_on_device_in_small_formats_match_model(ops in prop::collection::vec(common::op(), 1..60)) {
+        require_gpu();
+        for format in [CudaKvFormat::F16, CudaKvFormat::Int8] {
+            let make = |g: &ModelGeometry, cfg: CacheConfig| {
+                let (bs, n) = (cfg.block_size, cfg.num_blocks);
+                let st = CudaKvStorage::new_with_format(g, bs, n, ordinal(), format).unwrap();
+                let mut c = PagedKvCache::with_storage(cfg, st).unwrap();
+                c.enable_host_tier(6).unwrap();
+                c
+            };
+            let check = |c: &PagedKvCache<CudaKvStorage>, seq: SeqId, p: usize, l: u32, k: &[f32], v: &[f32]| {
+                let (mut k2, mut v2) = (vec![0.0f32; k.len()], vec![0.0f32; v.len()]);
+                c.read_into(seq, p, l, &mut k2, &mut v2).unwrap();
+                let bits = |x: &[f32]| x.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+                // The harness geometry is `tiny`: head_dim 8.
+                let stored = |x: &[f32]| bits(&match format {
+                    CudaKvFormat::Int8 => {
+                        let (mut q, mut s) = (vec![0i8; x.len()], vec![0f32; x.len() / 8]);
+                        let mut y = vec![0f32; x.len()];
+                        codec::encode_int8(x, &mut q, &mut s, 8);
+                        codec::decode_int8(&q, &s, &mut y, 8);
+                        y
+                    }
+                    _ => x.iter().map(|&x| codec::f16_bits_to_f32(codec::f32_to_f16_bits(x))).collect(),
+                });
+                bits(&k2) == stored(k) && bits(&v2) == stored(v)
+            };
+            common::run_with(ops.clone(), 8, true, make, check);
+        }
     }
 }
 

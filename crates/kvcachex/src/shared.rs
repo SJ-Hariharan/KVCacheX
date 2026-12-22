@@ -1,4 +1,5 @@
-//! Thread-safe handle: one mutex around a [`CacheManager`].
+//! Thread-safe handle: one mutex around a [`CacheManager`]. It covers metadata only; there is no such
+//! wrapper for [`crate::PagedKvCache`], which holds the K/V too.
 //!
 //! Each operation is a few hundred nanoseconds of metadata work, so a coarse lock is the
 //! simplest correct design. In a real engine, one scheduler thread makes all decisions for a
@@ -8,7 +9,7 @@
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::error::CacheError;
-use crate::manager::{Admission, CacheConfig, CacheManager, SeqId};
+use crate::manager::{Admission, BlockCopy, CacheConfig, CacheManager, SeqId};
 use crate::stats::CacheStats;
 
 #[derive(Debug, Clone)]
@@ -36,9 +37,10 @@ impl SharedCacheManager {
     pub fn create_sequence(&self, namespace: u64, prompt: &[u32]) -> Result<Admission, CacheError> {
         self.lock().create_sequence(namespace, prompt)
     }
-    /// Appends token ids and returns the resulting sequence length.
-    pub fn append_tokens(&self, seq: SeqId, tokens: &[u32]) -> Result<usize, CacheError> {
-        self.lock().append_tokens(seq, tokens).map(|c| c.len())
+    /// Appends token ids. The caller must carry out the returned copies in its storage, in order, before
+    /// it writes or reads the sequence ([`CacheManager::append_tokens`]).
+    pub fn append_tokens(&self, seq: SeqId, tokens: &[u32]) -> Result<Vec<BlockCopy>, CacheError> {
+        self.lock().append_tokens(seq, tokens)
     }
     /// Records how many leading sequence tokens have had K/V computed.
     pub fn mark_computed(&self, seq: SeqId, computed: usize) -> Result<(), CacheError> {

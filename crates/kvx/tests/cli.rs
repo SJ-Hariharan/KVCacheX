@@ -47,8 +47,5 @@ fn known_flags_still_work() {
     assert!(o.status.success(), "{o:?}");
     let out = String::from_utf8_lossy(&o.stdout);
     assert!(out.contains("int8"), "{out}");
-    assert!(
-        out.contains("f32"),
-        "estimate must state that storage is f32: {out}"
-    );
+    assert!(out.contains("one f32 scale per head vector"), "{out}");
 }

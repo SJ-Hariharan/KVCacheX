@@ -3,6 +3,7 @@ name = "kvx"
 description = "KVCacheX CLI: memory estimation, workload simulation and benchmarks"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [lints]

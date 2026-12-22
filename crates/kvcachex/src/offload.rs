@@ -5,15 +5,18 @@
 //!
 //! 1. **Offload.** When an allocation evicts a cached block, the block's K/V is copied from the
 //!    primary storage into a bounded host pool *before* the call returns, so before its new owner
-//!    can write it (the manager reports evictions, [`crate::CacheManager::take_evictions`]).
-//!    Entries keep the evicted block's exact prefix key `(namespace, parent content id, tokens)`
-//!    **and** its content id.
+//!    can write it. Entries keep the evicted block's exact prefix key `(namespace, parent content id,
+//!    tokens)` **and** its content id. Only full, computed blocks in the prefix cache are offloaded:
+//!    partial tails and live sequences never are.
 //! 2. **Restore.** On admission, after the primary prefix match stops, the next full prompt
 //!    blocks are looked up in the tier with the same exact key. Hits are copied into the
-//!    sequence's freshly allocated blocks and published with their original content id
-//!    ([`crate::CacheManager::publish_restored`]), so cached descendants that name that id as
-//!    their parent stay reachable. Restored tokens count as cached in the returned
-//!    [`Admission`].
+//!    sequence's freshly allocated blocks and published with their original content id, so cached
+//!    descendants that name that id as their parent stay reachable. Restored tokens count as cached
+//!    in the returned [`Admission`].
+//!
+//! A cached block can still be missed, and is then computed again: once restoring has begun, later blocks
+//! are looked up in the tier only, and descendants of a prefix that was computed twice may hang on the
+//! content id that the tier or the primary index no longer has.
 //!
 //! # Safety of state transitions
 //!
@@ -29,7 +32,9 @@
 //!
 //! # Failure handling and backpressure
 //!
-//! * Tier full: the least recently used entry is dropped (counted in `host_evictions`).
+//! * Tier full: the least recently used entry is dropped (counted in `host_evictions`), but not what the
+//!   prompt being admitted is about to restore. If everything is needed for that, the newly evicted block
+//!   is dropped instead (counted in `offload_failures`).
 //! * Offload read fails non-fatally: that block is simply not offloaded (`offload_failures`).
 //!   A fatal storage error poisons the cache as everywhere else.
 //! * Restore write fails non-fatally: restoring stops at that block; earlier restored blocks
@@ -174,13 +179,12 @@ impl HostTier {
         self.free.push(slot);
     }
 
-    /// A free slot, evicting the least recently used entry whose content id is not in `keep` if needed.
-    fn alloc(&mut self, keep: &HashSet<u64>) -> Option<usize> {
+    /// A free slot, evicting the least recently used entry if needed.
+    fn alloc(&mut self) -> Option<usize> {
         if let Some(s) = self.free.pop() {
             return Some(s);
         }
-        let droppable = |s: &&usize| !keep.contains(&self.slots[**s].as_ref().expect("live").cid);
-        let &slot = self.lru.values().find(droppable)?;
+        let (_, &slot) = self.lru.first_key_value()?;
         self.drop_slot(slot);
         self.stats.host_evictions += 1;
         self.free.pop()
@@ -268,8 +272,28 @@ impl<S: KvStorage> PagedKvCache<S> {
         }
         let keep = match admitted {
             Some((seq, namespace)) => self.restorable(seq, namespace, &evicted)?,
-            None => HashSet::new(),
+            None => Vec::new(),
         };
+        // Entries outside the LRU queue cannot be dropped.
+        let host = self.host.as_mut().expect("checked");
+        for cid in &keep {
+            if let Some(&slot) = host.by_cid.get(cid) {
+                host.lru
+                    .remove(&host.slots[slot].as_ref().expect("live slot").tick);
+            }
+        }
+        let result = self.offload(evicted, &keep.iter().copied().collect());
+        let host = self.host.as_mut().expect("checked");
+        for cid in &keep {
+            if let Some(&slot) = host.by_cid.get(cid) {
+                host.touch(slot);
+            }
+        }
+        result
+    }
+
+    /// Copies `evicted` into the tier; those in `keep` stay out of the LRU queue.
+    fn offload(&mut self, evicted: Vec<EvictedBlock>, keep: &HashSet<u64>) -> Result<(), CacheError> {
         for EvictedBlock {
             block,
             namespace,
@@ -279,13 +303,15 @@ impl<S: KvStorage> PagedKvCache<S> {
         } in evicted
         {
             let t0 = Instant::now();
-            let host = self.host.as_mut().expect("checked");
+            let host = self.host.as_mut().expect("the caller checked");
             if let Some(&slot) = host.by_cid.get(&cid) {
-                host.touch(slot);
+                if !keep.contains(&cid) {
+                    host.touch(slot);
+                }
                 host.stats.offload_dedup += 1;
                 continue;
             }
-            let Some(slot) = host.alloc(&keep) else {
+            let Some(slot) = host.alloc() else {
                 host.stats.offload_failures += 1;
                 continue;
             };
@@ -320,7 +346,9 @@ impl<S: KvStorage> PagedKvCache<S> {
             });
             host.index.insert(key, slot);
             host.by_cid.insert(cid, slot);
-            host.lru.insert(host.tick, slot);
+            if !keep.contains(&cid) {
+                host.lru.insert(host.tick, slot);
+            }
             host.stats.offloaded_blocks += 1;
             host.stats.offload_bytes += host.block_bytes();
             host.stats.offload_ns += nanos(t0);
@@ -329,32 +357,33 @@ impl<S: KvStorage> PagedKvCache<S> {
     }
 
     /// Content ids of the full blocks that continue the resident prefix of `seq`, in the tier or among
-    /// the blocks `evicted` just now.
+    /// the blocks `evicted` just now: as many, from the front, as the tier can hold.
     fn restorable(
         &self,
         seq: SeqId,
         namespace: u64,
         evicted: &[EvictedBlock],
-    ) -> Result<HashSet<u64>, CacheError> {
+    ) -> Result<Vec<u64>, CacheError> {
         let tier = &self.host.as_ref().expect("checked by the caller").index;
         let slots = &self.host.as_ref().expect("checked by the caller").slots;
         let (mut parent_cid, published) = self.manager.prefix_chain(seq)?;
         let bs = self.manager.config().block_size as usize;
-        let mut keep = HashSet::new();
-        for tokens in self.manager.tokens(seq)?.chunks_exact(bs).skip(published) {
+        let evicted: HashMap<_, _> = (evicted.iter())
+            .map(|e| ((e.namespace, e.parent_cid, &e.tokens[..]), e.cid))
+            .collect();
+        let mut keep = Vec::new();
+        let blocks = self.manager.tokens(seq)?.chunks_exact(bs).skip(published);
+        for tokens in blocks.take(slots.len()) {
             let key = Key {
                 namespace,
                 parent_cid,
                 tokens: tokens.to_vec(),
             };
-            let is_next = |e: &&EvictedBlock| {
-                (e.namespace, e.parent_cid, &e.tokens[..]) == (namespace, parent_cid, tokens)
-            };
             let in_tier = tier.get(&key).map(|&s| slots[s].as_ref().expect("live slot").cid);
-            let Some(cid) = in_tier.or_else(|| evicted.iter().find(is_next).map(|e| e.cid)) else {
+            let Some(cid) = in_tier.or_else(|| evicted.get(&(namespace, parent_cid, tokens)).copied()) else {
                 break;
             };
-            keep.insert(cid);
+            keep.push(cid);
             parent_cid = cid;
         }
         Ok(keep)
@@ -479,6 +508,30 @@ mod tests {
                 c.host_tier().unwrap().check_invariants().unwrap();
             }
         }
+    }
+
+    /// A tier too small for a whole prompt keeps its first blocks: later ones are useless without them.
+    #[test]
+    fn a_small_tier_keeps_the_front_of_the_prompt() {
+        let cfg = CacheConfig {
+            block_size: 4,
+            num_blocks: 4,
+            enable_prefix_caching: true,
+        };
+        let mut c = PagedKvCache::new_cpu(&geom(), cfg);
+        c.enable_host_tier(2).unwrap();
+        let p: Vec<u32> = (1..=16).collect();
+        let a = admit(&mut c, 0, &p);
+        c.release(a.seq).unwrap();
+        // Takes all four blocks but computes none, then the prompt returns.
+        let b = c.create_sequence(1, &p).unwrap();
+        c.release(b.seq).unwrap();
+        let st = c.host_tier().unwrap().stats();
+        assert_eq!((st.entries, st.host_evictions), (2, 2));
+        let r = admit(&mut c, 0, &p);
+        assert_eq!(r.cached_tokens, 8);
+        verify(&c, r.seq, &p);
+        c.host_tier().unwrap().check_invariants().unwrap();
     }
 
     #[test]

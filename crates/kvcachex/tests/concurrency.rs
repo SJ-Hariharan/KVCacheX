@@ -99,3 +99,22 @@ fn concurrent_lifecycle_preserves_invariants() {
         "workload should hit memory pressure"
     );
 }
+
+/// The copy that a fork's append needs must reach the caller, who owns the storage.
+#[test]
+fn append_after_fork_returns_the_copy() {
+    let shared = SharedCacheManager::new(CacheConfig {
+        block_size: 4,
+        num_blocks: 8,
+        enable_prefix_caching: true,
+    });
+    let a = shared.create_sequence(0, &[1, 2, 3, 4, 5, 6]).unwrap().seq;
+    shared.mark_computed(a, 6).unwrap();
+    let b = shared.fork(a).unwrap();
+    let tail = shared.lock().block_table(a).unwrap()[1];
+    let copies = shared.append_tokens(b, &[7]).unwrap();
+    assert_eq!(copies.len(), 1);
+    assert_eq!((copies[0].src, copies[0].slots), (tail, 2));
+    assert_eq!(shared.lock().block_table(b).unwrap()[1], copies[0].dst);
+    assert!(shared.append_tokens(a, &[7]).unwrap().is_empty());
+}

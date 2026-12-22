@@ -2,8 +2,8 @@
 //!
 //! KV values live in device allocations with the same block layout as [`super::CpuKvStorage`]:
 //! F32 uses a float buffer, F16 uses IEEE half bit patterns, and int8 uses a byte payload plus
-//! one f32 scale per head vector. Host slot transfers encode/decode these formats. Split-K
-//! attention currently reads F32 only; fused F16/int8 attention and device int8 writes are pending.
+//! one f32 scale per head vector. Host slot transfers encode/decode these formats; the kernels of
+//! `kvx-paged-attention` write and read all three on the device.
 //!
 //! | operation | data movement |
 //! |---|---|
@@ -350,8 +350,7 @@ impl CudaKvStorage {
         }
     }
 
-    /// Physical CUDA representation, including the int8 format that `StorageFormat` does not
-    /// describe because it has auxiliary per-vector scales.
+    /// Physical CUDA representation ([`KvStorage::format`] as the enum of the device pools).
     pub fn cuda_format(&self) -> CudaKvFormat {
         match &self.buffers {
             CudaBuffers::F32(_) => CudaKvFormat::F32,
@@ -502,6 +501,7 @@ impl KvStorage for CudaKvStorage {
         v: &[f32],
     ) -> Result<(), StorageError> {
         let (ko, vo, n) = self.layout.slot_range(block, slot, layer, k.len(), v.len())?;
+        super::format::check_kv(self.format(), k, v)?;
         match &mut self.buffers {
             CudaBuffers::F32(buf) => {
                 let len = buf.len();
@@ -517,14 +517,6 @@ impl KvStorage for CudaKvStorage {
             CudaBuffers::F16(buf) => {
                 let len = buf.len();
                 for (off, src, what) in [(ko, k, "H2D copy (F16 K)"), (vo, v, "H2D copy (F16 V)")] {
-                    super::format::check(StorageFormat::F16, src).map_err(|e| {
-                        StorageError::Unrepresentable {
-                            what,
-                            index: e.index,
-                            value_bits: e.value.to_bits(),
-                            format: StorageFormat::F16,
-                        }
-                    })?;
                     let mut packed = vec![0u16; n];
                     super::format::encode_f16(src, &mut packed);
                     let mut dst = buf.try_slice_mut(off..off + n).ok_or(StorageError::OutOfRange {
@@ -542,14 +534,6 @@ impl KvStorage for CudaKvStorage {
                 let q_len = q.len();
                 let scales_len = scales.len();
                 for (off, src, what) in [(ko, k, "H2D copy (int8 K)"), (vo, v, "H2D copy (int8 V)")] {
-                    if let Some(index) = src.iter().position(|x| !x.is_finite()) {
-                        return Err(StorageError::Unrepresentable {
-                            what,
-                            index,
-                            value_bits: src[index].to_bits(),
-                            format: StorageFormat::F32,
-                        });
-                    }
                     let mut packed = vec![0i8; n];
                     let mut ss = vec![0f32; n / hd];
                     super::format::encode_int8(src, &mut packed, &mut ss, hd);

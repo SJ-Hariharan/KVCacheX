@@ -730,7 +730,9 @@ fn check_format(
     c: &Case,
     fmt: Fmt,
 ) -> ErrorStats {
-    let x = inputs(c);
+    let mut x = inputs(c);
+    // One head vector so small that both formats store zeros.
+    x.k[..c.head_dim].iter_mut().for_each(|k| *k *= 1e-37);
     let (kd, vd, ph, pq, ps) = build_pool(k, stream, &x, fmt);
     let scale = 1.0 / (c.head_dim as f32).sqrt();
     let q = stream.clone_htod(&x.q).unwrap();

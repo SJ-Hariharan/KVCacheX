@@ -318,7 +318,7 @@ extern "C" __global__ void kvx_write_kv_f16(
 
 // int8 (int8-absmax-token-head): one warp per (position, kv head, plane): s = max|x| / 127,
 // q = clamp(round(x * (127 / max|x|)), -127, 127) with roundf = round half away from zero, the
-// operations of KVCacheX's host quantize_into; an all-zero vector stores s = 0, q = 0.
+// operations of KVCacheX's host encode_int8; a vector with max|x| < 127 * FLT_MIN stores s = 0, q = 0.
 #define KVX_WR_THREADS 128
 extern "C" __global__ void kvx_write_kv_i8(
     const float* __restrict__ k, const float* __restrict__ v, signed char* __restrict__ pool,
@@ -343,7 +343,7 @@ extern "C" __global__ void kvx_write_kv_i8(
         const unsigned long long dst = (unsigned long long)table[t / block_size] * block_elems
             + (unsigned long long)(t % block_size) * width + (unsigned long long)kvh * head_dim + k_plane
             + (which ? plane_elems : 0ull);
-        if (amax == 0.0f) {
+        if (amax < 127.0f * 1.17549435e-38f) {
             for (unsigned int d = lane; d < head_dim; d += 32u) pool[dst + d] = 0;
             if (lane == 0) scales[dst / head_dim] = 0.0f;
         } else {

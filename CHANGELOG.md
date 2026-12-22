@@ -13,22 +13,40 @@ Short form. Details, evidence and migration notes are in [RELEASE_NOTES.md](RELE
   with defaults that go through f32 as before.
 - `SlotsRef` has one variant per format; `StorageFormat::bytes_per_elem` became `vector_bytes(head_dim)`;
   the codec functions in `storage::format` were split into `check`, `encode_*` and `decode_*`.
-- Int8 storage rejects values above 3.4e38, which would have decoded to infinity.
+- Int8 storage rejects values above 3.4e38, which would have decoded to infinity, and stores a head vector whose
+  largest value is below 1.5e-36 as zero. Both rules hold for CPU storage and for CUDA writes from the host; the CUDA
+  write kernels apply the second one.
+- `PagedKvCache::set_identity` works once, and only before the first sequence. It also checks the identity's format.
+- `SharedCacheManager::append_tokens` returns the copies to carry out, like `CacheManager::append_tokens`.
+- `CacheManager::{set_record_evictions, take_evictions, prefix_chain, publish_restored}` and `EvictedBlock`, which only
+  the host tier uses, are no longer public.
+- The minimum Rust version is declared: 1.88.
 
 ### Fixed
+- **Tenant isolation:** a second `set_identity` started a new registry that handed out the first one's namespaces again, so
+  a request could hit another tenant's blocks, or blocks computed with old weights.
+- **`SharedCacheManager::append_tokens` dropped the copy-on-write instructions** and returned their number instead of the
+  documented length. A caller with its own storage never learned that it had to copy a shared tail block.
+- `write_range` over several blocks could store the first ones and then fail on a value the format cannot hold. It
+  now checks everything first. CUDA f16 and int8 writes check K and V before copying either.
+- `new_cpu_with_format` and `with_storage` return an error for a zero block size instead of panicking.
+- The host tier: a prompt longer than the tier keeps its first blocks, and a large admission no longer rescans the
+  protected entries for every block it evicts.
+- CI and the pre-push hook run the core tests with debug assertions and overflow checks on.
 - A prompt returning to a nearly full host tier: the blocks its admission evicted pushed its own entries out of the
   tier before they were restored. Those entries are now kept. (Results were correct, but recomputed.)
 
 ### Added
 - `tests/stored_bits.rs`: random creates, appends, forks, copy-on-write, evictions and restores leave the stored
-  bits of every position equal to a direct encoding of its K/V, in all four formats.
+  bits of every position equal to a direct encoding of the write it came from, in all four formats, also through an f32
+  tier whose transfers sometimes fail.
 - CUDA storage can allocate f16 and int8 payload buffers (`CudaKvFormat`). Host slots go through the
   existing half and int8 codecs. Typed views: `device_pool`, `device_pool_mut`.
 - Split-K attention over f16 and int8 pools (`KvPool`, `PagedAttention::forward_pool`). K/V are
   dequantized in registers as they load. The f32 kernel is unchanged.
 - Device write kernels `PagedAttention::write_kv`: f16 uses round-to-nearest-even; int8 uses the
-  int8-absmax-token-head rule of the host codec. `PagedKvCache::device_write_target` does the
-  copy-on-write and returns the block table.
+  int8-absmax-token-head rule of the host codec. `PagedKvCache::device_write_target` checks the
+  positions and returns the block table.
 - Paged flash prefill, opt-in via `PagedAttention::set_flash_prefill`: tensor cores (sm_75+, head_dim
   64/128) over K/V tiles read through the block table. Tiles are converted to f16 as they load, from
   any of the three formats, so results carry f16 rounding (about 2e-3 × max|V|).

@@ -341,9 +341,12 @@ impl BlockPool {
 
     /// Registers owned block `index` with a **given** content id `cid`, used when restoring
     /// content that was evicted with that cid (so cached children of it, which name it as their
-    /// parent, stay reachable). `cid` must have been issued by this pool and must not be
-    /// registered on any block now. If identical content is already registered, its cid is
-    /// returned instead and `index` stays unregistered (as in [`Self::register`]).
+    /// parent, stay reachable). `cid` must have been issued by this pool for the same namespace and
+    /// whole prefix. If identical content is already registered, its cid is returned instead and
+    /// `index` stays unregistered (as in [`Self::register`]).
+    ///
+    /// One prefix can get several cids (it was computed twice), so two blocks can end up with the same
+    /// cid under parents with different cids. Both then hold the same tokens of the same prefix.
     pub(crate) fn register_with_cid(
         &mut self,
         index: u32,
@@ -360,10 +363,6 @@ impl BlockPool {
         if let Some((_, existing)) = self.lookup(namespace, parent_cid, tokens) {
             return existing;
         }
-        debug_assert!(
-            self.meta.iter().all(|m| m.cached.is_none_or(|t| t.cid != cid)),
-            "cid {cid} is still registered"
-        );
         let saved = self.next_cid;
         self.next_cid = cid;
         let got = self.register(index, namespace, parent_cid, tokens);
@@ -533,6 +532,7 @@ impl BlockPool {
             ));
         }
         let mut registered = 0u32;
+        let mut by_cid = HashMap::new();
         for (i, m) in self.meta.iter().enumerate() {
             if (m.ref_count == 0) != seen[i] || m.in_free != seen[i] {
                 return Err(format!(
@@ -547,6 +547,10 @@ impl BlockPool {
                 registered += 1;
                 if tag.cid == ROOT_CID || tag.cid >= self.next_cid {
                     return Err(format!("block {i} has invalid cid"));
+                }
+                let content = (tag.namespace, self.block_tokens(i as u32));
+                if *by_cid.entry(tag.cid).or_insert(content) != content {
+                    return Err(format!("cid {} names two different contents", tag.cid));
                 }
                 if block_hash(tag.namespace, tag.parent_cid, self.block_tokens(i as u32)) != tag.hash {
                     return Err(format!("block {i} hash does not match stored tokens"));

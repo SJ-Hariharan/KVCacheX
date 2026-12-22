@@ -265,15 +265,7 @@ impl KvStorage for CpuKvStorage {
     ) -> Result<(), StorageError> {
         let (ko, vo, n) = self.layout.slot_range(block, slot, layer, k.len(), v.len())?;
         // Check both planes before writing either, so a rejected write changes nothing.
-        let f = self.format();
-        for (what, x) in [("k", k), ("v", v)] {
-            format::check(f, x).map_err(|e| StorageError::Unrepresentable {
-                what,
-                index: e.index,
-                value_bits: e.value.to_bits(),
-                format: e.format,
-            })?;
-        }
+        format::check_kv(self.format(), k, v)?;
         let hd = self.head_dim;
         for (at, x) in [(ko, k), (vo, v)] {
             let r = at..at + n;

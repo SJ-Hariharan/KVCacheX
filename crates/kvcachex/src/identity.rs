@@ -5,8 +5,8 @@
 //!
 //! * [`ModelIdentity`]: fixed for a whole cache: model and weight revision, layer/head layout,
 //!   head dim, stored KV format, position encoding (RoPE base and scaling), attention type and
-//!   window, tokenizer. A cache serves exactly one model identity. Change the weights → build a
-//!   new cache (or [`crate::PagedKvCache::clear_prefix_cache`] *and* a new registry).
+//!   window, tokenizer. A cache serves exactly one model identity, set before its first sequence.
+//!   Change the weights → build a new cache.
 //! * [`RequestIdentity`]: varies per request: tenant / security boundary, adapter (LoRA) id, and
 //!   an opaque salt for anything else that changes K/V for the same tokens (multimodal inputs,
 //!   a system-level secret, prompt-injection isolation). Requests share KV only if their request
@@ -131,6 +131,8 @@ pub enum IdentityError {
     ReservedNamespace(u64),
     /// The registry ran out of namespaces (2^63 identities).
     Exhausted,
+    /// The cache already has an identity or has admitted sequences.
+    AlreadyInUse,
 }
 
 impl fmt::Display for IdentityError {
@@ -144,6 +146,9 @@ impl fmt::Display for IdentityError {
                 write!(f, "raw namespace {n:#x} is reserved for interned identities")
             }
             IdentityError::Exhausted => f.write_str("namespace registry exhausted"),
+            IdentityError::AlreadyInUse => {
+                f.write_str("the identity must be set once, before the first sequence; build a new cache")
+            }
         }
     }
 }
@@ -316,7 +321,17 @@ mod tests {
         let mut wrong = model();
         wrong.num_kv_heads = 2;
         assert!(c.set_identity(wrong).is_err(), "layout mismatch refused");
+        let mut wrong = model();
+        wrong.kv_format = "f16".into();
+        assert!(c.set_identity(wrong).is_err(), "format mismatch refused");
+        // Under a second registry, namespaces would start over and alias the first one's.
+        let mut used = PagedKvCache::new_cpu(&g, cfg);
+        used.create_sequence(REGISTRY_NAMESPACE_BASE, &[1]).unwrap();
         c.set_identity(model()).unwrap();
+        for c in [&mut c, &mut used] {
+            let in_use = CacheError::Identity(IdentityError::AlreadyInUse);
+            assert_eq!(c.set_identity(model()), Err(in_use));
+        }
         let prompt: Vec<u32> = (0..8).collect();
         let alice = RequestIdentity {
             tenant: "alice".into(),

@@ -60,7 +60,7 @@ pub use attention::{AttentionParams, AttentionStats};
 pub use cudarc;
 pub use error::CacheError;
 pub use geometry::{DType, ModelGeometry};
-pub use manager::{Admission, BlockCopy, CacheConfig, CacheManager, EvictedBlock, SeqId};
+pub use manager::{Admission, BlockCopy, CacheConfig, CacheManager, SeqId};
 pub use pool::{BlockId, BlockPool};
 pub use shared::SharedCacheManager;
 pub use stats::{CacheStats, Counters};

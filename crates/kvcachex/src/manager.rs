@@ -7,7 +7,8 @@
 //! 2. The engine computes KV for positions `computed..len` and writes them through the
 //!    block table ([`CacheManager::slot`]).
 //! 3. [`CacheManager::mark_computed`] records progress. Only *full, computed* blocks are
-//!    published to the prefix cache, so no request can ever hit a block whose KV is unwritten.
+//!    published to the prefix cache. The engine vouches that it wrote all of their KV: a skipped layer
+//!    would publish whatever the block held before.
 //! 4. [`CacheManager::append_tokens`] reserves slots for decoded tokens, copying a shared
 //!    partial tail block first (copy-on-write) when a fork shares it.
 //! 5. [`CacheManager::fork`] shares every block with a new sequence (parallel sampling, beam search).
@@ -75,10 +76,10 @@ pub struct BlockCopy {
 }
 
 /// Content of a cached block that allocation evicted, reported (when
-/// [`CacheManager::set_record_evictions`] is on) so an offload tier can copy it out before the
+/// `CacheManager::set_record_evictions` is on) so an offload tier can copy it out before the
 /// block is overwritten.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EvictedBlock {
+pub(crate) struct EvictedBlock {
     /// The block that held the content (its storage still holds it until the new owner writes).
     pub block: BlockId,
     /// Namespace used to index the evicted prefix.
@@ -200,7 +201,7 @@ impl CacheManager {
     }
 
     /// Records evicted content for [`Self::take_evictions`] (off by default).
-    pub fn set_record_evictions(&mut self, on: bool) {
+    pub(crate) fn set_record_evictions(&mut self, on: bool) {
         self.record_evictions = on;
         if !on {
             self.evicted.clear();
@@ -210,13 +211,13 @@ impl CacheManager {
     /// Evictions since the last call. The storage of each listed block still holds the evicted
     /// content until the block's new owner writes to it, so drain this **right after** the call
     /// that allocated and before any write or copy-on-write copy.
-    pub fn take_evictions(&mut self) -> Vec<EvictedBlock> {
+    pub(crate) fn take_evictions(&mut self) -> Vec<EvictedBlock> {
         std::mem::take(&mut self.evicted)
     }
 
     /// Content id of the last published block of `seq` (the parent for its next full block),
     /// and how many leading blocks are published.
-    pub fn prefix_chain(&self, seq: SeqId) -> Result<(u64, usize), CacheError> {
+    pub(crate) fn prefix_chain(&self, seq: SeqId) -> Result<(u64, usize), CacheError> {
         let s = self.seq(seq)?;
         Ok((s.last_cid, s.published_blocks))
     }
@@ -227,7 +228,7 @@ impl CacheManager {
     ///
     /// Requires `computed == published_blocks * block_size` (nothing computed past the chain)
     /// and the blocks to be full prompt blocks. On `Err` nothing changed.
-    pub fn publish_restored(&mut self, seq: SeqId, cids: &[u64]) -> Result<(), CacheError> {
+    pub(crate) fn publish_restored(&mut self, seq: SeqId, cids: &[u64]) -> Result<(), CacheError> {
         let bs = self.bs();
         let s = self.seq(seq)?;
         let first = s.published_blocks;
