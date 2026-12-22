@@ -1,0 +1,29 @@
+run directory: /kaggle/working/s35/kvx/tesla-t4-20261222T232835Z-16aed112f050
+==> [setup] environment: (cd /tmp/w/kvcachex && python3 scripts/gpu_env.py /kaggle/working/s35/kvx/tesla-t4-20261222T232835Z-16aed112f050/environment.json --device 0) [23:28:35]
+    ok (environment, 0 s)
+==> [test] core-cpu-tests: (cd /tmp/w/kvcachex && cargo test --locked --workspace) [23:28:35]
+    ok (core-cpu-tests, 48 s)
+==> [test] cuda-storage-tests: (cd /tmp/w/kvcachex && cargo test --locked -p kvcachex --release --features cuda --test gpu -- --test-threads=1) [23:29:23]
+    ok (cuda-storage-tests, 68 s)
+==> [test] kvx-gpu-info: (cd /tmp/w/kvcachex && cargo run --locked --release -p kvx --features cuda -- gpu-info --device 0) [23:30:32]
+    ok (kvx-gpu-info, 9 s)
+==> [test] kernel-reference-cpu-tests: (cd integrations/candle && cargo test --locked --release -p kvx-paged-attention --features standalone) [23:30:41]
+    ok (kernel-reference-cpu-tests, 15 s)
+==> [test] kernel-gpu-tests: (cd integrations/candle && cargo test --locked --release -p kvx-paged-attention --features gpu-tests --test kernel_gpu -- --test-threads=1 --nocapture) [23:30:56]
+    ok (kernel-gpu-tests, 119 s)
+==> [test] batch-gpu-tests: (cd integrations/candle && cargo test --locked --release -p kvx-paged-attention --features gpu-tests --test batch_gpu -- --test-threads=1 --nocapture) [23:32:55]
+    ok (batch-gpu-tests, 26 s)
+==> [test] candle-cpu-tests: (cd integrations/candle && cargo test --locked --release) [23:33:21]
+    ok (candle-cpu-tests, 206 s)
+==> [test] candle-cuda-tests: (cd integrations/candle && cargo test --locked --release --features cuda --test gpu -- --test-threads=1) [23:36:47]
+    ok (candle-cuda-tests, 495 s)
+==> [setup] fetch-models: (cd /tmp/w/kvcachex && ./scripts/fetch_tiny_models.sh) [23:45:02]
+    ok (fetch-models, 1 s)
+==> [test] candle-cuda-real-model: (cd integrations/candle && cargo test --locked --release --features cuda --test gpu -- --ignored --test-threads=1 --nocapture) [23:45:03]
+    ok (candle-cuda-real-model, 3 s)
+==> [bench] benchmarks: NOT RUN (--quick mode (use --full))
+status: pass
+
+results: /kaggle/working/s35/kvx/tesla-t4-20261222T232835Z-16aed112f050
+  test-summary.json, benchmark-summary.md, environment.json, logs/
+STATUS: PASS (mode quick)

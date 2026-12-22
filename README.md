@@ -158,13 +158,12 @@ An engine with its own attention kernel borrows the stored rows with `PagedKvCac
   locked; a cache with its K/V needs your own lock.
 - Only full prefix blocks that no sequence uses move to host memory, synchronously. A live sequence cannot be swapped
   out. There is no disk tier and no eviction policy other than LRU.
-- GPU code has only run on Tesla T4s, always by the author. The last full GPU validation is for
-  [commit `6064bdb`](results/gpu-validation/tesla-t4-20261220T174401Z-6064bdb305e7/benchmark-summary.md), and batched
-  decode ran [through MiniInfer at `8f7034e`](https://github.com/SJ-Hariharan/MiniInfer/blob/dfe1123/results/raw/kaggle-t4-2026-12-21/s31/README.md):
-  it matched single-sequence decode within the test's bounds in three of four modes. With quantized weights the bound is loose: 3 logits, and the
-  largest gap was 0.75. In the fourth mode (`f32` weights, bound 1e-3), `f16` K/V failed with gaps up to
-  [4.5e-3](https://github.com/SJ-Hariharan/MiniInfer/blob/dfe1123/results/raw/kaggle-t4-2026-12-21/s32/README.md), and int8 did not run.
-  Changes after that are compiled in CI but have not run on a GPU.
+- GPU code has only run on Tesla T4s, always by the author. All GPU tests pass at
+  [commit `16aed11`](results/gpu-validation/tesla-t4-20261222T232835Z-16aed112f050/benchmark-summary.md); the last run with benchmarks is for
+  [`6064bdb`](results/gpu-validation/tesla-t4-20261220T174401Z-6064bdb305e7/benchmark-summary.md).
+- **One GPU test of batched decode fails in MiniInfer.** With `f32` weights and `f16` K/V, decoding sequences in a batch gives logits up to
+  [4.5e-3](https://github.com/SJ-Hariharan/MiniInfer/blob/eng/v0.7-exact/results/raw/kaggle-t4-2026-12-22/s35/README.md) away from decoding them one by one, and the test
+  allows 1e-3. Both are about 1e-2 away from the result with `f32` K/V, so the evidence points to amplified rounding, not to wrong K/V.
 
 The int8 and speed figures are from [MiniInfer's raw results](https://github.com/SJ-Hariharan/MiniInfer/tree/dfe1123/results/raw/m1-exact-2026-12-22/speed).
 
