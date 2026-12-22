@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::thread;
 
+use kvcachex::storage::StorageError;
 use kvcachex::{BlockId, CacheConfig, CacheError, SeqId, SharedCacheManager};
 
 struct Rng(u64);
@@ -60,7 +61,7 @@ fn concurrent_lifecycle_preserves_invariants() {
                             let seq = mine[rng.below(mine.len() as u64) as usize];
                             let n = 1 + rng.below(9) as usize;
                             let toks: Vec<u32> = (0..n).map(|_| rng.below(50) as u32).collect();
-                            if shared.append_tokens(seq, &toks, |_| {}).is_ok() {
+                            if shared.append_tokens(seq, &toks, |_| Ok(())).is_ok() {
                                 let len = shared.lock().len(seq).unwrap();
                                 shared.mark_computed(seq, len).unwrap();
                             }
@@ -114,13 +115,52 @@ fn append_after_fork_hands_over_the_copy() {
     let b = shared.fork(a).unwrap();
     let tail = shared.lock().block_table(a).unwrap()[1];
     let mut copies = Vec::new();
-    shared.append_tokens(b, &[7], |c| copies.push(c)).unwrap();
+    let copy = |c| {
+        copies.push(c);
+        Ok(())
+    };
+    shared.append_tokens(b, &[7], copy).unwrap();
     assert_eq!(copies.len(), 1);
     assert_eq!((copies[0].src, copies[0].slots), (tail, 2));
     assert_eq!(shared.lock().block_table(b).unwrap()[1], copies[0].dst);
     shared
         .append_tokens(a, &[7], |c| panic!("not shared any more: {c:?}"))
         .unwrap();
+}
+
+/// A copy that fails or panics leaves the new tail block with whatever it held before. Nothing may read it.
+#[test]
+fn a_failed_copy_releases_the_sequence() {
+    for panics in [false, true] {
+        let shared = SharedCacheManager::new(CacheConfig {
+            block_size: 4,
+            num_blocks: 8,
+            enable_prefix_caching: true,
+        });
+        let a = shared.create_sequence(0, &[1, 2, 3]).unwrap().seq;
+        shared.mark_computed(a, 3).unwrap();
+        let b = shared.fork(a).unwrap();
+        let append = || {
+            shared.append_tokens(b, &[4], |_| {
+                assert!(!panics, "injected");
+                Err(StorageError::Device("injected".into()))
+            })
+        };
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(append));
+        assert_eq!(r.is_err(), panics);
+        assert!(!matches!(r, Ok(Ok(()))));
+        assert_eq!(shared.mark_computed(b, 4), Err(CacheError::UnknownSequence(b)));
+        shared.lock().check_invariants().unwrap();
+        // The parent is intact, and nothing was published.
+        shared
+            .append_tokens(a, &[4], |_| panic!("not shared any more"))
+            .unwrap();
+        shared.mark_computed(a, 4).unwrap();
+        shared.release(a).unwrap();
+        assert_eq!(shared.stats().used_blocks, 0);
+        let next = shared.create_sequence(0, &[1, 2, 3, 4, 5]).unwrap();
+        assert_eq!(next.cached_tokens, 4);
+    }
 }
 
 /// Threads of two tenants with one storage: every sequence reads its own values at every step. The value of a
@@ -193,6 +233,7 @@ fn threads_never_read_the_blocks_of_others() {
                                     at(c.dst, i)
                                         .store(at(c.src, i).load(Ordering::Relaxed), Ordering::Relaxed);
                                 }
+                                Ok(())
                             });
                             if copied.is_ok() {
                                 let from = tokens.len();

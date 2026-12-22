@@ -417,7 +417,12 @@ pub struct KvRun<'a> {
 
 /// The sizes for which [`CacheManager::new`] would panic.
 fn check_config(cfg: CacheConfig) -> Result<(), StorageError> {
-    if cfg.block_size == 0 || cfg.num_blocks == u32::MAX {
+    // One token id per slot, in one `Vec`.
+    let token_bytes = (cfg.num_blocks as usize)
+        .checked_mul(cfg.block_size as usize)
+        .and_then(|n| n.checked_mul(4));
+    let fits = token_bytes.is_some_and(|n| n <= isize::MAX as usize);
+    if cfg.block_size == 0 || cfg.num_blocks == u32::MAX || !fits {
         let sizes = format!("{} blocks of {} slots", cfg.num_blocks, cfg.block_size);
         return Err(StorageError::Unsupported(sizes));
     }

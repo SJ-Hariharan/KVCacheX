@@ -161,8 +161,9 @@ An engine with its own attention kernel borrows the stored rows with `PagedKvCac
 - GPU code has only run on Tesla T4s, always by the author. The last full GPU validation is for
   [commit `6064bdb`](results/gpu-validation/tesla-t4-20261220T174401Z-6064bdb305e7/benchmark-summary.md), and batched
   decode ran [through MiniInfer at `8f7034e`](https://github.com/SJ-Hariharan/MiniInfer/blob/dfe1123/results/raw/kaggle-t4-2026-12-21/s31/README.md):
-  it agreed with single-sequence decode within its bound in three of four test modes, and failed in the fourth (f16 K/V with `f32` weights:
-  logits off by 2.96e-3, bound 1e-3).
+  it matched single-sequence decode within the test's bounds in three of four modes. With quantized weights the bound is loose: 3 logits, and the
+  largest gap was 0.75. In the fourth mode (`f32` weights, bound 1e-3), `f16` K/V failed with gaps up to
+  [4.5e-3](https://github.com/SJ-Hariharan/MiniInfer/blob/dfe1123/results/raw/kaggle-t4-2026-12-21/s32/README.md), and int8 did not run.
   Changes after that are compiled in CI but have not run on a GPU.
 
 The int8 and speed figures are from [MiniInfer's raw results](https://github.com/SJ-Hariharan/MiniInfer/tree/dfe1123/results/raw/m1-exact-2026-12-22/speed).

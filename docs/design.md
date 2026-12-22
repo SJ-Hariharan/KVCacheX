@@ -88,7 +88,7 @@ device-to-device COW copies). This is the boundary a runtime like MiniInfer woul
 A registered block stores `(namespace, parent_cid, tokens)` plus a fresh, never reused
 **content id** (`cid`). Lookup probes the bucket for `hash(namespace, parent_cid, tokens)` and
 accepts a block only if all three fields match exactly. `parent_cid` names one exact
-predecessor, so by induction from the root (cid 0) a match at depth *i* implies the whole
+prefix (two blocks share a `cid` only if both hold the same tokens after the same prefix), so by induction from the root (cid 0) a match at depth *i* implies the whole
 *i*-block prefix is identical. **Hash collisions cannot cause wrong sharing.** Most
 implementations trust a hash of the parent chain and accept a tiny collision probability.
 KVCacheX pays one `memcmp` of the block's tokens per hit instead. The `degenerate-hash`

@@ -17,7 +17,8 @@ Short form. Details, evidence and migration notes for 0.2.0 and earlier are in [
   largest value is below 1.5e-36 as zero. Both rules hold for CPU storage and for CUDA writes from the host; the CUDA
   write kernels apply the second one.
 - `PagedKvCache::set_identity` works once, and only before the first sequence. It also checks the identity's format.
-- `SharedCacheManager::append_tokens` takes a function that carries out the block copies, and calls it while the manager is locked.
+- `SharedCacheManager::append_tokens` takes a function that carries out the block copies, and calls it while the manager is locked. If it
+  fails or panics, the sequence is released.
 - `NamespaceRegistry` is no longer `Clone`: two copies gave the same namespaces to different identities.
 - `CacheManager::{set_record_evictions, take_evictions, prefix_chain, publish_restored}` and `EvictedBlock`, which only
   the host tier uses, are no longer public.

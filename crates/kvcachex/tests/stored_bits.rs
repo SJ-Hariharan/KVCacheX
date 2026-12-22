@@ -340,16 +340,18 @@ fn impossible_sizes_are_errors() {
         assert!(r.is_err(), "{block_size} x {num_blocks}");
     }
     // Fits `usize`, but not a `Vec`.
-    let g = ModelGeometry {
-        num_layers: 80,
-        num_kv_heads: 8,
-        head_dim: 128,
-        ..g
-    };
-    let cfg = CacheConfig {
-        block_size: 1 << 31,
-        num_blocks: 1 << 13,
-        enable_prefix_caching: true,
-    };
-    assert!(PagedKvCache::new_cpu_with_format(&g, cfg, StorageFormat::F32).is_err());
+    for (num_layers, num_blocks) in [(80, 1 << 13), (0, 1 << 31)] {
+        let g = ModelGeometry {
+            num_layers,
+            num_kv_heads: 8,
+            head_dim: 128,
+            ..g.clone()
+        };
+        let cfg = CacheConfig {
+            block_size: 1 << 31,
+            num_blocks,
+            enable_prefix_caching: true,
+        };
+        assert!(PagedKvCache::new_cpu_with_format(&g, cfg, StorageFormat::F32).is_err());
+    }
 }

@@ -261,7 +261,7 @@ pub fn run_threads(
                                     let a = shared.create_sequence(k as u64, &p).unwrap();
                                     shared.mark_computed(a.seq, 128).unwrap();
                                     for j in 0..8 {
-                                        shared.append_tokens(a.seq, &[j], |_| {}).unwrap();
+                                        shared.append_tokens(a.seq, &[j], |_| Ok(())).unwrap();
                                     }
                                     shared.release(a.seq).unwrap();
                                 }

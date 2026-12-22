@@ -140,11 +140,12 @@ What it runs (you can run any line by hand to debug; the script prints each comm
 | step | command (from the repository root unless noted) | needs |
 |---|---|---|
 | environment | `python3 scripts/gpu_env.py RUN/environment.json` | nvidia-smi |
-| core-cpu-tests | `cargo test --locked --workspace --release` | — |
+| core-cpu-tests | `cargo test --locked --workspace` | — |
 | cuda-storage-tests | `cargo test --locked -p kvcachex --release --features cuda --test gpu -- --test-threads=1` | driver |
 | kvx-gpu-info | `cargo run --locked --release -p kvx --features cuda -- gpu-info` | driver |
 | kernel-reference-cpu-tests | in `integrations/candle`: `cargo test --locked --release -p kvx-paged-attention --features standalone` | — |
 | kernel-gpu-tests | in `integrations/candle`: `cargo test --locked --release -p kvx-paged-attention --features gpu-tests --test kernel_gpu -- --test-threads=1` | driver, NVRTC |
+| batch-gpu-tests | in `integrations/candle`: `cargo test --locked --release -p kvx-paged-attention --features gpu-tests --test batch_gpu -- --test-threads=1` | driver, NVRTC |
 | candle-cpu-tests | in `integrations/candle`: `cargo test --locked --release` | — |
 | candle-cuda-tests | in `integrations/candle`: `cargo test --locked --release --features cuda --test gpu -- --test-threads=1` | nvcc, driver |
 | fetch-models | `./scripts/fetch_tiny_models.sh` | network |
@@ -277,7 +278,7 @@ git add "$run"                                      # only the run directory
 git status                                          # check: nothing else is staged
 git commit -m "GPU validation results: $(basename "$run")"
 git push -u origin HEAD
-gh pr create --base main --title "GPU validation: $(basename "$run")" \
+gh pr create --base kvx/v0.5-exact --title "GPU validation: $(basename "$run")" \
   --body-file "$run/benchmark-summary.md"           # or open the PR on github.com
 ```
 
@@ -288,7 +289,7 @@ git remote add fork https://github.com/<your-user>/KVCacheX.git
 git switch -c gpu-results/$(basename "$run")
 git add "$run" && git commit -m "GPU validation results: $(basename "$run")"
 git push -u fork HEAD
-# open a PR from <your-user>:gpu-results/... into SJ-Hariharan:main
+# open a PR from <your-user>:gpu-results/... into SJ-Hariharan:kvx/v0.5-exact
 ```
 
 Use your normal GitHub login (`gh auth login` or the browser). No tokens are needed by any script, and
@@ -305,7 +306,7 @@ in the PR description. Do not change thresholds or delete tests.
   result; submit it.
 * Stage only the new `results/gpu-validation/<run>/` directory, on a new `gpu-results/...` branch; never push
   to `main`, never force-push, never commit credentials, model files or `target/`.
-* Open a pull request against `main` and paste the status lines and the
+* Open a pull request against `kvx/v0.5-exact`, the branch you tested, and paste the status lines and the
   `benchmark-summary.md` status section into the description.
 
 ## Kaggle (optional, secondary)

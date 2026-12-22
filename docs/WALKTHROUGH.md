@@ -33,8 +33,8 @@ order they were last looked up). Evicting = unregistering from the prefix index.
 `namespace` separates models/tenants. Registration gives it a fresh `cid` from a `u64` counter
 that only increases, so cids are not reused in practice.
 `lookup` hashes those three fields, walks the bucket, and accepts a block only if the namespace,
-the parent cid **and every token** match exactly (pool.rs). Because the parent cid names one
-exact earlier block, a match at block `i` means (by induction from the root) that all `i` blocks
+the parent cid **and every token** match exactly (pool.rs). A parent cid names one
+exact earlier prefix (two blocks share a cid only if both hold the same tokens after the same prefix), so a match at block `i` means (by induction from the root) that all `i` blocks
 before it match too. The hash only picks the bucket, so a collision can cost time, never
 correctness; the `degenerate-hash` test feature forces every hash equal to prove it.
 
@@ -50,7 +50,7 @@ The only shared block that can be written is a **partial tail** (in practice sha
 Before appending a non-empty slice, `append_tokens` checks whether the tail is partial and has
 `ref_count > 1` (manager.rs); if
 so it takes a fresh block, decrefs the old one, and returns a `BlockCopy { src, dst, slots }`
-that the storage must perform before writing (manager.rs).
+that the storage must perform before any other call to the manager (manager.rs): the old block may be reused after that.
 
 **Release.** `release` decrefs the table tail-first, so the deepest (least reusable) blocks of a
 request are evicted before its shared prefix.
