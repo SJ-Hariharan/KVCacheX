@@ -63,7 +63,10 @@ impl CpuKvStorage {
         head_dim: usize,
     ) -> Result<Self, StorageError> {
         let len = layout.total_elems()?;
-        len.checked_mul(4).ok_or(StorageError::SizeOverflow)?;
+        // The limit of a `Vec`.
+        len.checked_mul(4)
+            .filter(|&bytes| bytes <= isize::MAX as usize)
+            .ok_or(StorageError::SizeOverflow)?;
         let data = match format {
             StorageFormat::F32 => Buf::F32(vec![0.0; len]),
             StorageFormat::F16 => Buf::F16(vec![0; len]),

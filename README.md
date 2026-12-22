@@ -154,15 +154,15 @@ An engine with its own attention kernel borrows the stored rows with `PagedKvCac
 - **Int8 costs no speed there** (medians 1.00-1.04x of f16 blocks on two models, rounds 0.90-1.06x) at 0.53x of the
   memory. Perplexity differed from f16 by at most 0.05% on two small models and about 4000 tokens each. Check your
   own model: a scale per head vector suits outlier channels badly.
-- One thread at a time. `SharedCacheManager` is a mutex around the metadata only; a cache with its K/V needs your own
-  lock.
+- One thread at a time. `SharedCacheManager` is a mutex around the metadata only, and hands you the copy-on-write copies while it is
+  locked; a cache with its K/V needs your own lock.
 - Only full prefix blocks that no sequence uses move to host memory, synchronously. A live sequence cannot be swapped
   out. There is no disk tier and no eviction policy other than LRU.
-- GPU code has only run on Tesla T4s (and, through MiniInfer, one
-  [RTX 4070 laptop](https://github.com/SJ-Hariharan/MiniInfer/blob/dfe1123/results/raw/windows_cuda/REPORT.md)), always by
-  the author. The last full GPU validation is for
+- GPU code has only run on Tesla T4s, always by the author. The last full GPU validation is for
   [commit `6064bdb`](results/gpu-validation/tesla-t4-20261220T174401Z-6064bdb305e7/benchmark-summary.md), and batched
-  decode ran [through MiniInfer at `8f7034e`](https://github.com/SJ-Hariharan/MiniInfer/blob/dfe1123/results/raw/kaggle-t4-2026-12-21/s31/README.md).
+  decode ran [through MiniInfer at `8f7034e`](https://github.com/SJ-Hariharan/MiniInfer/blob/dfe1123/results/raw/kaggle-t4-2026-12-21/s31/README.md):
+  it agreed with single-sequence decode within its bound in three of four test modes, and failed in the fourth (f16 K/V with `f32` weights:
+  logits off by 2.96e-3, bound 1e-3).
   Changes after that are compiled in CI but have not run on a GPU.
 
 The int8 and speed figures are from [MiniInfer's raw results](https://github.com/SJ-Hariharan/MiniInfer/tree/dfe1123/results/raw/m1-exact-2026-12-22/speed).
@@ -193,8 +193,6 @@ without one: [GPU_VALIDATION.md](GPU_VALIDATION.md).
 
 ## How this was built
 
-<!-- Owner: before release, describe your own role here in your own words (what you specified, decided, reviewed and
-     measured yourself). -->
 This project was developed with AI coding agents (Claude Code and OpenAI Codex) under my direction.
 CI checks formatting, Clippy with warnings as errors, the CPU test suites in normal and forced-hash-collision modes, and
 CUDA compilation. GPU claims link to raw records from runs on real hardware. The agents' working notes are kept in

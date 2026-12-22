@@ -144,7 +144,7 @@ step environment setup "$ROOT" python3 scripts/gpu_env.py "$RUN/environment.json
 
 # ---- 2. correctness tests ---------------------------------------------------------------------
 # A. KVCacheX core on CPU (sanity: the same commit passes the CPU suite on this machine).
-step core-cpu-tests test "$ROOT" cargo test --locked --workspace --release
+step core-cpu-tests test "$ROOT" cargo test --locked --workspace
 # B. CUDA storage (H2D/D2H/D2D, device write/gather, COW, ordering, lifecycle, model-based ops).
 step cuda-storage-tests test "$ROOT" cargo test --locked -p kvcachex --release --features cuda --test gpu -- --test-threads=1
 step kvx-gpu-info test "$ROOT" cargo run --locked --release -p kvx --features cuda -- gpu-info --device "$device"

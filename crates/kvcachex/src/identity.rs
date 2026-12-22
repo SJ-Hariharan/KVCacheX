@@ -156,7 +156,10 @@ impl fmt::Display for IdentityError {
 impl std::error::Error for IdentityError {}
 
 /// Exact interning of request identities into prefix-index namespaces (see the module docs).
-#[derive(Debug, Clone)]
+///
+/// Use one registry per cache: two of them give out the same namespaces for different identities. That is
+/// why it cannot be cloned.
+#[derive(Debug)]
 pub struct NamespaceRegistry {
     model: ModelIdentity,
     map: HashMap<RequestIdentity, u64>,

@@ -37,10 +37,21 @@ impl SharedCacheManager {
     pub fn create_sequence(&self, namespace: u64, prompt: &[u32]) -> Result<Admission, CacheError> {
         self.lock().create_sequence(namespace, prompt)
     }
-    /// Appends token ids. The caller must carry out the returned copies in its storage, in order, before
-    /// it writes or reads the sequence ([`CacheManager::append_tokens`]).
-    pub fn append_tokens(&self, seq: SeqId, tokens: &[u32]) -> Result<Vec<BlockCopy>, CacheError> {
-        self.lock().append_tokens(seq, tokens)
+    /// Appends token ids. Calls `copy` for each block copy that the append needs, in order, for the caller to carry
+    /// out in its storage before it returns.
+    ///
+    /// The manager stays locked during these calls, because the source block is no longer held for this
+    /// sequence: once the lock is free, another thread may release it, reuse it and overwrite it. `copy` must
+    /// not call this manager (deadlock). If a copy fails, release the sequence: its tail block is incomplete.
+    pub fn append_tokens(
+        &self,
+        seq: SeqId,
+        tokens: &[u32],
+        copy: impl FnMut(BlockCopy),
+    ) -> Result<(), CacheError> {
+        let mut manager = self.lock();
+        manager.append_tokens(seq, tokens)?.into_iter().for_each(copy);
+        Ok(())
     }
     /// Records how many leading sequence tokens have had K/V computed.
     pub fn mark_computed(&self, seq: SeqId, computed: usize) -> Result<(), CacheError> {

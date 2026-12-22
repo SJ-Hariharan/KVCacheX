@@ -293,7 +293,7 @@ fn with_kvx_engine<R>(
     if vb.device().is_cuda() {
         if opts.format != StorageFormat::F32 {
             return Err(msg(format!(
-                "--kv-format {} is CPU only (CUDA storage is f32)",
+                "--kv-format {} works on the CPU only in this tool; its CUDA path uses f32",
                 opts.format
             )));
         }
@@ -353,7 +353,7 @@ fn kvx_engine(
     if vb.device().is_cuda() {
         if opts.format != StorageFormat::F32 {
             return Err(msg(format!(
-                "--kv-format {} is CPU only (CUDA storage is f32)",
+                "--kv-format {} works on the CPU only in this tool; its CUDA path uses f32",
                 opts.format
             )));
         }
@@ -932,7 +932,7 @@ fn quality(args: &Args) -> std::result::Result<(), String> {
     }
     let (cfg, vb, tok, model_path) = load(args)?;
     if vb.device().is_cuda() {
-        return Err("quality runs on the CPU only (the non-f32 formats are CPU backends)".into());
+        return Err("quality runs on the CPU only (this tool uses f32 K/V on CUDA)".into());
     }
     let gen = args.num("gen", 64)?.max(1);
     let bs = args.num("block-size", 16)? as u32;

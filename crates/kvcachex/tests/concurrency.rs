@@ -3,9 +3,10 @@
 //! checked periodically under the lock and at the end.
 
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::thread;
 
-use kvcachex::{CacheConfig, CacheError, SharedCacheManager};
+use kvcachex::{BlockId, CacheConfig, CacheError, SeqId, SharedCacheManager};
 
 struct Rng(u64);
 impl Rng {
@@ -59,7 +60,7 @@ fn concurrent_lifecycle_preserves_invariants() {
                             let seq = mine[rng.below(mine.len() as u64) as usize];
                             let n = 1 + rng.below(9) as usize;
                             let toks: Vec<u32> = (0..n).map(|_| rng.below(50) as u32).collect();
-                            if shared.append_tokens(seq, &toks).is_ok() {
+                            if shared.append_tokens(seq, &toks, |_| {}).is_ok() {
                                 let len = shared.lock().len(seq).unwrap();
                                 shared.mark_computed(seq, len).unwrap();
                             }
@@ -100,9 +101,9 @@ fn concurrent_lifecycle_preserves_invariants() {
     );
 }
 
-/// The copy that a fork's append needs must reach the caller, who owns the storage.
+/// The copy that a fork's append needs reaches the caller, who owns the storage.
 #[test]
-fn append_after_fork_returns_the_copy() {
+fn append_after_fork_hands_over_the_copy() {
     let shared = SharedCacheManager::new(CacheConfig {
         block_size: 4,
         num_blocks: 8,
@@ -112,9 +113,114 @@ fn append_after_fork_returns_the_copy() {
     shared.mark_computed(a, 6).unwrap();
     let b = shared.fork(a).unwrap();
     let tail = shared.lock().block_table(a).unwrap()[1];
-    let copies = shared.append_tokens(b, &[7]).unwrap();
+    let mut copies = Vec::new();
+    shared.append_tokens(b, &[7], |c| copies.push(c)).unwrap();
     assert_eq!(copies.len(), 1);
     assert_eq!((copies[0].src, copies[0].slots), (tail, 2));
     assert_eq!(shared.lock().block_table(b).unwrap()[1], copies[0].dst);
-    assert!(shared.append_tokens(a, &[7]).unwrap().is_empty());
+    shared
+        .append_tokens(a, &[7], |c| panic!("not shared any more: {c:?}"))
+        .unwrap();
+}
+
+/// Threads of two tenants with one storage: every sequence reads its own values at every step. The value of a
+/// position depends on the tenant and on all tokens up to it, so a block reused too early shows.
+#[test]
+fn threads_never_read_the_blocks_of_others() {
+    const BS: usize = 4;
+    const BLOCKS: usize = 24;
+    let shared = SharedCacheManager::new(CacheConfig {
+        block_size: BS as u32,
+        num_blocks: BLOCKS as u32,
+        enable_prefix_caching: true,
+    });
+    let slots: Vec<AtomicU64> = (0..BLOCKS * BS).map(|_| AtomicU64::new(0)).collect();
+    let at = |b: BlockId, slot: usize| &slots[b.index() as usize * BS + slot];
+    let value = |ns: u64, tokens: &[u32]| {
+        tokens.iter().fold(ns + 1, |h, &t| {
+            (h ^ t as u64).wrapping_mul(0x0100_0000_01b3).rotate_left(23)
+        })
+    };
+    let copies = AtomicU64::new(0);
+    // Forks on their way to another thread, so that the owners of a shared block run at the same time.
+    let handed_over: Mutex<Vec<(SeqId, u64, Vec<u32>)>> = Mutex::default();
+
+    thread::scope(|s| {
+        for t in 0..8u64 {
+            let (shared, copies, handed_over) = (shared.clone(), &copies, &handed_over);
+            s.spawn(move || {
+                let mut rng = Rng(0x9e37_79b9_7f4a_7c15 ^ (t + 1));
+                let mut mine: Vec<(SeqId, u64, Vec<u32>)> = Vec::new();
+                let write = |seq: SeqId, ns: u64, tokens: &[u32], from: usize| {
+                    let table = shared.lock().block_table(seq).unwrap().to_vec();
+                    for p in from..tokens.len() {
+                        at(table[p / BS], p % BS).store(value(ns, &tokens[..=p]), Ordering::Relaxed);
+                    }
+                    shared.mark_computed(seq, tokens.len()).unwrap();
+                };
+                for _ in 0..4_000 {
+                    if mine.len() < 3 {
+                        mine.extend(handed_over.lock().unwrap().pop());
+                    }
+                    let pick = rng.below(mine.len().max(1) as u64) as usize;
+                    let what = if mine.len() > 2 {
+                        5 + rng.below(5)
+                    } else {
+                        rng.below(10)
+                    };
+                    match what {
+                        0..=2 => {
+                            let ns = rng.below(2);
+                            let tokens: Vec<u32> = (0..5 + rng.below(6)).map(|i| (i / 5) as u32).collect();
+                            if let Ok(a) = shared.create_sequence(ns, &tokens) {
+                                write(a.seq, ns, &tokens, a.cached_tokens);
+                                mine.push((a.seq, ns, tokens));
+                            }
+                        }
+                        3..=4 if !mine.is_empty() => {
+                            let (seq, ns, tokens) = mine[pick].clone();
+                            let fork = (shared.fork(seq).unwrap(), ns, tokens);
+                            handed_over.lock().unwrap().push(fork);
+                        }
+                        5..=6 if !mine.is_empty() => {
+                            let (seq, ns, tokens) = &mut mine[pick];
+                            let more = [rng.below(3) as u32];
+                            let copied = shared.append_tokens(*seq, &more, |c| {
+                                copies.fetch_add(1, Ordering::Relaxed);
+                                // Time for the other threads to reuse the source, if they could.
+                                (0..20).for_each(|_| thread::yield_now());
+                                for i in 0..c.slots as usize {
+                                    at(c.dst, i)
+                                        .store(at(c.src, i).load(Ordering::Relaxed), Ordering::Relaxed);
+                                }
+                            });
+                            if copied.is_ok() {
+                                let from = tokens.len();
+                                tokens.extend(more);
+                                write(*seq, *ns, tokens, from);
+                            }
+                        }
+                        _ if !mine.is_empty() => shared.release(mine.swap_remove(pick).0).unwrap(),
+                        _ => {}
+                    }
+                    for (seq, ns, tokens) in &mine {
+                        let table = shared.lock().block_table(*seq).unwrap().to_vec();
+                        for p in 0..tokens.len() {
+                            let x = at(table[p / BS], p % BS).load(Ordering::Relaxed);
+                            assert_eq!(x, value(*ns, &tokens[..=p]), "tenant {ns}, position {p}");
+                        }
+                    }
+                }
+                for (seq, ..) in mine {
+                    shared.release(seq).unwrap();
+                }
+            });
+        }
+    });
+    for (seq, ..) in handed_over.into_inner().unwrap() {
+        shared.release(seq).unwrap();
+    }
+    shared.lock().check_invariants().unwrap();
+    assert_eq!(shared.stats().used_blocks, 0);
+    assert!(copies.load(Ordering::Relaxed) > 100, "copy-on-write hardly ran");
 }

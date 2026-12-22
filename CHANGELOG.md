@@ -1,6 +1,6 @@
 # Changelog
 
-Short form. Details, evidence and migration notes are in [RELEASE_NOTES.md](RELEASE_NOTES.md).
+Short form. Details, evidence and migration notes for 0.2.0 and earlier are in [RELEASE_NOTES.md](RELEASE_NOTES.md).
 
 ## Unreleased
 
@@ -17,7 +17,8 @@ Short form. Details, evidence and migration notes are in [RELEASE_NOTES.md](RELE
   largest value is below 1.5e-36 as zero. Both rules hold for CPU storage and for CUDA writes from the host; the CUDA
   write kernels apply the second one.
 - `PagedKvCache::set_identity` works once, and only before the first sequence. It also checks the identity's format.
-- `SharedCacheManager::append_tokens` returns the copies to carry out, like `CacheManager::append_tokens`.
+- `SharedCacheManager::append_tokens` takes a function that carries out the block copies, and calls it while the manager is locked.
+- `NamespaceRegistry` is no longer `Clone`: two copies gave the same namespaces to different identities.
 - `CacheManager::{set_record_evictions, take_evictions, prefix_chain, publish_restored}` and `EvictedBlock`, which only
   the host tier uses, are no longer public.
 - The minimum Rust version is declared: 1.88.
@@ -26,10 +27,12 @@ Short form. Details, evidence and migration notes are in [RELEASE_NOTES.md](RELE
 - **Tenant isolation:** a second `set_identity` started a new registry that handed out the first one's namespaces again, so
   a request could hit another tenant's blocks, or blocks computed with old weights.
 - **`SharedCacheManager::append_tokens` dropped the copy-on-write instructions** and returned their number instead of the
-  documented length. A caller with its own storage never learned that it had to copy a shared tail block.
+  documented length. A caller with its own storage never learned that it had to copy a shared tail block. The copies
+  must happen before another thread can reuse the source block, so they now run under the lock.
 - `write_range` over several blocks could store the first ones and then fail on a value the format cannot hold. It
   now checks everything first. CUDA f16 and int8 writes check K and V before copying either.
-- `new_cpu_with_format` and `with_storage` return an error for a zero block size instead of panicking.
+- `new_cpu_with_format` and `with_storage` return an error instead of panicking for a zero block size and for sizes that no `Vec`
+  can hold.
 - The host tier: a prompt longer than the tier keeps its first blocks, and a large admission no longer rescans the
   protected entries for every block it evicts.
 - CI and the pre-push hook run the core tests with debug assertions and overflow checks on.

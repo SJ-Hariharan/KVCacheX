@@ -51,20 +51,22 @@ fn encoded(f: StorageFormat, x: &[f32], head_dim: usize) -> Vec<u32> {
 }
 
 /// Host storage as a backend outside this crate would build it: it moves blocks to and from the tier through
-/// `f32`, the default. Every fifth move out fails without harm.
+/// `f32`, as the default methods do. Every `period`-th move fails, half done.
 struct ViaF32 {
     inner: CpuKvStorage,
     moves: Cell<u32>,
+    period: Cell<u32>,
 }
 
 impl ViaF32 {
-    fn may_fail(&self) -> Result<(), StorageError> {
+    fn fails(&self) -> bool {
         self.moves.set(self.moves.get() + 1);
-        if self.moves.get().is_multiple_of(5) {
-            return Err(StorageError::Unsupported("injected".into()));
-        }
-        Ok(())
+        self.moves.get().is_multiple_of(self.period.get())
     }
+}
+
+fn injected() -> StorageError {
+    StorageError::Unsupported("injected".into())
 }
 
 impl KvStorage for ViaF32 {
@@ -89,10 +91,30 @@ impl KvStorage for ViaF32 {
         v: &mut [f32],
     ) -> Result<(), StorageError> {
         // Only moves to the tier read whole blocks here: the test looks at the stored form.
-        if l == 0 {
-            self.may_fail()?;
+        if l == 0 && self.fails() {
+            return Err(injected());
         }
         self.inner.read_slots_into(b, s, l, k, v)
+    }
+    fn import_block(
+        &mut self,
+        block: BlockId,
+        tier: &CpuKvStorage,
+        slot: BlockId,
+    ) -> Result<(), StorageError> {
+        let (l, fails) = (*self.layout(), self.fails());
+        let (mut k, mut v) = (vec![0f32; l.plane_elems()], vec![0f32; l.plane_elems()]);
+        for layer in 0..l.layers as u32 {
+            if fails && layer > 0 {
+                return Err(injected());
+            }
+            tier.read_slots_into(slot, 0, layer, &mut k, &mut v)?;
+            if fails {
+                k.fill(77.0); // what a transfer that broke off may leave behind
+            }
+            self.write_slots(block, 0, layer, &k, &v)?;
+        }
+        Ok(())
     }
     fn copy_block(&mut self, copy: BlockCopy) -> Result<(), StorageError> {
         self.inner.copy_block(copy)
@@ -159,10 +181,111 @@ fn stored_bits_survive_a_tier_of_f32_that_sometimes_fails() {
         let wrap = |inner| ViaF32 {
             inner,
             moves: Cell::new(0),
+            period: Cell::new(5),
         };
         let t = check_format(f, wrap, |s| &s.inner);
-        assert!(t.offload_failures > 0, "{f}: no move failed");
+        assert!(
+            t.offload_failures > 50 && t.restore_failures > 20,
+            "{f}: hardly a move failed: {t:?}"
+        );
     }
+}
+
+/// Two blocks can hold the same content under one content id, with K/V from different writes, after one was restored
+/// from the tier and the other computed again. Either may serve a later prompt, but never a mix within a block.
+#[test]
+fn a_restored_block_may_duplicate_a_computed_one() {
+    let g = ModelGeometry::preset("tiny").unwrap();
+    let w = (g.num_kv_heads * g.head_dim) as usize;
+    let cfg = CacheConfig {
+        block_size: 2,
+        num_blocks: 12,
+        enable_prefix_caching: true,
+    };
+    let storage = ViaF32 {
+        inner: CpuKvStorage::new(&g, 2, 12),
+        moves: Cell::new(0),
+        period: Cell::new(u32::MAX),
+    };
+    let mut c = PagedKvCache::with_storage(cfg, storage).unwrap();
+    c.enable_host_tier(16).unwrap();
+    type Cache = PagedKvCache<ViaF32>;
+    // Computes the rest of a sequence with K/V that name the writer.
+    let fill = |c: &mut Cache, seq, writer: f32| {
+        let (from, n) = (c.manager().computed(seq).unwrap(), c.manager().len(seq).unwrap());
+        for (pos, layer) in (from..n).flat_map(|p| (0..g.num_layers).map(move |l| (p, l))) {
+            c.write(seq, pos, layer, &vec![writer; w], &vec![writer; w])
+                .unwrap();
+        }
+        c.mark_computed(seq, n).unwrap();
+    };
+    // Evicts every block that no sequence uses.
+    let mut fresh = 100;
+    let mut flush = |c: &mut Cache| {
+        let n = c.manager().num_free_blocks() * 2;
+        let t: Vec<u32> = (fresh..fresh + n).collect();
+        fresh += n;
+        let seq = c.create_sequence(0, &t).unwrap().seq;
+        c.release(seq).unwrap();
+    };
+    // Admits the prompt and returns the writer of each cached block; checks that no block mixes two.
+    let writers = |c: &mut Cache, prompt: &[u32]| {
+        let a = c.create_sequence(0, prompt).unwrap();
+        c.manager().check_invariants().unwrap();
+        c.host_tier().unwrap().check_invariants().unwrap();
+        let mut read = Vec::new();
+        for pos in 0..a.cached_tokens {
+            let (mut k, mut v) = (vec![0f32; w], vec![0f32; w]);
+            for l in 0..g.num_layers {
+                c.read_into(a.seq, pos, l, &mut k, &mut v).unwrap();
+                read.extend(k.iter().chain(&v));
+            }
+        }
+        let blocks = read.chunks(read.len().max(1) * 2 / a.cached_tokens.max(1));
+        let by: Vec<f32> = blocks
+            .map(|b| {
+                assert!(b.iter().all(|x| x == &b[0]), "a block mixes writers");
+                b[0]
+            })
+            .collect();
+        (a.seq, by)
+    };
+
+    let prompt = [1u32, 1, 2, 2, 3, 3, 4, 4];
+    let first = c.create_sequence(0, &prompt).unwrap().seq;
+    fill(&mut c, first, 1.0);
+    c.release(first).unwrap();
+    flush(&mut c); // all four blocks are in the tier
+    let held = c.create_sequence(0, &prompt[..4]).unwrap().seq;
+    let again = c.create_sequence(0, &prompt[..2]).unwrap().seq;
+    for part in [2..4, 4..6] {
+        c.append_tokens(again, &prompt[part]).unwrap();
+        fill(&mut c, again, 2.0); // computed again, although the tier has them
+    }
+    c.release(held).unwrap();
+    flush(&mut c);
+    let (one, by) = writers(&mut c, &prompt);
+    assert!(!by.is_empty());
+    c.release(again).unwrap();
+    c.storage().period.set(1); // the recomputed block is dropped: the tier keeps the first version
+    flush(&mut c);
+    c.storage().period.set(u32::MAX);
+    let (two, _) = writers(&mut c, &prompt);
+
+    let pool = c.manager().pool();
+    let mut cached: Vec<_> = (0..12).filter_map(|i| pool.cached_tokens(i)).collect();
+    cached.sort();
+    let twice = cached.windows(2).any(|w| w[0] == w[1]);
+    assert!(
+        twice,
+        "the test no longer reaches two blocks with one content: {cached:?}"
+    );
+
+    c.release(one).unwrap();
+    flush(&mut c);
+    c.release(two).unwrap();
+    flush(&mut c);
+    writers(&mut c, &prompt);
 }
 
 /// An uncomputed sequence of four positions in two blocks of zeroed storage.
@@ -216,4 +339,17 @@ fn impossible_sizes_are_errors() {
         let r = PagedKvCache::new_cpu_with_format(&g, cfg, StorageFormat::F32);
         assert!(r.is_err(), "{block_size} x {num_blocks}");
     }
+    // Fits `usize`, but not a `Vec`.
+    let g = ModelGeometry {
+        num_layers: 80,
+        num_kv_heads: 8,
+        head_dim: 128,
+        ..g
+    };
+    let cfg = CacheConfig {
+        block_size: 1 << 31,
+        num_blocks: 1 << 13,
+        enable_prefix_caching: true,
+    };
+    assert!(PagedKvCache::new_cpu_with_format(&g, cfg, StorageFormat::F32).is_err());
 }

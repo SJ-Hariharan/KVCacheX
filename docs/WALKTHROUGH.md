@@ -1,9 +1,7 @@
-# KVCacheX walkthrough (study notes)
+# KVCacheX: a tour of the code
 
-Two pieces to understand well enough to whiteboard: the block pool's invariants
-(`crates/kvcachex/src/pool.rs`, used by `manager.rs`) and the split-K softmax merge in the CUDA
-kernel (`integrations/candle/paged-attention/src/kernel_splitk.cu`). Line references are to the
-`kvx/release-v0.2` branch.
+The two parts worth reading first: the block pool's invariants (`crates/kvcachex/src/pool.rs`, used by `manager.rs`) and the split-K softmax
+merge in the CUDA kernel (`integrations/candle/paged-attention/src/kernel_splitk.cu`).
 
 ## 1. The block pool
 
@@ -22,7 +20,7 @@ than silently accepted, short of 2^32 reuses of the same block).
 
 **The free queue.** Every block with `ref_count == 0`, and no other block, is in one intrusive
 doubly linked queue (`prev`/`next` stored in the block's metadata, O(1) unlink). When a block's
-count drops to zero (`decref`, pool.rs:315-320):
+count drops to zero (`decref`, pool.rs):
 - if it holds no cached content it goes to the **head** (reuse first, nothing is lost);
 - if it is a cached prefix block it goes to the **tail** (kept as long as possible).
 `alloc_fresh` always takes the head, so clean (uncached) blocks are used before cached ones, and
@@ -35,12 +33,12 @@ order they were last looked up). Evicting = unregistering from the prefix index.
 `namespace` separates models/tenants. Registration gives it a fresh `cid` from a `u64` counter
 that only increases, so cids are not reused in practice.
 `lookup` hashes those three fields, walks the bucket, and accepts a block only if the namespace,
-the parent cid **and every token** match exactly (pool.rs:385-389). Because the parent cid names one
+the parent cid **and every token** match exactly (pool.rs). Because the parent cid names one
 exact earlier block, a match at block `i` means (by induction from the root) that all `i` blocks
 before it match too. The hash only picks the bucket, so a collision can cost time, never
 correctness; the `degenerate-hash` test feature forces every hash equal to prove it.
 
-**Admission is all-or-nothing.** `create_sequence` (manager.rs:294-305) first counts how many
+**Admission is all-or-nothing.** `create_sequence` (manager.rs) first counts how many
 free-queue blocks it needs: `total - hits + revive`, i.e. the blocks with no prefix hit plus the
 hits whose count is 0 (they sit in the free queue and reviving them takes them out). If that
 exceeds `num_free` it returns `OutOfBlocks` before touching any block (only the lookup and
@@ -50,15 +48,15 @@ the very blocks it just matched.
 **Copy-on-write.** Full, computed blocks are never written again, so sharing them is safe.
 The only shared block that can be written is a **partial tail** (in practice shared by `fork`).
 Before appending a non-empty slice, `append_tokens` checks whether the tail is partial and has
-`ref_count > 1` (manager.rs:359-363); if
+`ref_count > 1` (manager.rs); if
 so it takes a fresh block, decrefs the old one, and returns a `BlockCopy { src, dst, slots }`
-that the storage must perform before writing (manager.rs:364-384).
+that the storage must perform before writing (manager.rs).
 
 **Release.** `release` decrefs the table tail-first, so the deepest (least reusable) blocks of a
 request are evicted before its shared prefix.
 
-`check_invariants` (pool.rs:492) is a test hook; the property, concurrency and GPU tests call
-it at chosen points (e.g. `tests/baseline_props.rs:46`) to verify: free queue = exactly the zero-count blocks, links and counters consistent, every cached
+`check_invariants` (pool.rs) is a test hook; the property, concurrency and GPU tests call
+it at chosen points (e.g. `tests/baseline_props.rs`) to verify: free queue = exactly the zero-count blocks, links and counters consistent, every cached
 block's hash matches its stored tokens and is reachable from its bucket, and no index entry
 points at an uncached block.
 
@@ -69,9 +67,9 @@ One thread block per head leaves most of the GPU idle at decode, so split-K cuts
 `0..=pos` into `splits` chunks; each chunk is a thread block.
 
 Inside a chunk the block's 4 warps take positions in turn (`t = start + warp`, step 4,
-kernel_splitk.cu:97), and each warp keeps its own **online softmax**: running max `m`, running sum
+kernel_splitk.cu), and each warp keeps its own **online softmax**: running max `m`, running sum
 `l = sum exp(s - m)`, running vector `acc = sum exp(s - m) * V`. For a new score `s`
-(kernel_splitk.cu:123-131): `m_new = max(m, s)`, `corr = exp(m - m_new)`,
+(kernel_splitk.cu): `m_new = max(m, s)`, `corr = exp(m - m_new)`,
 `l = l * corr + exp(s - m_new)`, `acc = acc * corr + exp(s - m_new) * V`.
 Rescaling by `corr` keeps every exponent `<= 0`, so nothing overflows and no score array is
 stored.
@@ -84,32 +82,4 @@ The formula is algebraically exact, not an approximation: each partial is a sum 
 the different summation order still rounds differently, so results match a one-pass softmax to
 rounding, not bit for bit.) A partial that saw no positions has
 `m_i = -inf`; `kvx_sk_weight` returns weight 0 for it instead of computing `exp(-inf - (-inf))`
-= NaN (kernel_splitk.cu:32-34).
-
-## 3. Probe questions (short answers)
-
-1. *Why can a hash collision never make two requests share the wrong KV?* Lookup compares
-   namespace, parent cid and all tokens exactly; the hash only selects the bucket.
-2. *Why does matching block `i` imply the whole prefix matches?* `parent_cid` identifies one
-   exact registered predecessor, inductively back to the root (cid 0).
-3. *Why must cids not be reused?* A reused cid could make a new block look like the parent of
-   an old chain; a monotonic `u64` counter keeps every chain unambiguous.
-4. *What is the generation in `BlockId` for?* Detecting a stale handle to a block that was freed
-   and handed out again (`decref` asserts it).
-5. *Why put clean free blocks at the head and cached ones at the tail?* Allocation reuses
-   blocks with nothing worth keeping first and evicts cached prefixes least-recently-freed first.
-6. *Why incref the prefix hits before allocating fresh blocks?* A free cached hit sits in the
-   free queue; allocating first could evict it.
-7. *When does copy-on-write happen?* Only when appending tokens to a partial tail block whose
-   ref count is above 1 (normally after a fork); full computed blocks are immutable.
-8. *In the split-K merge, why multiply by `exp(m_i - M)` and what if a split is empty?* It
-   rescales each partial's sums to the global max (exact merge); an empty split has
-   `m = -inf` and gets weight 0, avoiding NaN.
-
-## 4. A change you could make yourself
-
-Add a field `cow_copied_slots: u64` to `Counters` (stats.rs) and, in `append_tokens`
-(manager.rs), add each returned `BlockCopy`'s `slots` to it; `stats()` already exposes
-`Counters` through `CacheStats.counters`. Then extend the fork/COW test (manager.rs:757 or
-`tests/read_runs.rs:119`) to assert it equals the partial tail length after one fork + append.
-Run `cargo test --workspace` and check `check_invariants` still passes.
+= NaN (kernel_splitk.cu).

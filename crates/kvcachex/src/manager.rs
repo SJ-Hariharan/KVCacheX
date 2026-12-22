@@ -64,7 +64,8 @@ pub struct CacheConfig {
     pub enable_prefix_caching: bool,
 }
 
-/// A block copy the storage layer must perform before the next write (copy-on-write).
+/// A block copy the storage layer must perform (copy-on-write) before any other call to the manager: the
+/// source block is no longer held for the sequence, so the next allocation may reuse it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BlockCopy {
     /// Source physical block.
@@ -351,8 +352,9 @@ impl CacheManager {
         })
     }
 
-    /// Reserves slots for `tokens` at the end of the sequence. Returns the block copies the
-    /// storage must perform first (non-empty only when a fork shares the partial tail block).
+    /// Reserves slots for `tokens` at the end of the sequence. Returns the block copies the storage must
+    /// perform before any other call to this manager (non-empty only when a fork shares the partial tail
+    /// block; see [`BlockCopy`]).
     pub fn append_tokens(&mut self, seq: SeqId, tokens: &[u32]) -> Result<Vec<BlockCopy>, CacheError> {
         let bs = self.bs();
         let s = self.seq(seq)?;
