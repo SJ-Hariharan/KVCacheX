@@ -5,7 +5,7 @@
 //! out here (no dependency) and tested exhaustively over all 65,536 half-precision bit patterns.
 //!
 //! *Checked* means: a finite `f32` that would overflow to infinity in the target format is
-//! rejected ([`encode_checked`]) instead of silently becoming `inf`. Values below the smallest
+//! rejected ([`check`]) instead of silently becoming `inf`. Values below the smallest
 //! subnormal round to (signed) zero as IEEE requires; that loss is precision, not an error.
 //! Non-finite inputs (`NaN`, `±inf`) are stored as non-finite values, exactly as `f32` storage
 //! would keep them.

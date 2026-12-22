@@ -16,6 +16,7 @@ kvx_run() {
 kvx_run cargo fmt --all -- --check
 kvx_run cargo clippy --locked --all-targets --all-features -- -D warnings
 kvx_run cargo test --locked --workspace --release
+kvx_run env RUSTDOCFLAGS="-D warnings" cargo doc --locked -p kvcachex --no-deps --features cuda
 kvx_run cargo test --locked -p kvcachex --release --features degenerate-hash
 # Candle reference integration (separate workspace; synthetic weights, no download).
 kvx_run cargo fmt --manifest-path integrations/candle/Cargo.toml -- --check

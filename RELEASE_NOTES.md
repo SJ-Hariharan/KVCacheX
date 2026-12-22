@@ -55,7 +55,7 @@ Report with commands and results: [KVCacheX_COHERENT_SYSTEM_REPORT.md](archive/a
   with checked round-to-nearest-even conversions in `storage::format`. Tests are exhaustive over every half bit
   pattern and every rounding midpoint. Writes that would overflow are rejected with nothing written.
   `KvStorage::format()` and `KvStorage::storage_bytes()` give exact byte accounting.
-- `QuantizedKvStorage`: packed int8 with one f32 absmax scale per (token, head), K and V alike, plus a bounded
+- `QuantizedKvStorage` (removed after 0.2.0, see ADR-0008): packed int8 with one f32 absmax scale per (token, head), K and V alike, plus a bounded
   f32 residual for unsealed (newest) blocks. Non-finite inputs are rejected. CPU reference only; not KIVI.
 - `kvcachex::attention`: `PagedKvCache::attend`, CPU paged causal attention (prefill and decode, GQA/MQA,
   sliding window) that walks the block table with an online softmax. Tested against a dense f64 reference on

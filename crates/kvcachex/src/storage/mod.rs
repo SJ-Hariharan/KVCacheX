@@ -156,7 +156,7 @@ pub trait KvStorage {
         StorageFormat::F32
     }
 
-    /// Bytes this backend holds for K/V (payload plus any scales and residual buffers),
+    /// Bytes this backend holds for K/V (payload plus any scales),
     /// excluding small fixed-size metadata. Defaults to the `f32` size of the layout.
     fn storage_bytes(&self) -> usize {
         self.layout().total_bytes().unwrap_or(usize::MAX)

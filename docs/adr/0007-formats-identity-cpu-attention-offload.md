@@ -1,6 +1,7 @@
 # ADR-0007: storage formats, cache identity, CPU paged attention, int8 KV and a host tier
 
-Status: accepted (2026-12-01). Implemented on branch `kvx/coherent-system`.
+Status: accepted (2026-12-01). Implemented on branch `kvx/coherent-system`. The int8 parts of decisions 1 and 4 were
+replaced by [ADR-0008](0008-convert-once-int8-storage.md).
 
 ## Context
 
