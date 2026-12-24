@@ -26,8 +26,9 @@ else
 fi
 list="$(printf '%s\n' "$files" | grep -Ev "$forbidden" | LC_ALL=C sort)"
 [ -n "$list" ] || { echo "error: no files selected" >&2; exit 1; }
+# No `printf | grep -q` here: grep stops at the first match, printf can then fail with a broken pipe, and pipefail turns the match into "not found".
 for required in Cargo.toml Cargo.lock rust-toolchain.toml crates/kvcachex/src/lib.rs notebooks/kvcachex_colab.ipynb; do
-  printf '%s\n' "$list" | grep -qx "$required" || { echo "error: required file missing: $required" >&2; exit 1; }
+  grep -qxF "$required" <<<"$list" || { echo "error: required file missing: $required" >&2; exit 1; }
 done
 
 # Store under a top-level kvcachex/ directory.
@@ -42,7 +43,7 @@ done
 
 # Verify: nothing forbidden inside, and the file count matches.
 inside="$(unzip -Z1 "$out" | grep -v '/$' | sed 's|^kvcachex/||')"
-if printf '%s\n' "$inside" | grep -Eq "$forbidden"; then
+if grep -Eq "$forbidden" <<<"$inside"; then
   echo "error: forbidden path in archive:" >&2
   printf '%s\n' "$inside" | grep -E "$forbidden" >&2
   exit 1
