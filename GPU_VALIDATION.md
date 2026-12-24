@@ -8,7 +8,6 @@ an hour (most of it compile time), and a GitHub account.
 
 ```bash
 git clone https://github.com/SJ-Hariharan/KVCacheX.git && cd KVCacheX
-git checkout kvx/v0.5-exact                  # the development branch; main is 0.2
 ./scripts/run_gpu_validation.sh --quick      # correctness only (~15-30 min, mostly builds)
 ./scripts/run_gpu_validation.sh --full       # correctness + benchmarks (~30-60 min more)
 ```
@@ -89,7 +88,6 @@ So the **"CUDA Version" in the top right of `nvidia-smi` must be ≥ the `releas
 ```bash
 git clone https://github.com/SJ-Hariharan/KVCacheX.git
 cd KVCacheX
-git checkout kvx/v0.5-exact
 git log -1 --format='%H %s'          # note this commit SHA; the results record it too
 ```
 
@@ -278,7 +276,7 @@ git add "$run"                                      # only the run directory
 git status                                          # check: nothing else is staged
 git commit -m "GPU validation results: $(basename "$run")"
 git push -u origin HEAD
-gh pr create --base kvx/v0.5-exact --title "GPU validation: $(basename "$run")" \
+gh pr create --base main --title "GPU validation: $(basename "$run")" \
   --body-file "$run/benchmark-summary.md"           # or open the PR on github.com
 ```
 
@@ -289,7 +287,7 @@ git remote add fork https://github.com/<your-user>/KVCacheX.git
 git switch -c gpu-results/$(basename "$run")
 git add "$run" && git commit -m "GPU validation results: $(basename "$run")"
 git push -u fork HEAD
-# open a PR from <your-user>:gpu-results/... into SJ-Hariharan:kvx/v0.5-exact
+# open a PR from <your-user>:gpu-results/... into SJ-Hariharan:main
 ```
 
 Use your normal GitHub login (`gh auth login` or the browser). No tokens are needed by any script, and
@@ -306,7 +304,7 @@ in the PR description. Do not change thresholds or delete tests.
   result; submit it.
 * Stage only the new `results/gpu-validation/<run>/` directory, on a new `gpu-results/...` branch; never push
   to `main`, never force-push, never commit credentials, model files or `target/`.
-* Open a pull request against `kvx/v0.5-exact`, the branch you tested, and paste the status lines and the
+* Open a pull request against `main` and paste the status lines and the
   `benchmark-summary.md` status section into the description.
 
 ## Kaggle (optional, secondary)

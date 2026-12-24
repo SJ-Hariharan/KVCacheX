@@ -49,8 +49,8 @@ has CUDA attention kernels that read the blocks in place.
 kvcachex = { git = "https://github.com/SJ-Hariharan/KVCacheX", rev = "<commit>" }
 ```
 
-It is not on crates.io, and the API still changes between versions, so pin a commit. `main` holds 0.2; this README
-describes the branch it is on ([CHANGELOG.md](CHANGELOG.md)). It needs Rust 1.88; `rust-toolchain.toml` names the
+It is not on crates.io, and the API still changes between versions, so pin a commit. `main` is ahead of the last
+version, 0.2.0 ([CHANGELOG.md](CHANGELOG.md)). It needs Rust 1.88; `rust-toolchain.toml` names the
 version it is tested with.
 
 This example is compiled and run as a doctest (`cargo test --doc -p kvcachex`), so it stays in sync with the API.
@@ -162,7 +162,7 @@ An engine with its own attention kernel borrows the stored rows with `PagedKvCac
   [commit `16aed11`](results/gpu-validation/tesla-t4-20261222T232835Z-16aed112f050/benchmark-summary.md); the last run with benchmarks is for
   [`6064bdb`](results/gpu-validation/tesla-t4-20261220T174401Z-6064bdb305e7/benchmark-summary.md).
 - **One GPU test of batched decode fails in MiniInfer.** With `f32` weights and `f16` K/V, decoding sequences in a batch gives logits up to
-  [4.5e-3](https://github.com/SJ-Hariharan/MiniInfer/blob/eng/v0.7-exact/results/raw/kaggle-t4-2026-12-22/s35/README.md) away from decoding them one by one, and the test
+  [4.5e-3](https://github.com/SJ-Hariharan/MiniInfer/blob/a256466/results/raw/kaggle-t4-2026-12-22/s35/README.md) away from decoding them one by one, and the test
   allows 1e-3. Both are about 1e-2 away from the result with `f32` K/V, so the evidence points to amplified rounding, not to wrong K/V.
 
 The int8 and speed figures are from [MiniInfer's raw results](https://github.com/SJ-Hariharan/MiniInfer/tree/dfe1123/results/raw/m1-exact-2026-12-22/speed).
