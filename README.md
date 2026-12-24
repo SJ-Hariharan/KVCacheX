@@ -6,7 +6,7 @@
 - **Check it:** `cargo test -p kvcachex --test stored_bits` runs random forks, evictions and restores and compares every position with the write it came from.
 - **In use:** [MiniInfer](https://github.com/SJ-Hariharan/MiniInfer) asked 100 questions cold and again after a cache hit on these blocks: 0 of 100 answers changed (Apple M1). With llama.cpp's defaults,
   52 did ([data](https://github.com/SJ-Hariharan/MiniInfer/tree/main/results/raw/llama-cpp-reuse-2026-12-24)).
-- **Bad at:** speed for one long sequence on a CPU (0.69x of a flat buffer at 2048 tokens), several threads, and GPUs other than the Tesla T4, which are untested.
+- **Bad at:** speed for one long sequence on a CPU (0.79x to 0.89x of a flat buffer at 512 tokens, 0.69x at 2048), several threads, and GPUs other than the Tesla T4, which are untested.
 
 An inference engine keeps the attention keys and values of every token it has processed. KVCacheX stores them in fixed-size blocks. Each sequence has a block table, equal
 prompt prefixes point at the same blocks, a block is copied only when a sequence writes to a shared one, and unused blocks move to host memory or are evicted, least recently used first.
@@ -14,7 +14,9 @@ prompt prefixes point at the same blocks, a block is copied only when a sequence
 It is a library for engine authors, not an engine: it has no model code, scheduler or server.
 [MiniInfer](https://github.com/SJ-Hariharan/MiniInfer) is the engine that uses it.
 
-## What it guarantees
+## What it is built to guarantee
+
+The tests below check these properties; they are not proven.
 
 - **Stored bits never change after the write.** K/V is converted to the storage format once, when it is written.
   Sharing, forks, copy-on-write, eviction and restore keep the bits of every block. `tests/stored_bits.rs` gives
@@ -153,7 +155,8 @@ An engine with its own attention kernel borrows the stored rows with `PagedKvCac
 
 - **Blocks are slower to read than one flat buffer on a CPU.** In MiniInfer on an Apple M1 (SmolLM2-360M, f16 K/V,
   medians of 5 paired rounds), decoding from blocks runs at 0.89x of the contiguous cache's speed at 512 tokens
-  (rounds: 0.88-0.91x) and 0.69x at 2048 (0.68-0.81x), and prefill at 0.97x (0.91-1.06x). If you have one sequence and
+  (rounds: 0.88-0.91x) and 0.69x at 2048 (0.68-0.81x), and prefill at 0.97x (0.91-1.06x). A second run at 512 tokens
+  gave 0.79x (0.75-0.89x) and 0.96x. If you have one sequence and
   nothing to share, use a flat buffer.
 - **Int8 costs no speed there** (medians 1.00-1.04x of f16 blocks on two models, rounds 0.90-1.06x) at 0.53x of the
   memory. Perplexity differed from f16 by at most 0.05% on two small models and about 4000 tokens each. Check your
