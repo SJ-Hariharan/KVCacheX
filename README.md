@@ -1,11 +1,15 @@
 # KVCacheX
 
-Paged storage for the K/V cache of LLM inference engines written in Rust. Sequences share prompt prefixes and fork
-with copy-on-write, evicted prefixes can move to host memory and back, and **no stored bit changes on the way**.
+**Storage for the K/V cache of Rust LLM engines that is built to never change a stored bit**, whatever is shared, forked, evicted or restored. Tested, not proven.
 
-An inference engine keeps the attention keys and values of every token it has processed. KVCacheX stores them in
-fixed-size blocks. Each sequence has a block table, equal prompt prefixes point at the same blocks, a block is
-copied only when a sequence writes to a shared one, and unused blocks are evicted least recently used first.
+- **Why it matters:** if a cache converts or moves K/V later, a cached prompt can give another answer than a fresh one. Here K/V is converted once, when it is written.
+- **Check it:** `cargo test -p kvcachex --test stored_bits` runs random forks, evictions and restores and compares every position with the write it came from.
+- **In use:** [MiniInfer](https://github.com/SJ-Hariharan/MiniInfer) asked 100 questions cold and again after a cache hit on these blocks: 0 of 100 answers changed (Apple M1). With llama.cpp's defaults,
+  52 did ([data](https://github.com/SJ-Hariharan/MiniInfer/tree/main/results/raw/llama-cpp-reuse-2026-12-24)).
+- **Bad at:** speed for one long sequence on a CPU (0.69x of a flat buffer at 2048 tokens), several threads, and GPUs other than the Tesla T4, which are untested.
+
+An inference engine keeps the attention keys and values of every token it has processed. KVCacheX stores them in fixed-size blocks. Each sequence has a block table, equal
+prompt prefixes point at the same blocks, a block is copied only when a sequence writes to a shared one, and unused blocks move to host memory or are evicted, least recently used first.
 
 It is a library for engine authors, not an engine: it has no model code, scheduler or server.
 [MiniInfer](https://github.com/SJ-Hariharan/MiniInfer) is the engine that uses it.
