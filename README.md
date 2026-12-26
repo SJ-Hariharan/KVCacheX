@@ -6,7 +6,7 @@
 - **Check it:** `cargo test -p kvcachex --test stored_bits` runs random forks, evictions and restores and compares every position with the write it came from.
 - **In use:** [MiniInfer](https://github.com/SJ-Hariharan/MiniInfer) asked 100 questions cold and again after a cache hit on these blocks: 0 of 100 answers changed (Apple M1). With llama.cpp's defaults,
   52 did ([data](https://github.com/SJ-Hariharan/MiniInfer/tree/main/results/raw/llama-cpp-reuse-2026-12-24)).
-- **Bad at:** speed for one long sequence on a CPU (0.79x to 0.89x of a flat buffer at 512 tokens, 0.69x at 2048), several threads, and GPUs other than the Tesla T4, which are untested.
+- **Bad at:** speed for one long sequence on a CPU (decoding at [0.941x](https://github.com/SJ-Hariharan/MiniInfer/blob/29d38ab2309eb762fad7dfe32bf0b9abd64921ae/results/raw/m1-clean-base-2026-12-26/README.md) of a flat buffer after 512 tokens, 0.872x after 2048), several threads, and GPUs other than the Tesla T4, which are untested.
 
 An inference engine keeps the attention keys and values of every token it has processed. KVCacheX stores them in fixed-size blocks. Each sequence has a block table, equal
 prompt prefixes point at the same blocks, a block is copied only when a sequence writes to a shared one, and unused blocks move to host memory or are evicted, least recently used first.
@@ -153,14 +153,14 @@ An engine with its own attention kernel borrows the stored rows with `PagedKvCac
 
 ## Costs and limits
 
-- **Blocks are slower to read than one flat buffer on a CPU.** In MiniInfer on an Apple M1 (SmolLM2-360M, f16 K/V,
-  medians of 5 paired rounds), decoding from blocks runs at 0.89x of the contiguous cache's speed at 512 tokens
-  (rounds: 0.88-0.91x) and 0.69x at 2048 (0.68-0.81x), and prefill at 0.97x (0.91-1.06x). A second run at 512 tokens
-  gave 0.79x (0.75-0.89x) and 0.96x. If you have one sequence and
-  nothing to share, use a flat buffer.
-- **Int8 costs no speed there** (medians 1.00-1.04x of f16 blocks on two models, rounds 0.90-1.06x) at 0.53x of the
-  memory. Perplexity differed from f16 by at most 0.05% on two small models and about 4000 tokens each. Check your
-  own model: a scale per head vector suits outlier channels badly.
+- **Blocks are slower to read than one flat buffer on a CPU.** In MiniInfer on an idle Apple M1 (SmolLM2-360M, f16 K/V, 200 written
+  tokens), decoding from blocks runs at 0.941x of the contiguous cache's speed after 512 tokens (12 paired rounds, 0.938-0.964x) and at
+  0.872x after 2048 (10 rounds, 0.865-0.896x). Prefill runs at 0.939x (0.896-0.982x) and 0.952x (0.918-1.018x), and depends on which of the two ran
+  first ([data](https://github.com/SJ-Hariharan/MiniInfer/blob/29d38ab2309eb762fad7dfe32bf0b9abd64921ae/results/raw/m1-clean-base-2026-12-26/README.md)). If you have one sequence and nothing to share, use a flat buffer.
+  Earlier versions of this page said 0.79x-0.89x and 0.69x for decoding. That came from a benchmark program that is slower than MiniInfer itself.
+- **Int8 cost no speed there** (medians 1.00-1.04x of f16 blocks on two models, rounds 0.90-1.06x) at 0.53x of the
+  memory. The speeds are from that same older program, for both formats, and have not been measured again. Perplexity differed from f16 by at most
+  0.05% on two small models and about 4000 tokens each. Check your own model: a scale per head vector suits outlier channels badly.
 - One thread at a time. `SharedCacheManager` is a mutex around the metadata only, and hands you the copy-on-write copies while it is
   locked; a cache with its K/V needs your own lock.
 - Only full prefix blocks that no sequence uses move to host memory, synchronously. A live sequence cannot be swapped
@@ -172,7 +172,7 @@ An engine with its own attention kernel borrows the stored rows with `PagedKvCac
   [4.5e-3](https://github.com/SJ-Hariharan/MiniInfer/blob/a256466/results/raw/kaggle-t4-2026-12-22/s35/README.md) away from decoding them one by one, and the test
   allows 1e-3. Both are about 1e-2 away from the result with `f32` K/V, so the evidence points to amplified rounding, not to wrong K/V.
 
-The int8 and speed figures are from [MiniInfer's raw results](https://github.com/SJ-Hariharan/MiniInfer/tree/dfe1123/results/raw/m1-exact-2026-12-22/speed).
+The int8 figures are from [MiniInfer's raw results](https://github.com/SJ-Hariharan/MiniInfer/tree/dfe1123/results/raw/m1-exact-2026-12-22/speed).
 
 ## Test it
 
