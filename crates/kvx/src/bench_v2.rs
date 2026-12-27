@@ -12,8 +12,9 @@ use std::time::Instant;
 
 use kvcachex::geometry::ModelGeometry;
 use kvcachex::{
-    dense_reference_with_options, AttendScratch, AttentionOptions, AttentionParams, BlockOrder, CacheConfig,
-    ConcurrentPagedKvCache, DType, PagedKvCache, SharedCacheManager, StorageFormat,
+    dense_reference_with_options, AttendPool, AttendScratch, AttentionOptions, AttentionParams, BlockOrder,
+    CacheConfig, ConcurrentPagedKvCache, DType, PagedKvCache, ShardedCacheManager, SharedCacheManager,
+    StorageFormat,
 };
 
 fn pseudo(seed: u64, n: usize) -> Vec<f32> {
@@ -29,12 +30,18 @@ fn pseudo(seed: u64, n: usize) -> Vec<f32> {
 }
 
 pub fn run_all() -> Result<(), String> {
-    println!("# KVCacheX v2 Benchmark Suite\n");
+    let mode = if cfg!(feature = "simd") {
+        "SIMD (NEON/fcvtl or AVX2)"
+    } else {
+        "safe-rust (forbid unsafe)"
+    };
+    println!("# KVCacheX v2.1 Benchmark Suite [{mode}]\n");
     if cfg!(debug_assertions) {
         eprintln!("warning: debug build; run with `--release` for meaningful numbers");
     }
     bench_attention()?;
     bench_concurrency()?;
+    bench_sharded_metadata()?;
     bench_three_tier()?;
     bench_quantization_accuracy()?;
     Ok(())
@@ -43,9 +50,11 @@ pub fn run_all() -> Result<(), String> {
 fn bench_attention() -> Result<(), String> {
     println!("## 1. CPU Paged Attention (GQA 32q/8kv, head_dim=128, bs=16, 1-token decode)\n");
     println!(
-        "| format | ctx | scalar us | fast Nhd us | fast Hnd us | parallel(4t) us | Nhd speedup | Hnd speedup | par speedup |"
+        "| format | ctx | scalar us | fast Nhd us | fast Hnd us | par(4t) us | pool(4t) us | Hnd speedup | par speedup | pool speedup |"
     );
-    println!("|---|---:|---:|---:|---:|---:|---:|---:|---:|");
+    println!("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
+
+    let pool = AttendPool::new(4);
 
     let geom = ModelGeometry {
         name: "bench-gqa".into(),
@@ -146,11 +155,25 @@ fn bench_attention() -> Result<(), String> {
             }
             let par_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
 
+            // `attend_with_pool` HND (4 persistent workers, zero thread spawn).
+            for _ in 0..warmup {
+                c_hnd
+                    .attend_with_pool(a_hnd.seq, 0, ctx - 1, &q, &mut out, &opts, &pool)
+                    .map_err(|e| e.to_string())?;
+            }
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                c_hnd
+                    .attend_with_pool(a_hnd.seq, 0, ctx - 1, &q, &mut out, &opts, &pool)
+                    .map_err(|e| e.to_string())?;
+            }
+            let pool_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
             println!(
-                "| {f:<8} | {ctx:>4} | {scalar_us:>9.1} | {fast_nhd_us:>11.1} | {fast_hnd_us:>11.1} | {par_us:>15.1} | {:>10.2}x | {:>10.2}x | {:>10.2}x |",
-                scalar_us / fast_nhd_us,
+                "| {f:<8} | {ctx:>4} | {scalar_us:>9.1} | {fast_nhd_us:>11.1} | {fast_hnd_us:>11.1} | {par_us:>10.1} | {pool_us:>11.1} | {:>10.2}x | {:>10.2}x | {:>11.2}x |",
                 scalar_us / fast_hnd_us,
-                scalar_us / par_us
+                scalar_us / par_us,
+                scalar_us / pool_us
             );
         }
     }
@@ -253,6 +276,74 @@ fn bench_concurrency() -> Result<(), String> {
         println!(
             "| {threads:>7} | {mutex_ops:>32.0} | {conc_ops:>47.0} | {:>6.2}x |",
             conc_ops / mutex_ops
+        );
+    }
+    println!();
+    Ok(())
+}
+
+fn bench_sharded_metadata() -> Result<(), String> {
+    println!("## 2b. Metadata Multi-Thread Scaling (SharedCacheManager vs ShardedCacheManager, 8 shards)\n");
+    println!(
+        "| threads | SharedCacheManager (Mutex) ops/s | ShardedCacheManager (8 shards) ops/s | speedup |"
+    );
+    println!("|---:|---:|---:|---:|");
+
+    let cfg = CacheConfig {
+        block_size: 16,
+        num_blocks: 1 << 16,
+        enable_prefix_caching: true,
+    };
+    let cycles = 2000usize;
+    for &threads in &[1usize, 2, 4, 8] {
+        let shared = SharedCacheManager::new(cfg);
+        let t0 = Instant::now();
+        std::thread::scope(|s| {
+            for k in 0..threads {
+                let shared = shared.clone();
+                s.spawn(move || {
+                    let base = (k as u32 + 1) << 24;
+                    for c in 0..cycles as u32 {
+                        let p: Vec<u32> = (0..128).map(|i| base + (c % 64) * 128 + i).collect();
+                        let mut m = shared.lock();
+                        let a = m.create_sequence(k as u64, &p).unwrap();
+                        m.mark_computed(a.seq, 128).unwrap();
+                        for j in 0..8 {
+                            m.append_tokens(a.seq, &[j]).unwrap();
+                        }
+                        m.release(a.seq).unwrap();
+                    }
+                });
+            }
+        });
+        let shared_ops = (threads * cycles * 11) as f64 / t0.elapsed().as_secs_f64();
+
+        let sharded = ShardedCacheManager::new(cfg, 8);
+        let t0 = Instant::now();
+        std::thread::scope(|s| {
+            for k in 0..threads {
+                let sharded = sharded.clone();
+                s.spawn(move || {
+                    let base = (k as u32 + 1) << 24;
+                    let shard = sharded.shard_for(k as u64);
+                    for c in 0..cycles as u32 {
+                        let p: Vec<u32> = (0..128).map(|i| base + (c % 64) * 128 + i).collect();
+                        let mut m = sharded.lock_shard(shard);
+                        let a = m.create_sequence(k as u64, &p).unwrap();
+                        m.mark_computed(a.seq, 128).unwrap();
+                        for j in 0..8 {
+                            m.append_tokens(a.seq, &[j]).unwrap();
+                        }
+                        m.release(a.seq).unwrap();
+                    }
+                });
+            }
+        });
+        let sharded_ops = (threads * cycles * 11) as f64 / t0.elapsed().as_secs_f64();
+
+        println!(
+            "| {threads:>7} | {shared_ops:>32.0} | {sharded_ops:>36.0} | {:>6.2}x |",
+            sharded_ops / shared_ops
         );
     }
     println!();

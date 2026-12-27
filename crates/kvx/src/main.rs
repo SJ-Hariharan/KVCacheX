@@ -1,5 +1,7 @@
 //! `kvx`: KVCacheX command-line tool.
 
+#![forbid(unsafe_code)]
+
 mod bench;
 mod bench_v2;
 #[cfg(feature = "cuda")]

@@ -26,6 +26,8 @@
 //! m.check_invariants().unwrap();
 //! ```
 
+#![cfg_attr(not(feature = "simd"), forbid(unsafe_code))]
+#![cfg_attr(feature = "simd", deny(unsafe_code))]
 #![warn(missing_docs)]
 
 // Compile and run the README's Rust examples as doctests (never part of a normal build).
@@ -47,13 +49,17 @@ pub mod plan;
 mod pool;
 pub mod sha256;
 mod shared;
+#[cfg(feature = "simd")]
+#[allow(unsafe_code)]
+mod simd;
 pub mod speculative;
 mod stats;
 pub mod storage;
 pub mod swap;
 
 pub use attention::{
-    dense_reference_with_options, AttendScratch, AttentionOptions, AttentionParams, AttentionStats,
+    dense_reference_with_options, AttendPool, AttendScratch, AttentionOptions, AttentionParams,
+    AttentionStats,
 };
 pub use concurrent::ConcurrentPagedKvCache;
 /// The exact `cudarc` (=0.19.10) the CUDA backend is built on, for callers that need its device
@@ -67,7 +73,7 @@ pub use manager::{Admission, BlockCopy, CacheConfig, CacheManager, PinId, SeqId}
 pub use plan::PagedBatchPlan;
 pub use pool::{BlockId, BlockPool, EvictionPolicy, DEFAULT_PRIORITY};
 pub use sha256::Sha256;
-pub use shared::SharedCacheManager;
+pub use shared::{ShardedAdmission, ShardedCacheManager, ShardedSeqId, SharedCacheManager};
 pub use speculative::SpeculativeOutcome;
 pub use stats::{CacheStats, Counters};
 #[cfg(feature = "cuda-api")]

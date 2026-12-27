@@ -14,9 +14,13 @@
 //! [`SlotsRef`] slices with zero decoding buffers, apply `int8`/`int4` scales once per head
 //! vector, and use 4-way unrolled accumulators that LLVM auto-vectorizes to NEON/AVX2 FMAs.
 
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+
 use crate::error::CacheError;
 use crate::geometry::ModelGeometry;
 use crate::manager::SeqId;
+use crate::pool::BlockId;
 use crate::storage::{format, BlockOrder, CpuKvStorage, KvStorage, PagedKvCache, SlotsRef, StorageError};
 
 /// Shape and options of one attention call (backwards-compatible with v0.x).
@@ -116,6 +120,7 @@ pub struct AttendScratch {
     m: Vec<f32>,
     l: Vec<f32>,
     scores: Vec<f32>,
+    scores_4: Vec<[f32; 4]>,
     k_tile: Vec<f32>,
     v_tile: Vec<f32>,
 }
@@ -142,6 +147,35 @@ fn softcap(score: f32, cap: Option<f32>) -> f32 {
         Some(c) => c * (score / c).tanh(),
         None => score,
     }
+}
+
+/// Branchless, auto-vectorizable `exp(x)` for softmax domain `x <= 0.0`.
+/// Max absolute error over `[-100, 0]` is `< 3e-7` (degree-6 polynomial after Cody-Waite
+/// `ln(2)` range reduction).
+#[inline(always)]
+fn fast_exp(x: f32) -> f32 {
+    const LOG2_E: f32 = std::f32::consts::LOG2_E;
+    const LN2_HI: f32 = 0.693_145_75;
+    const LN2_LO: f32 = 1.428_606_8e-6;
+    const MIN_X: f32 = -87.336_54;
+    if x <= MIN_X {
+        return 0.0;
+    }
+    let kf = (x * LOG2_E).round();
+    let r = (x - kf * LN2_HI) - kf * LN2_LO;
+    // Horner evaluation of exp(r) ≈ 1 + r + r^2/2 + r^3/6 + r^4/24 + r^5/120 + r^6/720.
+    let p = 1.0
+        + r * (1.0
+            + r * (0.5
+                + r * (0.166_666_67 + r * (0.041_666_668 + r * (0.008_333_334 + r * 0.001_388_888_9)))));
+    let pow2k = f32::from_bits(((kf as i32 + 127) as u32) << 23);
+    p * pow2k
+}
+
+/// 4-wide branchless `fast_exp` matching 4-head GQA softmax updates (compiles to pure SIMD).
+#[inline(always)]
+fn fast_exp4(x: [f32; 4]) -> [f32; 4] {
+    [fast_exp(x[0]), fast_exp(x[1]), fast_exp(x[2]), fast_exp(x[3])]
 }
 
 #[inline]
@@ -194,54 +228,53 @@ fn axpy_f32_8(acc: &mut [f32], v: &[f32], w: f32) {
 }
 
 /// Fused 4-query-head GQA dot product: loads each `k` element once into registers.
+/// Uses `as_chunks::<4>()` with zero bounds checks in safe builds, or explicit NEON/AVX2
+/// intrinsics with `--features simd`.
 #[inline]
 fn dot4_f32(q0: &[f32], q1: &[f32], q2: &[f32], q3: &[f32], k: &[f32]) -> [f32; 4] {
-    let (mut a0, mut a1, mut a2, mut a3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
-    let (mut b0, mut b1, mut b2, mut b3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
-    let (mut c0, mut c1, mut c2, mut c3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
-    let (mut d0, mut d1, mut d2, mut d3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
-    let n = k.len();
-    let chunks = n / 4;
-    for idx in 0..chunks {
-        let o = idx * 4;
-        let k0 = k[o];
-        let k1 = k[o + 1];
-        let k2 = k[o + 2];
-        let k3 = k[o + 3];
-        a0 += q0[o] * k0;
-        a1 += q0[o + 1] * k1;
-        a2 += q0[o + 2] * k2;
-        a3 += q0[o + 3] * k3;
-        b0 += q1[o] * k0;
-        b1 += q1[o + 1] * k1;
-        b2 += q1[o + 2] * k2;
-        b3 += q1[o + 3] * k3;
-        c0 += q2[o] * k0;
-        c1 += q2[o + 1] * k1;
-        c2 += q2[o + 2] * k2;
-        c3 += q2[o + 3] * k3;
-        d0 += q3[o] * k0;
-        d1 += q3[o + 1] * k1;
-        d2 += q3[o + 2] * k2;
-        d3 += q3[o + 3] * k3;
+    #[cfg(feature = "simd")]
+    {
+        crate::simd::dot4_f32(q0, q1, q2, q3, k)
     }
-    let mut r = [
-        (a0 + a1) + (a2 + a3),
-        (b0 + b1) + (b2 + b3),
-        (c0 + c1) + (c2 + c3),
-        (d0 + d1) + (d2 + d3),
-    ];
-    for o in (chunks * 4)..n {
-        let kv = k[o];
-        r[0] += q0[o] * kv;
-        r[1] += q1[o] * kv;
-        r[2] += q2[o] * kv;
-        r[3] += q3[o] * kv;
+    #[cfg(not(feature = "simd"))]
+    {
+        let (q0c, q0r) = q0.as_chunks::<4>();
+        let (q1c, q1r) = q1.as_chunks::<4>();
+        let (q2c, q2r) = q2.as_chunks::<4>();
+        let (q3c, q3r) = q3.as_chunks::<4>();
+        let (kc, kr) = k.as_chunks::<4>();
+        let mut a = [0.0f32; 4];
+        let mut b = [0.0f32; 4];
+        let mut c = [0.0f32; 4];
+        let mut d = [0.0f32; 4];
+        for ((((x0, x1), x2), x3), kv) in q0c.iter().zip(q1c).zip(q2c).zip(q3c).zip(kc) {
+            for j in 0..4 {
+                let kj = kv[j];
+                a[j] += x0[j] * kj;
+                b[j] += x1[j] * kj;
+                c[j] += x2[j] * kj;
+                d[j] += x3[j] * kj;
+            }
+        }
+        let mut r = [
+            (a[0] + a[1]) + (a[2] + a[3]),
+            (b[0] + b[1]) + (b[2] + b[3]),
+            (c[0] + c[1]) + (c[2] + c[3]),
+            (d[0] + d[1]) + (d[2] + d[3]),
+        ];
+        for ((((x0, x1), x2), x3), &kj) in q0r.iter().zip(q1r).zip(q2r).zip(q3r).zip(kr) {
+            r[0] += x0 * kj;
+            r[1] += x1 * kj;
+            r[2] += x2 * kj;
+            r[3] += x3 * kj;
+        }
+        r
     }
-    r
 }
 
 /// Fused 4-query-head GQA axpy: loads each `v` element once into registers.
+/// Uses `as_chunks::<4>()` with zero bounds checks in safe builds, or explicit NEON/AVX2
+/// intrinsics with `--features simd`.
 #[inline]
 #[allow(clippy::too_many_arguments)]
 fn axpy4_f32(
@@ -255,13 +288,44 @@ fn axpy4_f32(
     w2: f32,
     w3: f32,
 ) {
-    let n = v.len();
-    for i in 0..n {
-        let x = v[i];
-        o0[i] += w0 * x;
-        o1[i] += w1 * x;
-        o2[i] += w2 * x;
-        o3[i] += w3 * x;
+    #[cfg(feature = "simd")]
+    {
+        crate::simd::axpy4_f32(o0, o1, o2, o3, v, w0, w1, w2, w3);
+    }
+    #[cfg(not(feature = "simd"))]
+    {
+        let (o0c, o0r) = o0.as_chunks_mut::<4>();
+        let (o1c, o1r) = o1.as_chunks_mut::<4>();
+        let (o2c, o2r) = o2.as_chunks_mut::<4>();
+        let (o3c, o3r) = o3.as_chunks_mut::<4>();
+        let (vc, vr) = v.as_chunks::<4>();
+        for ((((y0, y1), y2), y3), vv) in o0c
+            .iter_mut()
+            .zip(o1c.iter_mut())
+            .zip(o2c.iter_mut())
+            .zip(o3c.iter_mut())
+            .zip(vc)
+        {
+            for j in 0..4 {
+                let x = vv[j];
+                y0[j] += w0 * x;
+                y1[j] += w1 * x;
+                y2[j] += w2 * x;
+                y3[j] += w3 * x;
+            }
+        }
+        for ((((y0, y1), y2), y3), &x) in o0r
+            .iter_mut()
+            .zip(o1r.iter_mut())
+            .zip(o2r.iter_mut())
+            .zip(o3r.iter_mut())
+            .zip(vr)
+        {
+            *y0 += w0 * x;
+            *y1 += w1 * x;
+            *y2 += w2 * x;
+            *y3 += w3 * x;
+        }
     }
 }
 
@@ -344,7 +408,148 @@ fn decode_head_tile(
 }
 
 /// Core fast attention inner loop over contiguous `k_slice` and `v_slice` (`run * hd` floats each)
-/// using 4-head GQA register tiling when `group >= 4`.
+/// using 4-head GQA register tiling when `group >= 4`, with `logit_softcap` hoisted via const generic.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn attend_f32_tile_impl<const HAS_CAP: bool>(
+    k_slice: &[f32],
+    v_slice: &[f32],
+    run_lo: usize,
+    run_hi: usize,
+    start: usize,
+    n: usize,
+    h0: usize,
+    group: usize,
+    nh: usize,
+    hd: usize,
+    scale: f32,
+    cap: f32,
+    p: &AttentionParams,
+    sink_tokens: usize,
+    q: &[f32],
+    out: &mut [f32],
+    m: &mut [f32],
+    l: &mut [f32],
+    scores: &mut [f32],
+    scores_4: &mut [[f32; 4]],
+) {
+    let cap_opt = if HAS_CAP { Some(cap) } else { None };
+    let bs_cap = scores.len().min(scores_4.len());
+    for i in 0..n {
+        let qpos = start + i;
+        let intervals = query_intervals(qpos, p, sink_tokens);
+        for (iv_lo, iv_hi) in intervals {
+            let lo = iv_lo.max(run_lo);
+            let hi = iv_hi.min(run_hi);
+            if lo >= hi {
+                continue;
+            }
+            let count = hi - lo;
+            let t_off = lo - run_lo;
+            let mut h_off = 0usize;
+
+            // Fast 4-head GQA fused register-tiled path (zero stack zero-init!).
+            while h_off + 4 <= group && count <= bs_cap {
+                let st0 = i * nh + h0 + h_off;
+                let st1 = st0 + 1;
+                let st2 = st0 + 2;
+                let st3 = st0 + 3;
+                let q0 = &q[st0 * hd..(st0 + 1) * hd];
+                let q1 = &q[st1 * hd..(st1 + 1) * hd];
+                let q2 = &q[st2 * hd..(st2 + 1) * hd];
+                let q3 = &q[st3 * hd..(st3 + 1) * hd];
+
+                let mut rmax = [f32::NEG_INFINITY; 4];
+                for (t, sslot) in scores_4.iter_mut().enumerate().take(count) {
+                    let ko = (t_off + t) * hd;
+                    let ds = dot4_f32(q0, q1, q2, q3, &k_slice[ko..ko + hd]);
+                    let (s0, s1, s2, s3) = if HAS_CAP {
+                        let inv = 1.0 / cap;
+                        (
+                            cap * (ds[0] * scale * inv).tanh(),
+                            cap * (ds[1] * scale * inv).tanh(),
+                            cap * (ds[2] * scale * inv).tanh(),
+                            cap * (ds[3] * scale * inv).tanh(),
+                        )
+                    } else {
+                        (ds[0] * scale, ds[1] * scale, ds[2] * scale, ds[3] * scale)
+                    };
+                    *sslot = [s0, s1, s2, s3];
+                    rmax[0] = rmax[0].max(s0);
+                    rmax[1] = rmax[1].max(s1);
+                    rmax[2] = rmax[2].max(s2);
+                    rmax[3] = rmax[3].max(s3);
+                }
+                let base = st0 * hd;
+                let (a0, rest) = out[base..base + 4 * hd].split_at_mut(hd);
+                let (a1, rest) = rest.split_at_mut(hd);
+                let (a2, a3) = rest.split_at_mut(hd);
+                let mut nm = [0.0f32; 4];
+                for (g_i, acc) in [(0usize, &mut *a0), (1, &mut *a1), (2, &mut *a2), (3, &mut *a3)] {
+                    let st = st0 + g_i;
+                    let new_m = m[st].max(rmax[g_i]);
+                    nm[g_i] = new_m;
+                    if m[st] != f32::NEG_INFINITY && new_m != m[st] {
+                        let c = fast_exp(m[st] - new_m);
+                        l[st] *= c;
+                        acc.iter_mut().for_each(|a| *a *= c);
+                    }
+                    m[st] = new_m;
+                }
+                let (mut l0, mut l1, mut l2, mut l3) = (l[st0], l[st1], l[st2], l[st3]);
+                for (t, sb) in scores_4.iter().enumerate().take(count) {
+                    let e = fast_exp4([sb[0] - nm[0], sb[1] - nm[1], sb[2] - nm[2], sb[3] - nm[3]]);
+                    l0 += e[0];
+                    l1 += e[1];
+                    l2 += e[2];
+                    l3 += e[3];
+                    let vo = (t_off + t) * hd;
+                    axpy4_f32(a0, a1, a2, a3, &v_slice[vo..vo + hd], e[0], e[1], e[2], e[3]);
+                }
+                l[st0] = l0;
+                l[st1] = l1;
+                l[st2] = l2;
+                l[st3] = l3;
+                h_off += 4;
+            }
+
+            // Remainder heads (1..3 or when count > bs_cap): 8-way unrolled FMA.
+            while h_off < group {
+                let st = i * nh + h0 + h_off;
+                let qv = &q[st * hd..(st + 1) * hd];
+                let mut run_max = f32::NEG_INFINITY;
+                for (t, sc) in scores.iter_mut().enumerate().take(count) {
+                    let ko = (t_off + t) * hd;
+                    let s = if HAS_CAP {
+                        softcap(dot_f32_8(qv, &k_slice[ko..ko + hd]) * scale, cap_opt)
+                    } else {
+                        dot_f32_8(qv, &k_slice[ko..ko + hd]) * scale
+                    };
+                    *sc = s;
+                    run_max = run_max.max(s);
+                }
+                let new_m = m[st].max(run_max);
+                let acc = &mut out[st * hd..(st + 1) * hd];
+                if m[st] != f32::NEG_INFINITY && new_m != m[st] {
+                    let c = fast_exp(m[st] - new_m);
+                    l[st] *= c;
+                    acc.iter_mut().for_each(|a| *a *= c);
+                }
+                m[st] = new_m;
+                let mut lsum = l[st];
+                for (t, &sc) in scores.iter().enumerate().take(count) {
+                    let e = fast_exp(sc - new_m);
+                    lsum += e;
+                    let vo = (t_off + t) * hd;
+                    axpy_f32_8(acc, &v_slice[vo..vo + hd], e);
+                }
+                l[st] = lsum;
+                h_off += 1;
+            }
+        }
+    }
+}
+
 #[inline]
 #[allow(clippy::too_many_arguments)]
 fn attend_f32_tile(
@@ -367,8 +572,84 @@ fn attend_f32_tile(
     m: &mut [f32],
     l: &mut [f32],
     scores: &mut [f32],
+    scores_4: &mut [[f32; 4]],
 ) {
-    let bs_cap = scores.len();
+    match cap {
+        Some(c) => attend_f32_tile_impl::<true>(
+            k_slice,
+            v_slice,
+            run_lo,
+            run_hi,
+            start,
+            n,
+            h0,
+            group,
+            nh,
+            hd,
+            scale,
+            c,
+            p,
+            sink_tokens,
+            q,
+            out,
+            m,
+            l,
+            scores,
+            scores_4,
+        ),
+        None => attend_f32_tile_impl::<false>(
+            k_slice,
+            v_slice,
+            run_lo,
+            run_hi,
+            start,
+            n,
+            h0,
+            group,
+            nh,
+            hd,
+            scale,
+            1.0,
+            p,
+            sink_tokens,
+            q,
+            out,
+            m,
+            l,
+            scores,
+            scores_4,
+        ),
+    }
+}
+
+/// Direct zero-tile fused 4-head GQA attention for quantized/half HND blocks (`--features simd`).
+#[cfg(feature = "simd")]
+#[allow(clippy::too_many_arguments)]
+fn attend_fused_hnd_tile<F, G>(
+    run_lo: usize,
+    run_hi: usize,
+    start: usize,
+    n: usize,
+    h0: usize,
+    group: usize,
+    nh: usize,
+    hd: usize,
+    scale: f32,
+    cap: Option<f32>,
+    p: &AttentionParams,
+    sink_tokens: usize,
+    q: &[f32],
+    out: &mut [f32],
+    m: &mut [f32],
+    l: &mut [f32],
+    scores_4: &mut [[f32; 4]],
+    dot4_fn: F,
+    axpy4_fn: G,
+) where
+    F: Fn(&[f32], &[f32], &[f32], &[f32], usize) -> [f32; 4],
+    G: Fn(&mut [f32], &mut [f32], &mut [f32], &mut [f32], usize, f32, f32, f32, f32),
+{
+    let bs_cap = scores_4.len();
     for i in 0..n {
         let qpos = start + i;
         let intervals = query_intervals(qpos, p, sink_tokens);
@@ -379,11 +660,12 @@ fn attend_f32_tile(
                 continue;
             }
             let count = hi - lo;
+            if count > bs_cap {
+                continue;
+            }
             let t_off = lo - run_lo;
             let mut h_off = 0usize;
-
-            // Fast 4-head GQA fused register-tiled path!
-            while h_off + 4 <= group && count <= bs_cap {
+            while h_off + 4 <= group {
                 let st0 = i * nh + h0 + h_off;
                 let st1 = st0 + 1;
                 let st2 = st0 + 2;
@@ -392,83 +674,54 @@ fn attend_f32_tile(
                 let q1 = &q[st1 * hd..(st1 + 1) * hd];
                 let q2 = &q[st2 * hd..(st2 + 1) * hd];
                 let q3 = &q[st3 * hd..(st3 + 1) * hd];
-
-                let mut sbuf = [[0.0f32; 4]; 64];
-                if count <= 64 {
-                    let mut rmax = [f32::NEG_INFINITY; 4];
-                    for (t, sslot) in sbuf.iter_mut().enumerate().take(count) {
-                        let ko = (t_off + t) * hd;
-                        let ds = dot4_f32(q0, q1, q2, q3, &k_slice[ko..ko + hd]);
-                        let s0 = softcap(ds[0] * scale, cap);
-                        let s1 = softcap(ds[1] * scale, cap);
-                        let s2 = softcap(ds[2] * scale, cap);
-                        let s3 = softcap(ds[3] * scale, cap);
-                        *sslot = [s0, s1, s2, s3];
-                        rmax[0] = rmax[0].max(s0);
-                        rmax[1] = rmax[1].max(s1);
-                        rmax[2] = rmax[2].max(s2);
-                        rmax[3] = rmax[3].max(s3);
+                let mut rmax = [f32::NEG_INFINITY; 4];
+                for (t, sslot) in scores_4.iter_mut().enumerate().take(count) {
+                    let ds = dot4_fn(q0, q1, q2, q3, t_off + t);
+                    let (s0, s1, s2, s3) = match cap {
+                        Some(c) => (
+                            c * (ds[0] * scale / c).tanh(),
+                            c * (ds[1] * scale / c).tanh(),
+                            c * (ds[2] * scale / c).tanh(),
+                            c * (ds[3] * scale / c).tanh(),
+                        ),
+                        None => (ds[0] * scale, ds[1] * scale, ds[2] * scale, ds[3] * scale),
+                    };
+                    *sslot = [s0, s1, s2, s3];
+                    rmax[0] = rmax[0].max(s0);
+                    rmax[1] = rmax[1].max(s1);
+                    rmax[2] = rmax[2].max(s2);
+                    rmax[3] = rmax[3].max(s3);
+                }
+                let base = st0 * hd;
+                let (a0, rest) = out[base..base + 4 * hd].split_at_mut(hd);
+                let (a1, rest) = rest.split_at_mut(hd);
+                let (a2, a3) = rest.split_at_mut(hd);
+                let mut nm = [0.0f32; 4];
+                for (g_i, acc) in [(0usize, &mut *a0), (1, &mut *a1), (2, &mut *a2), (3, &mut *a3)] {
+                    let st = st0 + g_i;
+                    let new_m = m[st].max(rmax[g_i]);
+                    nm[g_i] = new_m;
+                    if m[st] != f32::NEG_INFINITY && new_m != m[st] {
+                        let c = fast_exp(m[st] - new_m);
+                        l[st] *= c;
+                        acc.iter_mut().for_each(|a| *a *= c);
                     }
-                    let base = st0 * hd;
-                    let (a0, rest) = out[base..base + 4 * hd].split_at_mut(hd);
-                    let (a1, rest) = rest.split_at_mut(hd);
-                    let (a2, a3) = rest.split_at_mut(hd);
-                    let mut nm = [0.0f32; 4];
-                    for (g_i, acc) in [(0usize, &mut *a0), (1, &mut *a1), (2, &mut *a2), (3, &mut *a3)] {
-                        let st = st0 + g_i;
-                        let new_m = m[st].max(rmax[g_i]);
-                        nm[g_i] = new_m;
-                        if m[st] != f32::NEG_INFINITY && new_m != m[st] {
-                            let c = (m[st] - new_m).exp();
-                            l[st] *= c;
-                            acc.iter_mut().for_each(|a| *a *= c);
-                        }
-                        m[st] = new_m;
-                    }
-                    for (t, sb) in sbuf.iter().enumerate().take(count) {
-                        let e0 = (sb[0] - nm[0]).exp();
-                        let e1 = (sb[1] - nm[1]).exp();
-                        let e2 = (sb[2] - nm[2]).exp();
-                        let e3 = (sb[3] - nm[3]).exp();
-                        l[st0] += e0;
-                        l[st1] += e1;
-                        l[st2] += e2;
-                        l[st3] += e3;
-                        let vo = (t_off + t) * hd;
-                        axpy4_f32(a0, a1, a2, a3, &v_slice[vo..vo + hd], e0, e1, e2, e3);
-                    }
-                    h_off += 4;
-                } else {
-                    break;
+                    m[st] = new_m;
                 }
-            }
-
-            // Remainder heads (1..3 or when count > 64): 8-way unrolled FMA.
-            while h_off < group {
-                let st = i * nh + h0 + h_off;
-                let qv = &q[st * hd..(st + 1) * hd];
-                let mut run_max = f32::NEG_INFINITY;
-                for (t, sc) in scores.iter_mut().enumerate().take(count) {
-                    let ko = (t_off + t) * hd;
-                    let s = softcap(dot_f32_8(qv, &k_slice[ko..ko + hd]) * scale, cap);
-                    *sc = s;
-                    run_max = run_max.max(s);
+                let (mut l0, mut l1, mut l2, mut l3) = (l[st0], l[st1], l[st2], l[st3]);
+                for (t, sb) in scores_4.iter().enumerate().take(count) {
+                    let e = fast_exp4([sb[0] - nm[0], sb[1] - nm[1], sb[2] - nm[2], sb[3] - nm[3]]);
+                    l0 += e[0];
+                    l1 += e[1];
+                    l2 += e[2];
+                    l3 += e[3];
+                    axpy4_fn(a0, a1, a2, a3, t_off + t, e[0], e[1], e[2], e[3]);
                 }
-                let new_m = m[st].max(run_max);
-                let acc = &mut out[st * hd..(st + 1) * hd];
-                if m[st] != f32::NEG_INFINITY && new_m != m[st] {
-                    let c = (m[st] - new_m).exp();
-                    l[st] *= c;
-                    acc.iter_mut().for_each(|a| *a *= c);
-                }
-                m[st] = new_m;
-                for (t, &sc) in scores.iter().enumerate().take(count) {
-                    let e = (sc - new_m).exp();
-                    l[st] += e;
-                    let vo = (t_off + t) * hd;
-                    axpy_f32_8(acc, &v_slice[vo..vo + hd], e);
-                }
-                h_off += 1;
+                l[st0] = l0;
+                l[st1] = l1;
+                l[st2] = l2;
+                l[st3] = l3;
+                h_off += 4;
             }
         }
     }
@@ -938,6 +1191,7 @@ pub(crate) fn attend_fast_slice(
     m: &mut [f32],
     l: &mut [f32],
     scores: &mut [f32],
+    scores_4: &mut [[f32; 4]],
     k_tile: &mut [f32],
     v_tile: &mut [f32],
     opts: &AttentionOptions,
@@ -998,10 +1252,9 @@ pub(crate) fn attend_fast_slice(
             stats.block_reads += 1;
             stats.positions_read += run;
 
-            // Zero-copy F32 HND direct path; otherwise decode one L1 tile per KV head and
-            // run the 4-head GQA register-tiled FMA loop!
-            if let (SlotsRef::F32(kf), SlotsRef::F32(vf)) = (k_ref, v_ref) {
-                if stride == 1 && head_off == 0 {
+            // Zero-copy direct HND paths!
+            if stride == 1 && head_off == 0 {
+                if let (SlotsRef::F32(kf), SlotsRef::F32(vf)) = (k_ref, v_ref) {
                     attend_f32_tile(
                         kf,
                         vf,
@@ -1022,8 +1275,186 @@ pub(crate) fn attend_fast_slice(
                         m,
                         l,
                         scores,
+                        scores_4,
                     );
                     continue;
+                }
+                #[cfg(feature = "simd")]
+                if group >= 4 && group.is_multiple_of(4) {
+                    match (k_ref, v_ref) {
+                        (SlotsRef::F16(kh), SlotsRef::F16(vh)) => {
+                            attend_fused_hnd_tile(
+                                run_lo,
+                                run_hi,
+                                start,
+                                n,
+                                h0,
+                                group,
+                                nh,
+                                hd,
+                                p.scale,
+                                opts.logit_softcap,
+                                p,
+                                opts.sink_tokens,
+                                q,
+                                out,
+                                m,
+                                l,
+                                scores_4,
+                                |q0, q1, q2, q3, t| {
+                                    crate::simd::dot4_f16(q0, q1, q2, q3, &kh[t * hd..(t + 1) * hd])
+                                },
+                                |o0, o1, o2, o3, t, w0, w1, w2, w3| {
+                                    crate::simd::axpy4_f16(
+                                        o0,
+                                        o1,
+                                        o2,
+                                        o3,
+                                        &vh[t * hd..(t + 1) * hd],
+                                        w0,
+                                        w1,
+                                        w2,
+                                        w3,
+                                    );
+                                },
+                            );
+                            continue;
+                        }
+                        (SlotsRef::BF16(kb), SlotsRef::BF16(vb)) => {
+                            attend_fused_hnd_tile(
+                                run_lo,
+                                run_hi,
+                                start,
+                                n,
+                                h0,
+                                group,
+                                nh,
+                                hd,
+                                p.scale,
+                                opts.logit_softcap,
+                                p,
+                                opts.sink_tokens,
+                                q,
+                                out,
+                                m,
+                                l,
+                                scores_4,
+                                |q0, q1, q2, q3, t| {
+                                    crate::simd::dot4_bf16(q0, q1, q2, q3, &kb[t * hd..(t + 1) * hd])
+                                },
+                                |o0, o1, o2, o3, t, w0, w1, w2, w3| {
+                                    crate::simd::axpy4_bf16(
+                                        o0,
+                                        o1,
+                                        o2,
+                                        o3,
+                                        &vb[t * hd..(t + 1) * hd],
+                                        w0,
+                                        w1,
+                                        w2,
+                                        w3,
+                                    );
+                                },
+                            );
+                            continue;
+                        }
+                        (SlotsRef::Int8 { q: kq, scales: ks }, SlotsRef::Int8 { q: vq, scales: vs }) => {
+                            attend_fused_hnd_tile(
+                                run_lo,
+                                run_hi,
+                                start,
+                                n,
+                                h0,
+                                group,
+                                nh,
+                                hd,
+                                p.scale,
+                                opts.logit_softcap,
+                                p,
+                                opts.sink_tokens,
+                                q,
+                                out,
+                                m,
+                                l,
+                                scores_4,
+                                |q0, q1, q2, q3, t| {
+                                    let d = crate::simd::dot4_int8(q0, q1, q2, q3, &kq[t * hd..(t + 1) * hd]);
+                                    let s = ks[t];
+                                    [d[0] * s, d[1] * s, d[2] * s, d[3] * s]
+                                },
+                                |o0, o1, o2, o3, t, w0, w1, w2, w3| {
+                                    let s = vs[t];
+                                    crate::simd::axpy4_int8(
+                                        o0,
+                                        o1,
+                                        o2,
+                                        o3,
+                                        &vq[t * hd..(t + 1) * hd],
+                                        w0 * s,
+                                        w1 * s,
+                                        w2 * s,
+                                        w3 * s,
+                                    );
+                                },
+                            );
+                            continue;
+                        }
+                        (
+                            SlotsRef::Int4 {
+                                packed: kp,
+                                scales: ks,
+                                ..
+                            },
+                            SlotsRef::Int4 {
+                                packed: vp,
+                                scales: vs,
+                                ..
+                            },
+                        ) => {
+                            let phd = hd / 2;
+                            attend_fused_hnd_tile(
+                                run_lo,
+                                run_hi,
+                                start,
+                                n,
+                                h0,
+                                group,
+                                nh,
+                                hd,
+                                p.scale,
+                                opts.logit_softcap,
+                                p,
+                                opts.sink_tokens,
+                                q,
+                                out,
+                                m,
+                                l,
+                                scores_4,
+                                |q0, q1, q2, q3, t| {
+                                    let d =
+                                        crate::simd::dot4_int4(q0, q1, q2, q3, &kp[t * phd..(t + 1) * phd]);
+                                    let s = ks[t];
+                                    [d[0] * s, d[1] * s, d[2] * s, d[3] * s]
+                                },
+                                |o0, o1, o2, o3, t, w0, w1, w2, w3| {
+                                    let s = vs[t];
+                                    crate::simd::axpy4_int4(
+                                        o0,
+                                        o1,
+                                        o2,
+                                        o3,
+                                        &vp[t * phd..(t + 1) * phd],
+                                        w0 * s,
+                                        w1 * s,
+                                        w2 * s,
+                                        w3 * s,
+                                    );
+                                },
+                            );
+                            continue;
+                        }
+                        _ => {}
+                    }
                 }
             }
             let tile_len = run * hd;
@@ -1051,6 +1482,7 @@ pub(crate) fn attend_fast_slice(
                 m,
                 l,
                 scores,
+                scores_4,
             );
         }
     }
@@ -1125,6 +1557,7 @@ impl PagedKvCache<CpuKvStorage> {
         scratch.m.resize(n * nh, f32::NEG_INFINITY);
         scratch.l.resize(n * nh, 0.0);
         scratch.scores.resize(bs, 0.0);
+        scratch.scores_4.resize(bs, [0.0; 4]);
         scratch.k_tile.resize(bs * hd, 0.0);
         scratch.v_tile.resize(bs * hd, 0.0);
 
@@ -1140,6 +1573,7 @@ impl PagedKvCache<CpuKvStorage> {
             &mut scratch.m,
             &mut scratch.l,
             &mut scratch.scores,
+            &mut scratch.scores_4,
             &mut scratch.k_tile,
             &mut scratch.v_tile,
             opts,
@@ -1216,6 +1650,7 @@ impl PagedKvCache<CpuKvStorage> {
                             let mut pm = vec![f32::NEG_INFINITY; nh];
                             let mut pl = vec![0.0f32; nh];
                             let mut pscores = vec![0.0f32; bs];
+                            let mut pscores_4 = vec![[0.0f32; 4]; bs];
                             let mut pkt = vec![0.0f32; bs * hd];
                             let mut pvt = vec![0.0f32; bs * hd];
                             let st = attend_fast_slice(
@@ -1230,6 +1665,7 @@ impl PagedKvCache<CpuKvStorage> {
                                 &mut pm,
                                 &mut pl,
                                 &mut pscores,
+                                &mut pscores_4,
                                 &mut pkt,
                                 &mut pvt,
                                 opts,
@@ -1295,6 +1731,7 @@ impl PagedKvCache<CpuKvStorage> {
                         let mut pm = vec![f32::NEG_INFINITY; n * nh];
                         let mut pl = vec![0.0f32; n * nh];
                         let mut pscores = vec![0.0f32; bs];
+                        let mut pscores_4 = vec![[0.0f32; 4]; bs];
                         let mut pkt = vec![0.0f32; bs * hd];
                         let mut pvt = vec![0.0f32; bs * hd];
                         let st = attend_fast_slice(
@@ -1309,6 +1746,7 @@ impl PagedKvCache<CpuKvStorage> {
                             &mut pm,
                             &mut pl,
                             &mut pscores,
+                            &mut pscores_4,
                             &mut pkt,
                             &mut pvt,
                             opts,
@@ -1379,6 +1817,427 @@ impl PagedKvCache<CpuKvStorage> {
                 .collect();
             handles.into_iter().map(|h| h.join().unwrap()).collect()
         })
+    }
+
+    /// Runs multi-threaded CPU paged attention using a persistent [`AttendPool`].
+    ///
+    /// Avoids per-call OS thread creation (`std::thread::scope`) and reuses per-worker scratch
+    /// buffers, cutting dispatch overhead from ~150 us to ~2-5 us while keeping 100% safe Rust.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attend_with_pool(
+        &self,
+        seq: SeqId,
+        layer: u32,
+        start: usize,
+        q: &[f32],
+        out: &mut [f32],
+        opts: &AttentionOptions,
+        pool: &AttendPool,
+    ) -> Result<AttentionStats, CacheError> {
+        let threads = pool.num_threads();
+        if threads <= 1 {
+            let mut scratch = AttendScratch::new();
+            return self.attend_fast(seq, layer, start, q, out, opts, &mut scratch);
+        }
+        self.check_poison()?;
+        let p = &opts.params;
+        let w = self.storage().token_width();
+        self.storage_result(opts.validate(w))?;
+        let (hd, nh, nkv) = (p.head_dim, p.num_heads, p.num_kv_heads);
+        let row = nh * hd;
+        if q.is_empty() || !q.len().is_multiple_of(row) || out.len() != q.len() {
+            return Err(CacheError::Storage(StorageError::ShapeMismatch {
+                what: "q/out",
+                expected: row,
+                got: q.len(),
+            }));
+        }
+        let n = q.len() / row;
+        let end = start.checked_add(n).ok_or(CacheError::PositionOutOfRange {
+            seq,
+            pos: start,
+            len: self.manager().len(seq).unwrap_or(0),
+        })?;
+        self.manager().slot(seq, end - 1)?;
+        let bs = self.manager().config().block_size as usize;
+        let table = self.manager().block_table(seq)?;
+        let num_blocks = end.div_ceil(bs);
+        let group = nh / nkv;
+
+        let split_k = n == 1 && num_blocks >= 8 && (nkv < threads || num_blocks >= threads * 4);
+        let workers = if split_k {
+            threads.min(num_blocks)
+        } else {
+            threads.min(nkv)
+        };
+        if workers <= 1 {
+            let mut scratch = AttendScratch::new();
+            return self.attend_fast(seq, layer, start, q, out, opts, &mut scratch);
+        }
+
+        let storage_arc = Arc::clone(&self.storage);
+        let results = pool.dispatch(
+            storage_arc,
+            table,
+            bs,
+            layer,
+            start,
+            n,
+            q,
+            *opts,
+            split_k,
+            workers,
+            num_blocks,
+            nkv,
+        );
+        // All workers dropped their `Arc<CpuKvStorage>` before `dispatch` returned.
+        let mut total_stats = AttentionStats::default();
+        if split_k {
+            let mut m = vec![f32::NEG_INFINITY; nh];
+            let mut l = vec![0.0f32; nh];
+            out.fill(0.0);
+            for slot in results {
+                let res = slot.expect("worker produced result");
+                let (pout, pm, pl, _, _, st) = self.storage_result(res)?;
+                total_stats.block_reads += st.block_reads;
+                total_stats.positions_read += st.positions_read;
+                for h in 0..nh {
+                    if pl[h] == 0.0 {
+                        continue;
+                    }
+                    let new_m = m[h].max(pm[h]);
+                    let scale_prev = if m[h] == f32::NEG_INFINITY {
+                        0.0
+                    } else {
+                        fast_exp(m[h] - new_m)
+                    };
+                    let scale_cur = fast_exp(pm[h] - new_m);
+                    l[h] = l[h] * scale_prev + pl[h] * scale_cur;
+                    m[h] = new_m;
+                    let dst = &mut out[h * hd..(h + 1) * hd];
+                    let src = &pout[h * hd..(h + 1) * hd];
+                    for (a, &b) in dst.iter_mut().zip(src) {
+                        *a = *a * scale_prev + b * scale_cur;
+                    }
+                }
+            }
+            normalize_heads(out, &l, hd, nh, 1, 0..nkv, group);
+        } else {
+            for slot in results {
+                let res = slot.expect("worker produced result");
+                let (pout, _, _, lo, hi, st) = self.storage_result(res)?;
+                total_stats.block_reads += st.block_reads;
+                total_stats.positions_read += st.positions_read;
+                for i in 0..n {
+                    for kvh in lo..hi {
+                        let h0 = kvh * group;
+                        let off = (i * nh + h0) * hd;
+                        let len = group * hd;
+                        out[off..off + len].copy_from_slice(&pout[off..off + len]);
+                    }
+                }
+            }
+        }
+        Ok(total_stats)
+    }
+}
+
+// ---- Persistent zero-unsafe worker thread pool (`AttendPool`) -------------------------
+
+#[derive(Default)]
+struct WorkerBufs {
+    out: Vec<f32>,
+    m: Vec<f32>,
+    l: Vec<f32>,
+    scores: Vec<f32>,
+    scores_4: Vec<[f32; 4]>,
+    k_tile: Vec<f32>,
+    v_tile: Vec<f32>,
+}
+
+struct PoolJob {
+    storage: Arc<CpuKvStorage>,
+    table: Vec<BlockId>,
+    q: Vec<f32>,
+    bs: usize,
+    layer: u32,
+    start: usize,
+    n: usize,
+    opts: AttentionOptions,
+    split_k: bool,
+    active_workers: usize,
+    num_blocks: usize,
+    nkv: usize,
+}
+
+type WorkerOut = (Vec<f32>, Vec<f32>, Vec<f32>, usize, usize, AttentionStats);
+
+struct PoolShared {
+    epoch: AtomicU64,
+    remaining: AtomicUsize,
+    shutdown: AtomicBool,
+    job: Mutex<Option<Arc<PoolJob>>>,
+    results: Vec<Mutex<Option<Result<WorkerOut, StorageError>>>>,
+    wake_lock: Mutex<()>,
+    wake_cv: Condvar,
+    done_lock: Mutex<()>,
+    done_cv: Condvar,
+}
+
+impl PoolShared {
+    fn execute_slice(&self, worker_idx: usize, job: &PoolJob, bufs: &mut WorkerBufs) {
+        if worker_idx >= job.active_workers {
+            return;
+        }
+        let p = &job.opts.params;
+        let (hd, nh, nkv) = (p.head_dim, p.num_heads, p.num_kv_heads);
+        let out_len = job.n * nh * hd;
+        bufs.out.resize(out_len, 0.0);
+        bufs.m.resize(job.n * nh, f32::NEG_INFINITY);
+        bufs.l.resize(job.n * nh, 0.0);
+        bufs.scores.resize(job.bs, 0.0);
+        bufs.scores_4.resize(job.bs, [0.0; 4]);
+        bufs.k_tile.resize(job.bs * hd, 0.0);
+        bufs.v_tile.resize(job.bs * hd, 0.0);
+
+        let (kvh_range, block_range) = if job.split_k {
+            let per = job.num_blocks.div_ceil(job.active_workers);
+            let lo = worker_idx * per;
+            let hi = ((worker_idx + 1) * per).min(job.num_blocks);
+            (0..nkv, lo..hi)
+        } else {
+            let per = job.nkv.div_ceil(job.active_workers);
+            let lo = worker_idx * per;
+            let hi = ((worker_idx + 1) * per).min(job.nkv);
+            (lo..hi, 0..job.num_blocks)
+        };
+        let res = attend_fast_slice(
+            &job.storage,
+            &job.table,
+            job.bs,
+            job.layer,
+            job.start,
+            job.n,
+            &job.q,
+            &mut bufs.out,
+            &mut bufs.m,
+            &mut bufs.l,
+            &mut bufs.scores,
+            &mut bufs.scores_4,
+            &mut bufs.k_tile,
+            &mut bufs.v_tile,
+            &job.opts,
+            kvh_range.clone(),
+            block_range,
+        )
+        .map(|st| {
+            if !job.split_k {
+                normalize_heads(&mut bufs.out, &bufs.l, hd, nh, job.n, kvh_range.clone(), nh / nkv);
+            }
+            (
+                bufs.out.clone(),
+                bufs.m.clone(),
+                bufs.l.clone(),
+                kvh_range.start,
+                kvh_range.end,
+                st,
+            )
+        });
+        *self.results[worker_idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+    }
+}
+
+/// Persistent thread pool for low-latency CPU paged attention ([`PagedKvCache::attend_with_pool`]).
+///
+/// Spawns `num_threads.saturating_sub(1)` background workers (the caller thread executes slice 0)
+/// with spin-then-park wakeup and reusable per-worker scratch buffers. 100% safe Rust.
+pub struct AttendPool {
+    num_threads: usize,
+    shared: Arc<PoolShared>,
+    caller_bufs: Mutex<WorkerBufs>,
+    handles: Vec<std::thread::JoinHandle<()>>,
+    /// Serializes calls to `dispatch` so concurrent callers cannot clobber `job`.
+    dispatch_lock: Mutex<()>,
+}
+
+impl std::fmt::Debug for AttendPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AttendPool")
+            .field("num_threads", &self.num_threads)
+            .finish()
+    }
+}
+
+impl AttendPool {
+    /// Creates a pool using `num_threads` total threads (at least 1).
+    pub fn new(num_threads: usize) -> Self {
+        let num_threads = num_threads.max(1);
+        let results = (0..num_threads).map(|_| Mutex::new(None)).collect();
+        let shared = Arc::new(PoolShared {
+            epoch: AtomicU64::new(0),
+            remaining: AtomicUsize::new(0),
+            shutdown: AtomicBool::new(false),
+            job: Mutex::new(None),
+            results,
+            wake_lock: Mutex::new(()),
+            wake_cv: Condvar::new(),
+            done_lock: Mutex::new(()),
+            done_cv: Condvar::new(),
+        });
+        let mut handles = Vec::with_capacity(num_threads.saturating_sub(1));
+        for worker_idx in 1..num_threads {
+            let shared = Arc::clone(&shared);
+            handles.push(std::thread::spawn(move || {
+                let mut seen_epoch = 0u64;
+                let mut bufs = WorkerBufs::default();
+                loop {
+                    // Brief spin before parking to avoid OS wake latency on tight decode loops.
+                    let mut cur = shared.epoch.load(Ordering::Acquire);
+                    if cur == seen_epoch {
+                        for _ in 0..2000 {
+                            std::hint::spin_loop();
+                            cur = shared.epoch.load(Ordering::Acquire);
+                            if cur != seen_epoch || shared.shutdown.load(Ordering::Relaxed) {
+                                break;
+                            }
+                        }
+                    }
+                    if cur == seen_epoch {
+                        if shared.shutdown.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let guard = shared.wake_lock.lock().unwrap_or_else(|e| e.into_inner());
+                        if shared.epoch.load(Ordering::Acquire) == seen_epoch
+                            && !shared.shutdown.load(Ordering::Acquire)
+                        {
+                            drop(shared.wake_cv.wait(guard));
+                        }
+                        cur = shared.epoch.load(Ordering::Acquire);
+                        if cur == seen_epoch {
+                            if shared.shutdown.load(Ordering::Acquire) {
+                                break;
+                            }
+                            continue;
+                        }
+                    }
+                    seen_epoch = cur;
+                    let job = shared.job.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    if let Some(job) = job {
+                        shared.execute_slice(worker_idx, &job, &mut bufs);
+                        drop(job);
+                        if shared.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+                            let _g = shared.done_lock.lock().unwrap_or_else(|e| e.into_inner());
+                            shared.done_cv.notify_one();
+                        }
+                    }
+                }
+            }));
+        }
+        AttendPool {
+            num_threads,
+            shared,
+            caller_bufs: Mutex::new(WorkerBufs::default()),
+            handles,
+            dispatch_lock: Mutex::new(()),
+        }
+    }
+
+    /// Total threads participating in each dispatch (including the calling thread).
+    #[inline]
+    pub fn num_threads(&self) -> usize {
+        self.num_threads
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch(
+        &self,
+        storage: Arc<CpuKvStorage>,
+        table: &[BlockId],
+        bs: usize,
+        layer: u32,
+        start: usize,
+        n: usize,
+        q: &[f32],
+        opts: AttentionOptions,
+        split_k: bool,
+        active_workers: usize,
+        num_blocks: usize,
+        nkv: usize,
+    ) -> Vec<Option<Result<WorkerOut, StorageError>>> {
+        let _serial = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let bg_workers = self.num_threads.saturating_sub(1);
+        let job = Arc::new(PoolJob {
+            storage,
+            table: table.to_vec(),
+            q: q.to_vec(),
+            bs,
+            layer,
+            start,
+            n,
+            opts,
+            split_k,
+            active_workers,
+            num_blocks,
+            nkv,
+        });
+        *self.shared.job.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&job));
+        self.shared.remaining.store(bg_workers, Ordering::Release);
+        {
+            let _g = self.shared.wake_lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.shared.epoch.fetch_add(1, Ordering::Release);
+            self.shared.wake_cv.notify_all();
+        }
+
+        // Caller runs slice 0.
+        {
+            let mut bufs = self.caller_bufs.lock().unwrap_or_else(|e| e.into_inner());
+            self.shared.execute_slice(0, &job, &mut bufs);
+        }
+        drop(job);
+
+        // Wait for all background workers to release their Arc<CpuKvStorage> clones.
+        if bg_workers > 0 {
+            let mut rem = self.shared.remaining.load(Ordering::Acquire);
+            if rem > 0 {
+                for _ in 0..4000 {
+                    std::hint::spin_loop();
+                    rem = self.shared.remaining.load(Ordering::Acquire);
+                    if rem == 0 {
+                        break;
+                    }
+                }
+            }
+            if rem > 0 {
+                let mut guard = self.shared.done_lock.lock().unwrap_or_else(|e| e.into_inner());
+                while self.shared.remaining.load(Ordering::Acquire) > 0 {
+                    guard = self.shared.done_cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+                }
+            }
+        }
+        // Clear job so no `Arc<CpuKvStorage>` reference lingers in pool state.
+        *self.shared.job.lock().unwrap_or_else(|e| e.into_inner()) = None;
+
+        (0..active_workers)
+            .map(|i| {
+                self.shared.results[i]
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+            })
+            .collect()
+    }
+}
+
+impl Drop for AttendPool {
+    fn drop(&mut self) {
+        self.shared.shutdown.store(true, Ordering::Release);
+        {
+            let _g = self.shared.wake_lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.shared.wake_cv.notify_all();
+        }
+        for h in self.handles.drain(..) {
+            let _ = h.join();
+        }
     }
 }
 
@@ -1529,6 +2388,67 @@ mod tests {
                 enable_prefix_caching: false,
             };
             check(PagedKvCache::new_cpu(&g, cfg), &g, 23, Some(win), 2e-6);
+        }
+    }
+
+    #[test]
+    fn fast_exp_matches_std_exp_across_softmax_domain() {
+        let mut max_err = 0.0f32;
+        for i in 0..=10000 {
+            let x = -(i as f32) * 0.01;
+            let got = fast_exp(x);
+            let want = x.exp();
+            max_err = max_err.max((got - want).abs());
+        }
+        assert!(max_err <= 3e-7, "fast_exp max_err={max_err}");
+        assert_eq!(fast_exp(0.0), 1.0);
+        assert_eq!(fast_exp(f32::NEG_INFINITY), 0.0);
+        assert_eq!(fast_exp(-100.0), 0.0);
+    }
+
+    #[test]
+    fn attend_with_pool_matches_reference_all_formats_and_allows_mutation() {
+        let g = geom(16, 4, 32, 1);
+        let cfg = CacheConfig {
+            block_size: 8,
+            num_blocks: 32,
+            enable_prefix_caching: true,
+        };
+        let w = (g.num_kv_heads * g.head_dim) as usize;
+        let len = 132;
+        let p = AttentionParams::for_geometry(&g);
+        let mut opts = AttentionOptions::from_params(p);
+        opts.sink_tokens = 2;
+        opts.logit_softcap = Some(30.0);
+        let k = pseudo(71, len * w);
+        let v = pseudo(72, len * w);
+        let q = pseudo(73, p.num_heads * p.head_dim);
+        let pool = AttendPool::new(4);
+
+        for f in StorageFormat::ALL {
+            for order in [BlockOrder::Nhd, BlockOrder::Hnd] {
+                let mut c = PagedKvCache::new_cpu_with_options(&g, cfg, f, order).unwrap();
+                let a = c
+                    .create_sequence(0, &(0..len as u32).collect::<Vec<_>>())
+                    .unwrap();
+                c.write_range(a.seq, 0, 0, &k, &v).unwrap();
+                c.mark_computed(a.seq, len).unwrap();
+                let (mut ks, mut vs) = (vec![0f32; len * w], vec![0f32; len * w]);
+                c.read_range_into(a.seq, 0, 0, &mut ks, &mut vs).unwrap();
+                let want = dense_reference_with_options(&opts, len - 1, &q, &ks, &vs);
+                let mut got = vec![0f32; q.len()];
+                c.attend_with_pool(a.seq, 0, len - 1, &q, &mut got, &opts, &pool)
+                    .unwrap();
+                let err = got
+                    .iter()
+                    .zip(&want)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0f32, f32::max);
+                assert!(err <= 5e-6, "pool {f} {order:?}: err {err}");
+                // Must allow subsequent mutation (`Arc::get_mut` succeeds because workers released clones).
+                c.append_tokens(a.seq, &[999]).unwrap();
+                c.release(a.seq).unwrap();
+            }
         }
     }
 

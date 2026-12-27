@@ -468,8 +468,8 @@ impl<S: KvStorage> PagedKvCache<S> {
                 break;
             };
             let (block, _) = self.manager.writable_slot(seq, b * bs)?;
-            let copied = self
-                .storage
+            let copied = std::sync::Arc::get_mut(&mut self.storage)
+                .expect("no concurrent worker holds storage")
                 .import_block(block, &host.store, BlockId::physical(slot as u32));
             if let Err(e) = copied {
                 host.stats.restore_failures += 1;

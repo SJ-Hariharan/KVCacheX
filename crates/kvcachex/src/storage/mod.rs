@@ -33,7 +33,7 @@ pub mod cuda;
 pub mod format;
 
 use std::fmt;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 pub use cpu::{BlockOrder, CpuKvStorage, SlotsRef};
 pub use format::StorageFormat;
@@ -422,7 +422,7 @@ impl BlockLayout {
 #[derive(Debug)]
 pub struct PagedKvCache<S: KvStorage = CpuKvStorage> {
     pub(crate) manager: CacheManager,
-    pub(crate) storage: S,
+    pub(crate) storage: Arc<S>,
     /// Set once, never cleared. A `OnceLock` so `&self` reads can poison on fatal errors.
     poisoned: OnceLock<StorageError>,
     /// Optional host offload tier ([`crate::offload`]).
@@ -568,7 +568,7 @@ impl<S: KvStorage> PagedKvCache<S> {
         }
         Ok(PagedKvCache {
             manager: CacheManager::new(cfg),
-            storage,
+            storage: Arc::new(storage),
             poisoned: OnceLock::new(),
             host: None,
             swap: None,
@@ -632,6 +632,11 @@ impl<S: KvStorage> PagedKvCache<S> {
     /// Returns read-only access to the storage backend.
     pub fn storage(&self) -> &S {
         &self.storage
+    }
+    /// Exclusive mutable access to the storage backend (safe when no worker holds an `Arc` clone).
+    #[inline]
+    pub(crate) fn storage_mut(&mut self) -> &mut S {
+        Arc::get_mut(&mut self.storage).expect("no concurrent worker holds storage")
     }
     /// The fatal storage error that poisoned this cache, if any.
     pub fn poison(&self) -> Option<&StorageError> {
@@ -699,7 +704,7 @@ impl<S: KvStorage> PagedKvCache<S> {
         // Evicted blocks may be copy targets: offload their old contents first.
         self.offload_evicted(None)?;
         for c in copies {
-            if let Err(e) = self.storage.copy_block(c) {
+            if let Err(e) = self.storage_mut().copy_block(c) {
                 self.set_poison(&e);
                 return Err(CacheError::Storage(e));
             }
@@ -760,7 +765,7 @@ impl<S: KvStorage> PagedKvCache<S> {
             let run = (bs - slot as usize).min(end - pos);
             let (a, b) = ((pos - start) * w, (pos - start + run) * w);
             let r = self
-                .storage
+                .storage_mut()
                 .write_slots_prechecked(block, slot, layer, &k[a..b], &v[a..b]);
             self.storage_result(r)?;
             pos += run;
@@ -955,7 +960,7 @@ impl PagedKvCache<cuda::CudaKvStorage> {
             pos += (bs - slot as usize).min(end - pos);
         }
         let table = self.manager.block_table(seq)?.iter().map(|b| b.index()).collect();
-        Ok((table, &mut self.storage))
+        Ok((table, self.storage_mut()))
     }
 
     /// Batched form of [`Self::device_write_target`] for one decode step: checks every
@@ -982,7 +987,7 @@ impl PagedKvCache<cuda::CudaKvStorage> {
                 pos: w[1].2,
             });
         }
-        Ok(&mut self.storage)
+        Ok(self.storage_mut())
     }
 
     /// Device-to-device version of [`PagedKvCache::write_range`]: K/V for positions
@@ -1017,7 +1022,9 @@ impl PagedKvCache<cuda::CudaKvStorage> {
             let run = (bs - slot as usize).min(end - pos);
             let (a, b) = ((pos - start) * w, (pos - start + run) * w);
             let (ks, vs) = (k.slice(a..b), v.slice(a..b));
-            let r = self.storage.write_slots_from_device(block, slot, layer, &ks, &vs);
+            let r = self
+                .storage_mut()
+                .write_slots_from_device(block, slot, layer, &ks, &vs);
             self.storage_result(r)?;
             pos += run;
         }
@@ -1056,7 +1063,7 @@ impl PagedKvCache<cuda::CudaKvStorage> {
             let mut ks = k_out.slice_mut(a..b);
             let mut vs = v_out.slice_mut(a..b);
             let r = self
-                .storage
+                .storage_mut()
                 .read_slots_to_device(block, slot, layer, &mut ks, &mut vs);
             self.storage_result(r)?;
             pos += run;

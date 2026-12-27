@@ -1,8 +1,8 @@
-# KVCacheX v2
+# KVCacheX v2.1
 
-**Bit-exact, zero-`unsafe`, multi-tier paged KV-cache storage for Rust LLM engines — up to 9.9x faster prefix hits, 6.7x faster CPU paged attention, 7.5x KV compression, and SHA-256 cold-restart persistence.**
+**Bit-exact, zero-`unsafe` by default (opt-in `--features simd` for NEON/`fcvtl`/AVX2), multi-tier paged KV-cache storage for Rust LLM engines — up to 17.3x faster CPU paged attention, 8.5x faster prefix hits, 59M ops/s sharded metadata, 7.5x KV compression, and SHA-256 cold-restart persistence.**
 
-Zero runtime dependencies on CPU. `unsafe_code = "forbid"` across the workspace. Every stored bit is converted **once** on write and verified under forced hash collisions (`--features degenerate-hash`).
+Zero runtime dependencies on CPU. Default builds enforce `#![forbid(unsafe_code)]`; optional `--features simd` isolates `core::arch` NEON/`fcvtl`/`fcvtn` (aarch64) and runtime-dispatched AVX2+FMA (x86_64) in one module with zero external dependencies. Every stored bit is converted **once** on write and verified under forced hash collisions (`--features degenerate-hash`).
 
 ## Why KVCacheX v2 Stands Out
 
@@ -26,45 +26,75 @@ Zero runtime dependencies on CPU. `unsafe_code = "forbid"` across the workspace.
 
 ### 1. Metadata Latency vs v0.5 (`kvx bench --reps 10 --warmup 2`)
 
-Powered by a Structure-of-Arrays (SoA) `BlockPool`, contiguous `clean_free` stack, generational `SeqSlot` slab, `Arc<Vec<u32>>` copy-on-write token buffers, zero-alloc `append_tokens`, and an epoch-validated `PrefixRun` radix cache:
+Powered by a Structure-of-Arrays (SoA) `BlockPool`, batch clean-stack allocation (zero cold cache misses), generational `SeqSlot` slab, `CowVec<T>` copy-on-write buffers with recycling, zero-alloc `mark_computed` / `append_tokens`, and a direct-indexed epoch-validated `PrefixRun` radix cache:
 
-| operation | v0.5 p50 | v2 p50 | v0.5 mean | v2 mean | **speedup (mean)** |
+| operation | v0.5 p50 | v2.1 p50 | v0.5 mean | v2.1 mean | **speedup (mean)** |
 |---|---:|---:|---:|---:|---:|
-| `create_1088_hit1024` (64-block prefix hit) | 6,916 ns | **709 ns** | 7,439 ns | **749 ns** | **9.93x** |
-| `fork_1024` (64 block refs, zero-copy tokens) | 541 ns | **125 ns** | 718 ns | **129 ns** | **5.57x** |
-| `decode_append_1` (append + `mark_computed`) | 209 ns | **42 ns** | 246 ns | **56 ns** | **4.39x** |
-| `release_512+prefix` | 542 ns | **250 ns** | 646 ns | **258 ns** | **2.50x** |
-| `create_512_miss+prefix` | 750 ns | **500 ns** | 910 ns | **548 ns** | **1.66x** |
-| `SharedCacheManager` 1t batched | — | — | 2.99M ops/s | **20.72M ops/s** | **6.94x** |
-| `SharedCacheManager` 1t per-op | — | — | 4.91M ops/s | **18.39M ops/s** | **3.75x** |
-| `SharedCacheManager` 8t batched | — | — | 1.43M ops/s | **5.77M ops/s** | **4.03x** |
+| `create_1088_hit1024` (64-block prefix hit) | 6,916 ns | **792 ns** | 7,439 ns | **877 ns** | **8.48x** |
+| `fork_1024` (64 block refs, zero-copy `CowVec`) | 541 ns | **83 ns** | 718 ns | **119 ns** | **6.03x** |
+| `decode_append_1` (append + `mark_computed`) | 209 ns | **41 ns** | 246 ns | **49 ns** | **5.02x** |
+| `release_512+prefix` | 542 ns | **167 ns** | 646 ns | **187 ns** | **3.45x** |
+| `create_512_miss+prefix` | 750 ns | **250 ns** | 910 ns | **389 ns** | **2.34x** |
+| `create_512` (recycled slab, no cold misses) | — | **166 ns** | 583 ns | **182 ns** | **3.20x** |
+| `release_512` | — | **83 ns** | — | **89 ns** | — |
+| `SharedCacheManager` 1t batched | — | — | 2.99M ops/s | **29.32M ops/s** | **9.81x** |
+| `SharedCacheManager` 1t per-op | — | — | 4.91M ops/s | **22.41M ops/s** | **4.56x** |
+| `SharedCacheManager` 8t batched | — | — | 1.43M ops/s | **5.91M ops/s** | **4.13x** |
 
-### 2. CPU Paged Attention (`kvx bench-v2`, GQA 32q/8kv, `head_dim=128`, ctx=2048, 1-token decode)
+#### Namespace-Sharded Metadata Scaling (`ShardedCacheManager`, 8 shards, `kvx bench-v2`)
 
-Using KV-head-outer L1 tiling, 4-head GQA fused register-tiled dot/axpy, 8-way unrolled FMA, LUT decoding, and `std::thread::scope` Split-K Flash-Decoding (100% safe Rust):
+| threads | `SharedCacheManager` (Mutex) ops/s | `ShardedCacheManager` (8 shards) ops/s | **speedup vs Mutex** |
+|---:|---:|---:|---:|
+| 1 | 30.25M | **32.37M** | 1.07x |
+| 2 | 23.86M | **58.22M** | **2.44x** |
+| 4 | 8.48M | **41.63M** | **4.91x** |
+| 8 | 8.01M | **16.01M** | **2.00x** |
 
-| format | scalar `attend` | `attend_fast(Nhd)` | `attend_fast(Hnd)` | `attend_parallel(4t)` | **speedup (4t)** |
+### 2. CPU Paged Attention (`kvx bench-v2`, GQA 32q/8kv, `head_dim=128`, 1-token decode)
+
+Using KV-head-outer L1 tiling, 4-head GQA fused register-tiled dot/axpy, branchless Cody-Waite `fast_exp4`, zero-stack-init scratch buffers, const-generic softcap hoisting, persistent zero-`unsafe` `AttendPool` workers, and optional `--features simd` hardware NEON/`fcvtl`/`fcvtn` fused kernels:
+
+#### Default Safe Rust (`#![forbid(unsafe_code)]`, ctx=2048)
+
+| format | scalar `attend` | `attend_fast(Hnd)` | `par(4t)` | `pool(4t)` | **speedup (`pool`)** |
 |---|---:|---:|---:|---:|---:|
-| `bf16` | 5,352.1 us | 2,744.8 us (1.95x) | 2,752.2 us (1.94x) | **798.2 us** | **6.71x** |
-| `int4` | 5,458.3 us | 2,891.6 us (1.89x) | 2,872.9 us (1.90x) | **835.8 us** | **6.53x** |
-| `int8` | 5,308.0 us | 2,762.8 us (1.92x) | 2,787.0 us (1.90x) | **817.5 us** | **6.49x** |
-| `f32` | 5,400.2 us | 3,878.8 us (1.39x) | 2,643.1 us (2.04x) | **856.8 us** | **6.30x** |
-| `fp8-e4m3` | 6,052.6 us | 3,492.0 us (1.73x) | 3,492.0 us (1.73x) | **998.8 us** | **6.06x** |
-| `f16` | 6,141.5 us | 4,608.1 us (1.33x) | 3,640.5 us (1.69x) | **1,061.9 us** | **5.78x** |
+| `f32` | 5,398.5 us | 2,839.4 us | 909.3 us | **867.0 us** | **6.23x** |
+| `bf16` | 5,309.4 us | 2,976.3 us | 975.0 us | **857.8 us** | **6.19x** |
+| `int8` | 5,288.7 us | 3,049.5 us | 1,520.8 us | **859.2 us** | **6.16x** |
+| `int4` | 5,424.5 us | 3,083.8 us | 910.1 us | **896.7 us** | **6.05x** |
+| `fp8-e4m3` | 6,036.2 us | 3,853.2 us | 1,088.2 us | **1,098.9 us** | **5.49x** |
+| `f16` | 6,969.5 us | 4,655.3 us | 1,357.4 us | **1,378.2 us** | **5.06x** |
+
+#### With `--features simd` (ARM64 NEON + hardware `fcvtl`/`fcvtn`, zero external deps)
+
+| format | ctx | scalar `attend` | `attend_fast(Hnd)` | `par(4t)` | `pool(4t)` | **speedup (`pool`)** |
+|---|---:|---:|---:|---:|---:|---:|
+| `f32` | 512 | 1,464.4 us | **291.0 us** (5.03x) | 150.4 us | **84.8 us** | **17.26x** |
+| `f16` | 512 | 1,326.4 us | **275.6 us** (4.81x) | 140.9 us | **88.9 us** | **14.92x** |
+| `int8` | 512 | 1,347.1 us | 511.2 us (2.64x) | 145.0 us | **91.8 us** | **14.68x** |
+| `bf16` | 512 | 1,324.2 us | **274.6 us** (4.82x) | 142.1 us | **91.8 us** | **14.43x** |
+| `int4` | 512 | 1,360.5 us | **313.0 us** (4.35x) | 159.1 us | **95.5 us** | **14.25x** |
+| `fp8-e4m3` | 512 | 1,535.0 us | 535.7 us (2.87x) | 213.3 us | **156.3 us** | **9.82x** |
+| `bf16` | 2048 | 5,356.3 us | **1,092.1 us** (4.90x) | 378.1 us | **323.6 us** | **16.55x** |
+| `f16` | 2048 | 5,331.9 us | **1,123.6 us** (4.75x) | 381.2 us | **334.7 us** | **15.93x** |
+| `int4` | 2048 | 5,414.9 us | **1,249.0 us** (4.34x) | 410.5 us | **356.4 us** | **15.19x** |
+| `int8` | 2048 | 5,283.6 us | **1,152.9 us** (4.58x) | 392.1 us | **381.9 us** | **13.83x** |
+| `f32` | 2048 | 5,402.6 us | **1,319.4 us** (4.09x) | 574.4 us | **442.2 us** | **12.22x** |
+| `fp8-e4m3` | 2048 | 6,142.9 us | 2,141.2 us (2.87x) | 646.1 us | **641.5 us** | **9.58x** |
 
 ### 3. Multi-Thread Scaling (`ConcurrentPagedKvCache` vs coarse `Mutex`)
 
 | threads | coarse `Mutex` ops/s | `ConcurrentPagedKvCache` ops/s | **speedup** |
 |---:|---:|---:|---:|
-| 1 | 40,102 | 30,062 | 0.75x |
-| 2 | 38,933 | **58,142** | **1.49x** |
-| 4 | 39,047 | **111,926** | **2.87x** |
-| 8 | 38,934 | **103,745** | **2.66x** |
+| 1 | 34,466 | 30,259 | 0.88x |
+| 2 | 35,713 | **59,091** | **1.65x** |
+| 4 | 34,900 | **114,659** | **3.29x** |
+| 8 | 35,188 | **104,863** | **2.98x** |
 
 ### 4. 3-Tier Persistence Throughput (Primary → Host → SHA-256 Disk → Cold Restart)
 
-- Persisted **32 blocks** (4.00 MiB) in **168.03 ms** (**23.8 MiB/s**, atomic `.tmp` → `sync_all` → `rename` + SHA-256)
-- Cold restart reloaded **32 blocks** and restored **512 / 512 tokens** in **32.68 ms** (**122.4 MiB/s**, SHA-256 verified)
+- Persisted **32 blocks** (4.00 MiB) in **177.21 ms** (**22.6 MiB/s**, atomic `.tmp` → `sync_all` → `rename` + SHA-256)
+- Cold restart reloaded **32 blocks** and restored **512 / 512 tokens** in **33.59 ms** (**119.1 MiB/s**, SHA-256 verified)
 
 ### 5. Storage Formats, Compression & Attention Accuracy (`head_dim=128`, vs F32 reference)
 

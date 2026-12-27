@@ -16,6 +16,8 @@ path = "src/main.rs"
 [features]
 # Enables `kvx gpu-info` / `kvx gpu-bench` (CUDA device storage). Needs an NVIDIA driver at run time.
 cuda = ["kvcachex/cuda"]
+# Enables optional hardware SIMD kernels in `kvcachex` (NEON/fcvtl on aarch64, AVX2/FMA on x86_64).
+simd = ["kvcachex/simd"]
 
 [dependencies]
 kvcachex = { path = "../kvcachex" }

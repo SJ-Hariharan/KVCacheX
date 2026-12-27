@@ -725,7 +725,10 @@ impl<S: KvStorage> PagedKvCache<S> {
                 break;
             };
             let (block, _) = self.manager.writable_slot(seq, b * bs)?;
-            if let Err(e) = self.storage.import_block_raw_for_disk(block, &payload, &scales) {
+            if let Err(e) = self
+                .storage_mut()
+                .import_block_raw_for_disk(block, &payload, &scales)
+            {
                 if e.is_fatal() {
                     self.storage_result::<()>(Err(e))?;
                 }

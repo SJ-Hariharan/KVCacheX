@@ -204,9 +204,9 @@ impl<S: KvStorage> PagedKvCache<S> {
         self.offload_evicted(None)?;
         let imported = imports.len();
         for (swap_slot, dst_block) in imports {
-            let res = self
-                .storage
-                .import_block(dst_block, &rec.store, BlockId::physical(swap_slot as u32));
+            let res =
+                self.storage_mut()
+                    .import_block(dst_block, &rec.store, BlockId::physical(swap_slot as u32));
             if let Err(e) = res {
                 let _ = self.manager.release(seq);
                 if e.is_fatal() {

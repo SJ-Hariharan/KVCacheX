@@ -374,6 +374,11 @@ pub fn check_kv(format: StorageFormat, k: &[f32], v: &[f32]) -> Result<(), Stora
 /// Encodes as binary16, round to nearest even; values too large become `±inf` ([`check`] first).
 pub fn encode_f16(src: &[f32], dst: &mut [u16]) {
     assert_eq!(src.len(), dst.len());
+    #[cfg(feature = "simd")]
+    {
+        crate::simd::encode_f16(src, dst);
+    }
+    #[cfg(not(feature = "simd"))]
     for (d, &s) in dst.iter_mut().zip(src) {
         *d = f32_to_f16_bits(s);
     }
@@ -387,12 +392,43 @@ pub fn encode_bf16(src: &[f32], dst: &mut [u16]) {
     }
 }
 
-/// Decodes IEEE binary16 payloads into exact `f32` values using the 64K LUT.
+/// Decodes IEEE binary16 payloads into exact `f32` values.
+///
+/// Uses a branchless ALU fast path for normal-only chunks (avoiding the 256 KiB LUT cache
+/// footprint), falling back to [`f16_lut`] for subnormals, zeros, infinities, and NaNs.
+/// With `--features simd`, dispatches to hardware `fcvtl`/`fcvtl2` on aarch64.
 pub fn decode_f16(src: &[u16], dst: &mut [f32]) {
     assert_eq!(src.len(), dst.len());
-    let lut = f16_lut();
-    for (d, &s) in dst.iter_mut().zip(src) {
-        *d = lut[s as usize];
+    #[cfg(feature = "simd")]
+    {
+        crate::simd::decode_f16(src, dst);
+    }
+    #[cfg(not(feature = "simd"))]
+    {
+        let (sc, sr) = src.as_chunks::<8>();
+        let (dc, dr) = dst.as_chunks_mut::<8>();
+        for (s, d) in sc.iter().zip(dc.iter_mut()) {
+            let all_normal = s.iter().all(|&h| ((h & 0x7c00).wrapping_sub(0x0400)) < 0x7800);
+            if all_normal {
+                for i in 0..8 {
+                    let h = s[i] as u32;
+                    let sign = (h & 0x8000) << 16;
+                    let body = ((h & 0x7fff) << 13) + 0x3800_0000;
+                    d[i] = f32::from_bits(sign | body);
+                }
+            } else {
+                let lut = f16_lut();
+                for i in 0..8 {
+                    d[i] = lut[s[i] as usize];
+                }
+            }
+        }
+        if !sr.is_empty() {
+            let lut = f16_lut();
+            for (d, &s) in dr.iter_mut().zip(sr) {
+                *d = lut[s as usize];
+            }
+        }
     }
 }
 
@@ -540,6 +576,28 @@ mod tests {
             } else {
                 assert_eq!(back, h, "{h:#06x} -> {x:e}");
             }
+        }
+    }
+
+    #[test]
+    fn decode_f16_batch_matches_scalar_all_65536() {
+        let all_bits: Vec<u16> = (0..=u16::MAX).collect();
+        let mut decoded = vec![0.0f32; all_bits.len()];
+        decode_f16(&all_bits, &mut decoded);
+        for (h, &got) in all_bits.iter().zip(&decoded) {
+            let want = f16_bits_to_f32(*h);
+            if want.is_nan() {
+                assert!(got.is_nan(), "bit pattern {h:#06x} should decode to NaN");
+            } else {
+                assert_eq!(got.to_bits(), want.to_bits(), "bit pattern {h:#06x}");
+            }
+        }
+        // Also verify a normal-only chunk and tail remainder.
+        let normals: Vec<u16> = (0x3c00..0x3c00 + 13).collect();
+        let mut out = vec![0.0f32; normals.len()];
+        decode_f16(&normals, &mut out);
+        for (&h, &got) in normals.iter().zip(&out) {
+            assert_eq!(got.to_bits(), f16_bits_to_f32(h).to_bits());
         }
     }
 

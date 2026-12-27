@@ -35,6 +35,7 @@
 //! preserving 100% exact verification and collision immunity.
 
 use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
 
 use crate::hash::{block_hash, PassThroughBuild};
 
@@ -116,6 +117,8 @@ struct ColdMeta {
     access_count: u32,
     /// Monotonic tick recorded when the block entered the free queue.
     free_tick: u64,
+    /// Direct index into `BlockPool::runs` when this block anchors a [`PrefixRun`], else `NIL`.
+    run_idx: u32,
 }
 
 /// Cached full-block prefix chain rooted at block 0 for fast exact `memcmp` matching.
@@ -123,7 +126,8 @@ struct ColdMeta {
 struct PrefixRun {
     namespace: u64,
     blocks: Vec<u32>,
-    cids: Vec<u64>,
+    block_ids: Vec<BlockId>,
+    cids: Arc<Vec<u64>>,
     tokens: Vec<u32>,
     verified_epoch: u64,
 }
@@ -172,8 +176,10 @@ pub struct BlockPool {
     /// Active only when `policy != EvictionPolicy::Lru`; holds cached free blocks.
     policy_queue: BTreeSet<(u8, u8, u64, u32)>,
     tick: u64,
-    // Epoch-validated radix run cache:
-    runs: HashMap<u32, PrefixRun, PassThroughBuild>,
+    has_custom_priority: bool,
+    // Direct-indexed epoch-validated radix run cache:
+    runs: Vec<Option<PrefixRun>>,
+    free_runs: Vec<u32>,
     unregister_epoch: u64,
 }
 
@@ -200,6 +206,7 @@ impl BlockPool {
                 priority: DEFAULT_PRIORITY,
                 access_count: 0,
                 free_tick: 0,
+                run_idx: NIL,
             })
             .collect();
         BlockPool {
@@ -222,7 +229,9 @@ impl BlockPool {
             policy: EvictionPolicy::Lru,
             policy_queue: BTreeSet::new(),
             tick: 0,
-            runs: HashMap::default(),
+            has_custom_priority: false,
+            runs: Vec::new(),
+            free_runs: Vec::new(),
             unregister_epoch: 0,
         }
     }
@@ -368,6 +377,9 @@ impl BlockPool {
     /// Sets the retention priority (`0..=100`, clamped) of block `index`.
     pub fn set_block_priority(&mut self, index: u32, priority: u8) {
         let p = priority.min(100);
+        if p != DEFAULT_PRIORITY {
+            self.has_custom_priority = true;
+        }
         let i = index as usize;
         if self.cold[i].priority == p {
             return;
@@ -456,8 +468,9 @@ impl BlockPool {
             self.generation[iu] = gen;
             self.ref_count[iu] = 1;
             self.filled[iu] = 0;
-            self.cold[iu].priority = DEFAULT_PRIORITY;
-            self.cold[iu].access_count = 0;
+            if self.has_custom_priority {
+                self.cold[iu].priority = DEFAULT_PRIORITY;
+            }
             return Some(Fresh {
                 id: BlockId {
                     index: i,
@@ -496,6 +509,81 @@ impl BlockPool {
             evicted: true,
             evicted_tag,
         })
+    }
+
+    /// Fast-path batch allocation of `count` clean blocks (zero cold cache line writes).
+    /// Returns `false` (leaving pool state untouched) if eviction or custom priority is needed.
+    #[inline]
+    pub(crate) fn alloc_clean_batch(
+        &mut self,
+        count: usize,
+        total_tokens: usize,
+        start_block: usize,
+        out: &mut Vec<BlockId>,
+    ) -> bool {
+        if self.clean_free.len() < count || self.has_custom_priority || self.policy != EvictionPolicy::Lru {
+            return false;
+        }
+        let bs = self.block_size as usize;
+        let new_len = self.clean_free.len() - count;
+        out.reserve(count);
+        for offset in 0..count {
+            let i = self.clean_free[self.clean_free.len() - 1 - offset];
+            let iu = i as usize;
+            self.flags[iu] &= !(FLAG_IN_FREE | FLAG_IN_CLEAN);
+            let gen = self.generation[iu].wrapping_add(1);
+            self.generation[iu] = gen;
+            self.ref_count[iu] = 1;
+            let b = start_block + offset;
+            self.filled[iu] = (total_tokens - b * bs).min(bs) as u32;
+            out.push(BlockId {
+                index: i,
+                generation: gen,
+            });
+        }
+        self.clean_free.truncate(new_len);
+        self.free_len -= count as u32;
+        true
+    }
+
+    /// Adds a reference to every block in `blocks`, returning how many were revived from free.
+    #[inline]
+    pub(crate) fn incref_slice(&mut self, blocks: &[BlockId]) -> u64 {
+        if self.cached_free == 0 && self.policy != EvictionPolicy::ScanResistant {
+            for &b in blocks {
+                let iu = b.index() as usize;
+                self.ref_count[iu] = self.ref_count[iu]
+                    .checked_add(1)
+                    .expect("block ref_count overflow");
+            }
+            return 0;
+        }
+        let mut revived = 0u64;
+        for &b in blocks {
+            if self.incref_hit(b.index()) {
+                revived += 1;
+            }
+        }
+        revived
+    }
+
+    /// Drops references for every block in `blocks` in reverse (tail-first) order.
+    #[inline]
+    pub(crate) fn decref_slice_rev(&mut self, blocks: &[BlockId]) {
+        for &b in blocks.iter().rev() {
+            let iu = b.index() as usize;
+            if self.generation[iu] == b.generation()
+                && self.ref_count[iu] == 1
+                && self.flags[iu] & FLAG_CACHED == 0
+            {
+                self.ref_count[iu] = 0;
+                self.flags[iu] |= FLAG_IN_FREE | FLAG_IN_CLEAN;
+                self.clean_free.push(b.index());
+                self.free_len += 1;
+            } else {
+                self.decref(b);
+            }
+        }
     }
 
     /// Adds a reference. Revives the block from the free queue if it had none.
@@ -576,7 +664,7 @@ impl BlockPool {
             return run.blocks.len() >= 2;
         }
         let mut valid = 0;
-        for (&idx, &cid) in run.blocks.iter().zip(&run.cids) {
+        for (&idx, &cid) in run.blocks.iter().zip(run.cids.iter()) {
             let iu = idx as usize;
             if flags[iu] & FLAG_CACHED != 0 && cold[iu].cached.is_some_and(|t| t.cid == cid) {
                 valid += 1;
@@ -586,58 +674,92 @@ impl BlockPool {
         }
         if valid < run.blocks.len() {
             run.blocks.truncate(valid);
-            run.cids.truncate(valid);
+            run.block_ids.truncate(valid);
+            Arc::make_mut(&mut run.cids).truncate(valid);
             run.tokens.truncate(valid * block_size);
         }
         run.verified_epoch = epoch;
         valid >= 2
     }
 
-    /// Records a published root-anchored prefix run for fast exact `memcmp` admission.
-    pub(crate) fn record_prefix_run(&mut self, namespace: u64, blocks: &[u32], cids: &[u64], tokens: &[u32]) {
+    #[inline]
+    fn free_run_for(&mut self, root: u32) {
+        let ridx = std::mem::replace(&mut self.cold[root as usize].run_idx, NIL);
+        if ridx != NIL {
+            self.runs[ridx as usize] = None;
+            self.free_runs.push(ridx);
+        }
+    }
+
+    /// Records a published root-anchored prefix run for fast exact `memcmp` admission,
+    /// accepting `&[BlockId]` directly with zero temporary block-index allocation.
+    pub(crate) fn record_prefix_run_from_block_ids(
+        &mut self,
+        namespace: u64,
+        blocks: &[BlockId],
+        cids: &[u64],
+        tokens: &[u32],
+    ) {
         let bs = self.block_size as usize;
         if blocks.len() < 2 || blocks.len() != cids.len() || tokens.len() != blocks.len() * bs {
             return;
         }
-        let root = blocks[0];
+        let root = blocks[0].index();
         if self.cold[root as usize]
             .cached
             .is_none_or(|t| t.namespace != namespace || t.parent_cid != ROOT_CID)
         {
             return;
         }
-        // Resolve every block to the canonical cached physical index (concurrent duplicate
-        // writes leave the second physical block unregistered while returning the canonical cid).
-        let mut canon_blocks = Vec::with_capacity(blocks.len());
-        for (&idx, &cid) in blocks.iter().zip(cids) {
-            let iu = idx as usize;
-            if self.flags[iu] & FLAG_CACHED != 0 && self.cold[iu].cached.is_some_and(|t| t.cid == cid) {
-                canon_blocks.push(idx);
-            } else if let Some(&cidx) = self.cid_to_block.get(&cid) {
-                canon_blocks.push(cidx);
-            } else {
-                break;
+        let existing_idx = self.cold[root as usize].run_idx;
+        if existing_idx != NIL {
+            if let Some(existing) = &self.runs[existing_idx as usize] {
+                if existing.verified_epoch == self.unregister_epoch && existing.blocks.len() >= blocks.len() {
+                    return;
+                }
             }
+        }
+        let mut canon_blocks = Vec::with_capacity(blocks.len());
+        let mut canon_ids = Vec::with_capacity(blocks.len());
+        for (&bid, &cid) in blocks.iter().zip(cids) {
+            let idx = bid.index();
+            let iu = idx as usize;
+            let cidx =
+                if self.flags[iu] & FLAG_CACHED != 0 && self.cold[iu].cached.is_some_and(|t| t.cid == cid) {
+                    idx
+                } else if let Some(&found) = self.cid_to_block.get(&cid) {
+                    found
+                } else {
+                    break;
+                };
+            canon_blocks.push(cidx);
+            canon_ids.push(BlockId {
+                index: cidx,
+                generation: self.generation[cidx as usize],
+            });
         }
         if canon_blocks.len() < 2 {
             return;
         }
         let valid_len = canon_blocks.len();
-        if let Some(existing) = self.runs.get(&root) {
-            if existing.verified_epoch == self.unregister_epoch && existing.blocks.len() >= valid_len {
-                return;
-            }
+        let run = PrefixRun {
+            namespace,
+            blocks: canon_blocks,
+            block_ids: canon_ids,
+            cids: Arc::new(cids[..valid_len].to_vec()),
+            tokens: tokens[..valid_len * bs].to_vec(),
+            verified_epoch: self.unregister_epoch,
+        };
+        if existing_idx != NIL {
+            self.runs[existing_idx as usize] = Some(run);
+        } else if let Some(slot) = self.free_runs.pop() {
+            self.runs[slot as usize] = Some(run);
+            self.cold[root as usize].run_idx = slot;
+        } else {
+            let slot = self.runs.len() as u32;
+            self.runs.push(Some(run));
+            self.cold[root as usize].run_idx = slot;
         }
-        self.runs.insert(
-            root,
-            PrefixRun {
-                namespace,
-                blocks: canon_blocks,
-                cids: cids[..valid_len].to_vec(),
-                tokens: tokens[..valid_len * bs].to_vec(),
-                verified_epoch: self.unregister_epoch,
-            },
-        );
     }
 
     /// Matches the longest cached full-block prefix of `prompt` without mutating the pool.
@@ -645,7 +767,7 @@ impl BlockPool {
     pub(crate) fn match_prefix_readonly(&self, namespace: u64, prompt: &[u32]) -> (Vec<u32>, u64) {
         let bs = self.block_size as usize;
         let full_blocks = prompt.len() / bs;
-        if full_blocks == 0 {
+        if self.registered == 0 || full_blocks == 0 {
             return (Vec::new(), ROOT_CID);
         }
         let Some((b0, c0)) = self.lookup(namespace, ROOT_CID, &prompt[..bs]) else {
@@ -656,30 +778,32 @@ impl BlockPool {
         let mut cid = c0;
         let mut b = 1;
 
-        if let Some(run) = self.runs.get(&b0) {
-            if run.namespace == namespace {
-                let max_check = full_blocks.min(run.blocks.len());
-                // Fast exact check when epoch is fresh and prompt covers the run.
-                let epoch_ok = run.verified_epoch == self.unregister_epoch;
-                let mut k = 1;
-                while k < max_check {
-                    let idx = run.blocks[k];
-                    let rcid = run.cids[k];
-                    let ok = if epoch_ok {
-                        true
-                    } else {
-                        let iu = idx as usize;
-                        self.flags[iu] & FLAG_CACHED != 0
-                            && self.cold[iu].cached.is_some_and(|t| t.cid == rcid)
-                    };
-                    if !ok || prompt[k * bs..(k + 1) * bs] != run.tokens[k * bs..(k + 1) * bs] {
-                        break;
+        let ridx = self.cold[b0 as usize].run_idx;
+        if ridx != NIL {
+            if let Some(run) = &self.runs[ridx as usize] {
+                if run.namespace == namespace {
+                    let max_check = full_blocks.min(run.blocks.len());
+                    let epoch_ok = run.verified_epoch == self.unregister_epoch;
+                    let mut k = 1;
+                    while k < max_check {
+                        let idx = run.blocks[k];
+                        let rcid = run.cids[k];
+                        let ok = if epoch_ok {
+                            true
+                        } else {
+                            let iu = idx as usize;
+                            self.flags[iu] & FLAG_CACHED != 0
+                                && self.cold[iu].cached.is_some_and(|t| t.cid == rcid)
+                        };
+                        if !ok || prompt[k * bs..(k + 1) * bs] != run.tokens[k * bs..(k + 1) * bs] {
+                            break;
+                        }
+                        hits.push(idx);
+                        cid = rcid;
+                        k += 1;
                     }
-                    hits.push(idx);
-                    cid = rcid;
-                    k += 1;
+                    b = k;
                 }
-                b = k;
             }
         }
 
@@ -698,78 +822,103 @@ impl BlockPool {
     }
 
     /// Matches the longest cached full-block prefix of `prompt`, appending matched `BlockId`s
-    /// into `out_blocks` and canonical content ids into `out_cids` while counting revived blocks
-    /// (`ref_count == 0`). Does NOT mutate ref counts so the caller can check capacity atomically.
+    /// into `out_blocks` while counting revived blocks (`ref_count == 0`).
+    ///
+    /// On a full [`PrefixRun`] hit without further blocks, returns `Some(Arc<Vec<u64>>)` so
+    /// the caller shares the run's content ids with zero allocation; otherwise fills `out_cids`
+    /// and returns `None`.
     pub(crate) fn match_prefix_into(
         &mut self,
         namespace: u64,
         prompt: &[u32],
         out_blocks: &mut Vec<BlockId>,
         out_cids: &mut Vec<u64>,
-    ) -> (usize, u64, usize) {
+    ) -> (usize, u64, usize, Option<Arc<Vec<u64>>>) {
         let bs = self.block_size as usize;
         let full_blocks = prompt.len() / bs;
-        if full_blocks == 0 {
-            return (0, ROOT_CID, 0);
+        if self.registered == 0 || full_blocks == 0 {
+            return (0, ROOT_CID, 0, None);
         }
         let Some((b0, c0)) = self.lookup(namespace, ROOT_CID, &prompt[..bs]) else {
-            return (0, ROOT_CID, 0);
+            return (0, ROOT_CID, 0, None);
         };
-        let mut revive = usize::from(self.ref_count[b0 as usize] == 0);
+        let check_revive = self.cached_free > 0;
+        let mut revive = if check_revive {
+            usize::from(self.ref_count[b0 as usize] == 0)
+        } else {
+            0
+        };
         out_blocks.push(self.id_of(b0));
-        out_cids.push(c0);
         let mut cid = c0;
         let mut b = 1;
+        let mut shared_cids: Option<Arc<Vec<u64>>> = None;
 
         let mut drop_run = false;
-        if let Some(run) = self.runs.get_mut(&b0) {
-            if run.namespace == namespace {
-                let valid = Self::validate_run(run, &self.flags, &self.cold, bs, self.unregister_epoch);
-                if !valid {
-                    drop_run = true;
-                } else if prompt.len() >= run.tokens.len() && prompt[..run.tokens.len()] == run.tokens[..] {
-                    // Single SIMD memcmp matched the entire cached run.
-                    let n = run.blocks.len();
-                    for &idx in &run.blocks[1..n] {
-                        let iu = idx as usize;
-                        revive += usize::from(self.ref_count[iu] == 0);
-                        out_blocks.push(BlockId {
-                            index: idx,
-                            generation: self.generation[iu],
-                        });
+        let ridx = self.cold[b0 as usize].run_idx;
+        if ridx != NIL {
+            if let Some(run) = self.runs[ridx as usize].as_mut() {
+                if run.namespace == namespace {
+                    let valid = Self::validate_run(run, &self.flags, &self.cold, bs, self.unregister_epoch);
+                    if !valid {
+                        drop_run = true;
+                    } else if prompt.len() >= run.tokens.len() && prompt[..run.tokens.len()] == run.tokens[..]
+                    {
+                        // Single SIMD memcmp matched the entire cached run: zero-copy BlockIds & Arc cids!
+                        let n = run.blocks.len();
+                        out_blocks.extend_from_slice(&run.block_ids[1..n]);
+                        if check_revive {
+                            for &idx in &run.blocks[1..n] {
+                                revive += usize::from(self.ref_count[idx as usize] == 0);
+                            }
+                        }
+                        shared_cids = Some(Arc::clone(&run.cids));
+                        cid = run.cids[n - 1];
+                        b = n;
+                    } else {
+                        out_cids.push(c0);
+                        let max_check = full_blocks.min(run.blocks.len());
+                        let mut k = 1;
+                        while k < max_check
+                            && prompt[k * bs..(k + 1) * bs] == run.tokens[k * bs..(k + 1) * bs]
+                        {
+                            let idx = run.blocks[k];
+                            if check_revive {
+                                revive += usize::from(self.ref_count[idx as usize] == 0);
+                            }
+                            out_blocks.push(run.block_ids[k]);
+                            out_cids.push(run.cids[k]);
+                            cid = run.cids[k];
+                            k += 1;
+                        }
+                        b = k;
                     }
-                    out_cids.extend_from_slice(&run.cids[1..n]);
-                    cid = run.cids[n - 1];
-                    b = n;
                 } else {
-                    let max_check = full_blocks.min(run.blocks.len());
-                    let mut k = 1;
-                    while k < max_check && prompt[k * bs..(k + 1) * bs] == run.tokens[k * bs..(k + 1) * bs] {
-                        let idx = run.blocks[k];
-                        let iu = idx as usize;
-                        revive += usize::from(self.ref_count[iu] == 0);
-                        out_blocks.push(BlockId {
-                            index: idx,
-                            generation: self.generation[iu],
-                        });
-                        out_cids.push(run.cids[k]);
-                        cid = run.cids[k];
-                        k += 1;
-                    }
-                    b = k;
+                    out_cids.push(c0);
                 }
+            } else {
+                out_cids.push(c0);
             }
+        } else {
+            out_cids.push(c0);
         }
         if drop_run {
-            self.runs.remove(&b0);
+            self.free_run_for(b0);
+            if shared_cids.is_none() && out_cids.is_empty() {
+                out_cids.push(c0);
+            }
         }
 
         while b < full_blocks {
             let chunk = &prompt[b * bs..(b + 1) * bs];
             match self.lookup(namespace, cid, chunk) {
                 Some((idx, c)) => {
+                    if let Some(arc) = shared_cids.take() {
+                        out_cids.extend_from_slice(&arc);
+                    }
                     let iu = idx as usize;
-                    revive += usize::from(self.ref_count[iu] == 0);
+                    if check_revive {
+                        revive += usize::from(self.ref_count[iu] == 0);
+                    }
                     out_blocks.push(BlockId {
                         index: idx,
                         generation: self.generation[iu],
@@ -781,7 +930,7 @@ impl BlockPool {
                 None => break,
             }
         }
-        (b, cid, revive)
+        (b, cid, revive, shared_cids)
     }
 
     /// Registers owned block `index` with a **given** content id `cid`, used when restoring
@@ -950,9 +1099,11 @@ impl BlockPool {
         let parent_block = std::mem::replace(&mut self.cold[iu].parent_block, NIL);
         let parent_gen = std::mem::replace(&mut self.cold[iu].parent_gen, 0);
         self.cold[iu].child_count = 0;
+        self.cold[iu].access_count = 0;
+        self.cold[iu].priority = DEFAULT_PRIORITY;
         self.flags[iu] &= !FLAG_CACHED;
         self.unregister_epoch = self.unregister_epoch.wrapping_add(1);
-        self.runs.remove(&index);
+        self.free_run_for(index);
 
         if self.cid_to_block.get(&tag.cid).copied() == Some(index) {
             self.cid_to_block.remove(&tag.cid);
@@ -1201,6 +1352,24 @@ impl BlockPool {
         for (&cid, &idx) in &self.cid_to_block {
             if self.cold[idx as usize].cached.is_none_or(|t| t.cid != cid) {
                 return Err(format!("cid_to_block maps {cid} to block {idx} with wrong tag"));
+            }
+        }
+        for i in 0..n {
+            let ridx = self.cold[i].run_idx;
+            if ridx != NIL {
+                let ru = ridx as usize;
+                if ru >= self.runs.len() {
+                    return Err(format!("block {i}: run_idx {ridx} out of bounds"));
+                }
+                let run = self.runs[ru]
+                    .as_ref()
+                    .ok_or_else(|| format!("block {i}: run_idx {ridx} points at empty slot"))?;
+                if run.blocks.first().copied() != Some(i as u32) {
+                    return Err(format!("block {i}: run_idx {ridx} root mismatch"));
+                }
+                if self.cold[i].cached.is_none() {
+                    return Err(format!("uncached block {i} holds run_idx {ridx}"));
+                }
             }
         }
         Ok(())

@@ -17,6 +17,9 @@ degenerate-hash = []
 # interface, loading libcuda at runtime: building needs no CUDA toolkit, running needs an NVIDIA
 # driver. Bindings target the CUDA 12.0 driver API, so any driver supporting CUDA >= 12.0 works.
 cuda = ["cuda-api", "cudarc/dynamic-loading", "cudarc/cuda-12000"]
+# Optional hardware SIMD kernels (`core::arch` NEON/fcvtl on aarch64, AVX2/FMA on x86_64).
+# Zero external dependencies; default builds remain `#![forbid(unsafe_code)]`.
+simd = []
 # The same CUDA storage API without choosing how cudarc finds libcuda or which CUDA version its
 # bindings target. For embedding in a runtime that already depends on cudarc 0.19.10 and makes
 # those choices (Candle uses `dynamic-linking` + `cuda-version-from-build-system`); enabling `cuda`
