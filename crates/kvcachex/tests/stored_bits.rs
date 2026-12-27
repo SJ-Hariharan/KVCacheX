@@ -6,11 +6,11 @@ mod common;
 
 use std::cell::Cell;
 
-use common::{op, run_with};
+use common::{op, run_with_scale};
 use kvcachex::geometry::ModelGeometry;
 use kvcachex::offload::TierStats;
 use kvcachex::storage::{format, BlockLayout, Residency, StorageError};
-use kvcachex::{BlockCopy, BlockId, CacheConfig, CpuKvStorage, KvStorage, PagedKvCache, SeqId};
+use kvcachex::{BlockCopy, BlockId, BlockOrder, CacheConfig, CpuKvStorage, KvStorage, PagedKvCache, SeqId};
 use kvcachex::{SlotsRef, StorageFormat};
 use proptest::prelude::*;
 use proptest::test_runner::TestRunner;
@@ -20,9 +20,14 @@ fn bits(x: SlotsRef) -> Vec<u32> {
     match x {
         SlotsRef::F32(x) => x.iter().map(|x| x.to_bits()).collect(),
         SlotsRef::F16(x) | SlotsRef::BF16(x) => x.iter().map(|&x| x as u32).collect(),
+        SlotsRef::Fp8E4M3(x) => x.iter().map(|&x| x as u32).collect(),
         SlotsRef::Int8 { q, scales } => {
             let q = q.iter().map(|&q| q as u8 as u32);
             q.chain(scales.iter().map(|s| s.to_bits())).collect()
+        }
+        SlotsRef::Int4 { packed, scales, .. } => {
+            let p = packed.iter().map(|&b| b as u32);
+            p.chain(scales.iter().map(|s| s.to_bits())).collect()
         }
     }
 }
@@ -39,12 +44,26 @@ fn encoded(f: StorageFormat, x: &[f32], head_dim: usize) -> Vec<u32> {
             format::encode_bf16(x, &mut half);
             bits(SlotsRef::BF16(&half))
         }
+        StorageFormat::Fp8E4M3 => {
+            let mut bytes = vec![0u8; x.len()];
+            format::encode_fp8_e4m3(x, &mut bytes);
+            bits(SlotsRef::Fp8E4M3(&bytes))
+        }
         StorageFormat::Int8 => {
             let (mut q, mut scales) = (vec![0i8; x.len()], vec![0f32; x.len() / head_dim]);
             format::encode_int8(x, &mut q, &mut scales, head_dim);
             bits(SlotsRef::Int8 {
                 q: &q,
                 scales: &scales,
+            })
+        }
+        StorageFormat::Int4 => {
+            let (mut packed, mut scales) = (vec![0u8; x.len() / 2], vec![0f32; x.len() / head_dim]);
+            format::encode_int4(x, &mut packed, &mut scales, head_dim);
+            bits(SlotsRef::Int4 {
+                packed: &packed,
+                scales: &scales,
+                head_dim,
             })
         }
     }
@@ -124,27 +143,43 @@ impl KvStorage for ViaF32 {
 /// Runs random operations with pools of 5 to 9 blocks and tiers of 1 to 8, and checks the stored bits.
 fn check_format<S: KvStorage>(
     f: StorageFormat,
+    order: BlockOrder,
     storage: impl Fn(CpuKvStorage) -> S,
     host: impl Fn(&S) -> &CpuKvStorage,
 ) -> TierStats {
     let total = Cell::new(TierStats::default());
     let (copied, shared) = (Cell::new(0), Cell::new(0));
     let ops = (prop::collection::vec(op(), 1..200), 5u32..10, 1usize..9);
+    let large_scale = if f == StorageFormat::Fp8E4M3 { 100.0 } else { 1e4 };
     let mut runner = TestRunner::new(ProptestConfig::with_cases(256));
     let cases = runner.run(&ops, |(ops, pool, tier)| {
         let make = |g: &_, cfg: CacheConfig| {
-            let st = CpuKvStorage::try_with_format(g, cfg.block_size, cfg.num_blocks, f).unwrap();
+            let st = CpuKvStorage::try_with_options(g, cfg.block_size, cfg.num_blocks, f, order).unwrap();
             let mut c = PagedKvCache::with_storage(cfg, storage(st)).unwrap();
             c.enable_host_tier(tier).unwrap();
             c
         };
         let check = |c: &PagedKvCache<S>, seq: SeqId, p: usize, l: u32, k: &[f32], v: &[f32]| {
             let (block, slot) = c.manager().slot(seq, p).unwrap();
-            let (sk, sv) = host(c.storage()).read_slots_ref(block, slot, l, 1).unwrap();
-            // The harness geometry is `tiny`: head_dim 8.
-            bits(sk) == encoded(f, k, 8) && bits(sv) == encoded(f, v, 8)
+            let st = host(c.storage());
+            let (mut ek, mut ev) = (vec![0f32; k.len()], vec![0f32; v.len()]);
+            if order == BlockOrder::Nhd {
+                let (sk, sv) = st.read_slots_ref(block, slot, l, 1).unwrap();
+                bits(sk) == encoded(f, k, 8) && bits(sv) == encoded(f, v, 8)
+            } else {
+                // Hnd: verify per-head raw stored bits directly!
+                let hd = st.head_dim();
+                let mut ok = true;
+                for h in 0..st.num_kv_heads() {
+                    let (sk, sv) = st.read_head_slots_ref(block, slot, l, h, 1).unwrap();
+                    ok &= bits(sk) == encoded(f, &k[h * hd..(h + 1) * hd], hd)
+                        && bits(sv) == encoded(f, &v[h * hd..(h + 1) * hd], hd);
+                }
+                let _ = (&mut ek, &mut ev);
+                ok
+            }
         };
-        let c = run_with(ops, pool, true, make, check);
+        let c = run_with_scale(ops, pool, true, large_scale, make, check);
         let (t, mut sum) = (c.host_tier().unwrap().stats(), total.get());
         sum.restored_blocks += t.restored_blocks;
         sum.host_evictions += t.host_evictions;
@@ -159,10 +194,10 @@ fn check_format<S: KvStorage>(
     cases.unwrap();
     let t = total.get();
     let counts = [copied.get(), shared.get(), t.restored_blocks, t.host_evictions];
-    eprintln!("{f}: [copied, shared, restored, dropped from the tier] = {counts:?}");
+    eprintln!("{f} ({order:?}): [copied, shared, restored, dropped from the tier] = {counts:?}");
     assert!(
         counts.iter().all(|&n| n >= 100),
-        "{f}: a path hardly ran: {counts:?}"
+        "{f} ({order:?}): a path hardly ran: {counts:?}"
     );
     t
 }
@@ -170,8 +205,10 @@ fn check_format<S: KvStorage>(
 #[test]
 fn stored_bits_never_change() {
     for f in StorageFormat::ALL {
-        let t = check_format(f, |s| s, |s| s);
-        assert_eq!(t.restore_failures, 0);
+        for order in [BlockOrder::Nhd, BlockOrder::Hnd] {
+            let t = check_format(f, order, |s| s, |s| s);
+            assert_eq!(t.restore_failures, 0);
+        }
     }
 }
 
@@ -183,7 +220,7 @@ fn stored_bits_survive_a_tier_of_f32_that_sometimes_fails() {
             moves: Cell::new(0),
             period: Cell::new(5),
         };
-        let t = check_format(f, wrap, |s| &s.inner);
+        let t = check_format(f, BlockOrder::Nhd, wrap, |s| &s.inner);
         assert!(
             t.offload_failures > 50 && t.restore_failures > 20,
             "{f}: hardly a move failed: {t:?}"
@@ -308,8 +345,12 @@ fn a_refused_write_changes_nothing() {
     for (f, bad) in [
         (StorageFormat::F16, 7e4),
         (StorageFormat::BF16, f32::MAX),
+        (StorageFormat::Fp8E4M3, 500.0),
+        (StorageFormat::Fp8E4M3, f32::INFINITY),
         (StorageFormat::Int8, f32::NAN),
         (StorageFormat::Int8, f32::MAX),
+        (StorageFormat::Int4, f32::NAN),
+        (StorageFormat::Int4, f32::MAX),
     ] {
         let (mut c, seq, w) = four_slots(f);
         let good = vec![1.0; 4 * w];
@@ -318,10 +359,11 @@ fn a_refused_write_changes_nothing() {
         assert!(c.write_range(seq, 0, 0, &good, &v).is_err(), "{f} {bad}");
         assert!(c.write_range(seq, 0, 99, &good, &good).is_err());
         for run in c.read_runs(seq, 0, 0..4).unwrap() {
-            assert!(
-                bits(run.k).iter().chain(&bits(run.v)).all(|&b| b == 0),
-                "{f} {bad}"
-            );
+            let mut decoded = vec![0.0f32; run.k.len()];
+            run.k.decode_into(&mut decoded);
+            assert!(decoded.iter().all(|&x| x == 0.0), "{f} {bad} k");
+            run.v.decode_into(&mut decoded);
+            assert!(decoded.iter().all(|&x| x == 0.0), "{f} {bad} v");
         }
         c.write_range(seq, 0, 0, &good, &good).unwrap();
     }

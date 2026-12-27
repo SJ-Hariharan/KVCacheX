@@ -27,15 +27,18 @@ pub enum Kind {
     SharedPrefix,
     /// Parallel sampling: groups of 4 requests with an identical prompt.
     Parallel,
+    /// Speculative decoding workload with 4-token drafts and partial rollbacks.
+    Speculative,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 5] = [
+    pub const ALL: [Kind; 6] = [
         Kind::Short,
         Kind::Long,
         Kind::Mixed,
         Kind::SharedPrefix,
         Kind::Parallel,
+        Kind::Speculative,
     ];
 
     pub fn parse(s: &str) -> Option<Kind> {
@@ -45,6 +48,7 @@ impl Kind {
             "mixed" => Kind::Mixed,
             "shared-prefix" => Kind::SharedPrefix,
             "parallel" => Kind::Parallel,
+            "speculative" => Kind::Speculative,
             _ => return None,
         })
     }
@@ -55,6 +59,7 @@ impl Kind {
             Kind::Mixed => "mixed",
             Kind::SharedPrefix => "shared-prefix",
             Kind::Parallel => "parallel",
+            Kind::Speculative => "speculative",
         }
     }
     pub fn describe(self) -> &'static str {
@@ -66,6 +71,7 @@ impl Kind {
                 "4 system prompts of 1024 tok (Zipf-like 8:4:2:1) + unique U[32,256], output U[32,256], max_tokens 512"
             }
             Kind::Parallel => "groups of 4 identical prompts U[256,1024], output U[32,256], max_tokens 512",
+            Kind::Speculative => "shared 256-tok prefix + U[32,128], output U[32,128] (draft-and-verify)",
         }
     }
 }
@@ -140,6 +146,12 @@ pub fn generate(spec: &WorkloadSpec) -> Vec<Request> {
                 }
                 (p, rng.range(32, 256) as u32, 512)
             }
+            Kind::Speculative => {
+                let mut p = system_prompts[0][..256].to_vec();
+                let n = rng.range(32, 128);
+                p.extend(fresh(&mut rng, n));
+                (p, rng.range(32, 128) as u32, 256)
+            }
             Kind::Mixed => unreachable!(),
         };
         out.push(Request {
@@ -153,6 +165,63 @@ pub fn generate(spec: &WorkloadSpec) -> Vec<Request> {
         id += 1;
     }
     out
+}
+
+/// Zero-dependency JSONL trace loader.
+/// Each non-empty line expects fields like:
+/// `{"arrival":0,"ns":0,"prompt":[1,2,3],"output_len":64}`
+pub fn load_jsonl_trace(path: &str) -> Result<Vec<Request>, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+    let mut out = Vec::new();
+    for (line_no, raw) in text.lines().enumerate() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let arrival_step = extract_u64(line, "arrival").unwrap_or(0);
+        let namespace = extract_u64(line, "ns").unwrap_or(0);
+        let output_len = extract_u64(line, "output_len").unwrap_or(16) as u32;
+        let max_output = extract_u64(line, "max_output").unwrap_or(output_len as u64) as u32;
+        let prompt = extract_u32_array(line, "prompt")
+            .ok_or_else(|| format!("{path}:{}: missing or invalid `prompt` array", line_no + 1))?;
+        out.push(Request {
+            id: out.len() as u64,
+            arrival_step,
+            namespace,
+            prompt,
+            output_len,
+            max_output: max_output.max(output_len),
+        });
+    }
+    Ok(out)
+}
+
+fn find_field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    let needle = format!("\"{key}\"");
+    let pos = line.find(&needle)?;
+    let rest = line[pos + needle.len()..].trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    Some(rest)
+}
+
+fn extract_u64(line: &str, key: &str) -> Option<u64> {
+    let rest = find_field(line, key)?;
+    let end = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+    rest[..end].parse().ok()
+}
+
+fn extract_u32_array(line: &str, key: &str) -> Option<Vec<u32>> {
+    let rest = find_field(line, key)?.strip_prefix('[')?;
+    let end = rest.find(']')?;
+    let inner = rest[..end].trim();
+    if inner.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut vals = Vec::new();
+    for item in inner.split(',') {
+        vals.push(item.trim().parse::<u32>().ok()?);
+    }
+    Some(vals)
 }
 
 #[cfg(test)]

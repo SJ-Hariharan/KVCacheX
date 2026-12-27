@@ -8,21 +8,20 @@
 //! ```
 //!
 //! * **MHA** (multi-head attention): `num_kv_heads == num_query_heads`.
-//! * **GQA** (grouped-query attention, Ainslie et al. 2023): `1 < num_kv_heads < num_query_heads`;
-//!   several query heads share one KV head, shrinking the cache by `num_query_heads / num_kv_heads`.
+//! * **GQA** (grouped-query attention, Ainslie et al. 2023): `1 < num_kv_heads < num_query_heads`.
 //! * **MQA** (multi-query attention, Shazeer 2019): `num_kv_heads == 1`.
-//!
-//! Only `num_kv_heads` affects cache size; query heads do not. The estimate covers the
-//! KV tensors only. It excludes model weights, activations, allocator slack, and per-block
-//! metadata, which is listed separately by [`MemoryEstimate::metadata_bytes`].
+//! * **MLA** (multi-head latent attention, DeepSeek-V2/V3): stores a single compressed latent
+//!   vector `kv_lora_rank + qk_rope_head_dim` per token per layer instead of separate K/V heads.
+//! * **Hybrid sliding-window**: interleaves local sliding-window layers (capped at `window`
+//!   tokens) with full global-attention layers.
 
 use std::fmt;
 
 /// Element type of K/V values **for memory estimates**.
 ///
 /// This only sizes estimates (`kvx estimate`, the simulator's byte budget); it does not choose
-/// how a pool stores values; that is [`crate::StorageFormat`], whose int8 format also needs a scale per
-/// head vector ([`crate::KvStorage::storage_bytes`] counts it). There is no fp8 store.
+/// how a pool stores values; that is [`crate::StorageFormat`], whose int8/int4 formats also
+/// store one `f32` scale per head vector ([`crate::KvStorage::storage_bytes`] counts it).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DType {
     /// 32-bit floating-point element, four bytes.
@@ -31,20 +30,28 @@ pub enum DType {
     F16,
     /// 16-bit brain floating-point element, two bytes.
     BF16,
-    /// 8-bit float KV (e.g. E4M3); quantization scales are not counted.
+    /// 8-bit float KV (e.g. E4M3); one byte per element.
     Fp8,
     /// 8-bit integer KV quantization; quantization scales are not counted.
     Int8,
+    /// 4-bit integer KV quantization (0.5 bytes/element); scales are not counted.
+    Int4,
 }
 
 impl DType {
-    /// Element width used by estimates, in bytes.
-    pub const fn bytes(self) -> u64 {
+    /// Element width in bits.
+    pub const fn bits(self) -> u64 {
         match self {
-            DType::F32 => 4,
-            DType::F16 | DType::BF16 => 2,
-            DType::Fp8 | DType::Int8 => 1,
+            DType::F32 => 32,
+            DType::F16 | DType::BF16 => 16,
+            DType::Fp8 | DType::Int8 => 8,
+            DType::Int4 => 4,
         }
+    }
+
+    /// Element width in whole bytes (rounded up for `Int4`; prefer [`Self::bits`] for exact sizing).
+    pub const fn bytes(self) -> u64 {
+        self.bits().div_ceil(8)
     }
 
     /// Parses a supported dtype spelling, returning `None` for unknown names.
@@ -53,8 +60,9 @@ impl DType {
             "f32" | "fp32" | "float32" => Some(DType::F32),
             "f16" | "fp16" | "float16" | "half" => Some(DType::F16),
             "bf16" | "bfloat16" => Some(DType::BF16),
-            "fp8" | "f8" | "e4m3" => Some(DType::Fp8),
+            "fp8" | "f8" | "e4m3" | "fp8-e4m3" => Some(DType::Fp8),
             "int8" | "i8" => Some(DType::Int8),
+            "int4" | "i4" | "q4" => Some(DType::Int4),
             _ => None,
         }
     }
@@ -68,6 +76,7 @@ impl fmt::Display for DType {
             DType::BF16 => "bf16",
             DType::Fp8 => "fp8",
             DType::Int8 => "int8",
+            DType::Int4 => "int4",
         };
         f.write_str(s)
     }
@@ -85,6 +94,173 @@ pub enum AttentionKind {
     },
     /// One key/value head shared by multiple query heads.
     Mqa,
+}
+
+/// Per-layer attention type for heterogeneous / hybrid modern architectures.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum LayerAttention {
+    /// Full causal attention storing K and V for every token.
+    Full,
+    /// Local sliding-window attention (optionally keeping `sink_tokens` attention sinks).
+    SlidingWindow {
+        /// Window size in tokens.
+        window: u32,
+        /// Initial sink tokens retained outside the window.
+        sink_tokens: u32,
+    },
+    /// Multi-head latent attention (DeepSeek-V2/V3): one compressed vector per token.
+    Mla {
+        /// Low-rank KV latent dimension.
+        kv_lora_rank: u32,
+        /// Decoupled RoPE key dimension.
+        qk_rope_head_dim: u32,
+    },
+}
+
+/// Heterogeneous model geometry describing hybrid sliding-window / global and MLA models.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct HybridModelGeometry {
+    /// Human-readable model name.
+    pub name: String,
+    /// Query attention head count.
+    pub num_query_heads: u32,
+    /// Stored key/value head count for full/SWA layers.
+    pub num_kv_heads: u32,
+    /// Head dimension for full/SWA layers.
+    pub head_dim: u32,
+    /// Element dtype for byte estimates.
+    pub dtype: DType,
+    /// Attention configuration of each transformer layer.
+    pub layers: Vec<LayerAttention>,
+}
+
+impl HybridModelGeometry {
+    /// Total KV bytes required by one sequence of `seq_len` tokens.
+    pub fn total_bytes_at_seq_len(&self, seq_len: u64) -> u64 {
+        let bits = self.dtype.bits();
+        let full_per_tok_bits = 2 * self.num_kv_heads as u64 * self.head_dim as u64 * bits;
+        let mut total_bits = 0u64;
+        for layer in &self.layers {
+            total_bits += match *layer {
+                LayerAttention::Full => seq_len * full_per_tok_bits,
+                LayerAttention::SlidingWindow { window, sink_tokens } => {
+                    let cap = (window as u64).saturating_add(sink_tokens as u64);
+                    seq_len.min(cap) * full_per_tok_bits
+                }
+                LayerAttention::Mla {
+                    kv_lora_rank,
+                    qk_rope_head_dim,
+                } => {
+                    let latent = kv_lora_rank as u64 + qk_rope_head_dim as u64;
+                    seq_len * latent * bits
+                }
+            };
+        }
+        total_bits.div_ceil(8)
+    }
+
+    /// Average KV bytes per token for a sequence of `seq_len` tokens.
+    pub fn bytes_per_token_at_seq_len(&self, seq_len: u64) -> f64 {
+        if seq_len == 0 {
+            0.0
+        } else {
+            self.total_bytes_at_seq_len(seq_len) as f64 / seq_len as f64
+        }
+    }
+
+    /// Baseline KV bytes if every layer stored full un-compressed K and V for all `seq_len` tokens.
+    pub fn full_baseline_bytes_at_seq_len(&self, seq_len: u64) -> u64 {
+        let bits = 2
+            * self.layers.len() as u64
+            * self.num_kv_heads as u64
+            * self.head_dim as u64
+            * self.dtype.bits();
+        (seq_len * bits).div_ceil(8)
+    }
+
+    /// Fraction of memory saved relative to standard full-attention layers (`0.0..1.0`).
+    pub fn savings_vs_full(&self, seq_len: u64) -> f64 {
+        let base = self.full_baseline_bytes_at_seq_len(seq_len);
+        if base == 0 {
+            0.0
+        } else {
+            1.0 - self.total_bytes_at_seq_len(seq_len) as f64 / base as f64
+        }
+    }
+
+    /// Built-in hybrid and MLA presets.
+    pub fn preset(name: &str) -> Option<Self> {
+        Some(match name {
+            "gemma-3-27b" => {
+                // 62 layers, 5:1 local sliding window (1024) : global full attention.
+                let layers = (0..62)
+                    .map(|i| {
+                        if (i + 1) % 6 == 0 {
+                            LayerAttention::Full
+                        } else {
+                            LayerAttention::SlidingWindow {
+                                window: 1024,
+                                sink_tokens: 0,
+                            }
+                        }
+                    })
+                    .collect();
+                HybridModelGeometry {
+                    name: "gemma-3-27b".into(),
+                    num_query_heads: 32,
+                    num_kv_heads: 16,
+                    head_dim: 128,
+                    dtype: DType::F16,
+                    layers,
+                }
+            }
+            "llama-4-scout" => {
+                // 48 layers, 3:1 interleaved local (8192) : global full attention.
+                let layers = (0..48)
+                    .map(|i| {
+                        if (i + 1) % 4 == 0 {
+                            LayerAttention::Full
+                        } else {
+                            LayerAttention::SlidingWindow {
+                                window: 8192,
+                                sink_tokens: 0,
+                            }
+                        }
+                    })
+                    .collect();
+                HybridModelGeometry {
+                    name: "llama-4-scout".into(),
+                    num_query_heads: 40,
+                    num_kv_heads: 8,
+                    head_dim: 128,
+                    dtype: DType::F16,
+                    layers,
+                }
+            }
+            "deepseek-v3" => {
+                // 61 MLA layers: latent kv_lora_rank=512 + qk_rope_head_dim=64 (576 floats/tok/layer).
+                let layers = vec![
+                    LayerAttention::Mla {
+                        kv_lora_rank: 512,
+                        qk_rope_head_dim: 64,
+                    };
+                    61
+                ];
+                HybridModelGeometry {
+                    name: "deepseek-v3".into(),
+                    num_query_heads: 128,
+                    num_kv_heads: 128,
+                    head_dim: 128,
+                    dtype: DType::F16,
+                    layers,
+                }
+            }
+            _ => return None,
+        })
+    }
+
+    /// Names accepted by [`Self::preset`].
+    pub const PRESETS: &'static [&'static str] = &["gemma-3-27b", "llama-4-scout", "deepseek-v3"];
 }
 
 /// The model dimensions that determine KV-cache size.
@@ -138,9 +314,10 @@ impl ModelGeometry {
         self.num_kv_heads as u64 * self.head_dim as u64
     }
 
-    /// Bytes of K+V for one token across all layers.
+    /// Bytes of K+V for one token across all layers (exact for 4-bit `Int4` as well).
     pub const fn bytes_per_token(&self) -> u64 {
-        2 * self.num_layers as u64 * self.kv_elems_per_token_per_layer() * self.dtype.bytes()
+        let bits = 2 * self.num_layers as u64 * self.kv_elems_per_token_per_layer() * self.dtype.bits();
+        bits.div_ceil(8)
     }
 
     /// Bytes of K+V for one block of `block_size` token slots.
@@ -174,6 +351,13 @@ impl ModelGeometry {
             "mistral-7b" => g("mistral-7b", 32, 32, 8, 128),
             // MQA: 32 layers, 71 query heads, 1 KV head, head_dim 64.
             "falcon-7b" => g("falcon-7b", 32, 71, 1, 64),
+            // Qwen2.5 GQA presets.
+            "qwen2.5-7b" => g("qwen2.5-7b", 28, 28, 4, 128),
+            "qwen2.5-72b" => g("qwen2.5-72b", 80, 64, 8, 128),
+            // Gemma-3-27B nominal full-KV geometry (see HybridModelGeometry for 5:1 SWA savings).
+            "gemma-3-27b" => g("gemma-3-27b", 62, 32, 16, 128),
+            // DeepSeek-V3 MLA: 61 layers, compressed 576-dim latent vector (512 + 64 RoPE).
+            "deepseek-v3-mla" => g("deepseek-v3-mla", 61, 128, 1, 576),
             // Tiny configuration for tests and CPU storage demos.
             "tiny" => g("tiny", 2, 4, 2, 8),
             _ => return None,
@@ -187,6 +371,10 @@ impl ModelGeometry {
         "llama-3-70b",
         "mistral-7b",
         "falcon-7b",
+        "qwen2.5-7b",
+        "qwen2.5-72b",
+        "gemma-3-27b",
+        "deepseek-v3-mla",
         "tiny",
     ];
 }
@@ -259,7 +447,6 @@ mod tests {
 
     #[test]
     fn llama2_7b_is_512_kib_per_token() {
-        // 2 * 32 layers * 32 heads * 128 dim * 2 bytes = 524,288 B, the widely cited ~0.5 MB/token.
         let g = ModelGeometry::preset("llama-2-7b").unwrap();
         assert_eq!(g.bytes_per_token(), 524_288);
         assert_eq!(g.attention_kind(), AttentionKind::Mha);
@@ -268,7 +455,7 @@ mod tests {
     #[test]
     fn gqa_and_mqa_shrink_the_cache() {
         let l3 = ModelGeometry::preset("llama-3-8b").unwrap();
-        assert_eq!(l3.bytes_per_token(), 131_072); // 4x smaller than MHA Llama-2-7B
+        assert_eq!(l3.bytes_per_token(), 131_072);
         assert_eq!(l3.attention_kind(), AttentionKind::Gqa { group_size: 4 });
         let f = ModelGeometry::preset("falcon-7b").unwrap();
         assert_eq!(f.bytes_per_token(), 2 * 32 * 64 * 2);
@@ -280,6 +467,19 @@ mod tests {
         for p in ModelGeometry::PRESETS {
             ModelGeometry::preset(p).unwrap().validate().unwrap();
         }
+        for p in HybridModelGeometry::PRESETS {
+            let h = HybridModelGeometry::preset(p).unwrap();
+            assert!(h.savings_vs_full(32_768) > 0.5, "{p} should save >50% at 32k");
+        }
+    }
+
+    #[test]
+    fn int4_is_half_of_int8() {
+        let mut g8 = ModelGeometry::preset("llama-3-8b").unwrap();
+        g8.dtype = DType::Int8;
+        let mut g4 = g8.clone();
+        g4.dtype = DType::Int4;
+        assert_eq!(g4.bytes_per_token() * 2, g8.bytes_per_token());
     }
 
     #[test]
@@ -304,13 +504,19 @@ mod tests {
 
     #[test]
     fn dtype_parse_roundtrip() {
-        for d in [DType::F32, DType::F16, DType::BF16, DType::Fp8, DType::Int8] {
+        for d in [
+            DType::F32,
+            DType::F16,
+            DType::BF16,
+            DType::Fp8,
+            DType::Int8,
+            DType::Int4,
+        ] {
             assert_eq!(DType::parse(&d.to_string()), Some(d));
         }
         assert_eq!(DType::parse("nope"), None);
-        // Regression (audit L7): "int8" used to parse as Fp8.
         assert_eq!(DType::parse("int8"), Some(DType::Int8));
         assert_eq!(DType::parse("i8"), Some(DType::Int8));
-        assert_eq!(DType::Int8.bytes(), 1);
+        assert_eq!(DType::parse("q4"), Some(DType::Int4));
     }
 }

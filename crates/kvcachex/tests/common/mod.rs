@@ -21,8 +21,15 @@ use proptest::prelude::*;
 pub const BS: u32 = 4;
 
 /// K and V (`width` values each) that write number `write` stores for the last token of `prefix`: mostly in
-/// [-2, 2), some all (signed) zero, some subnormal, some large.
-fn kv_vectors(ns: u64, prefix: &[u32], write: u64, layer: u32, width: usize) -> (Vec<f32>, Vec<f32>) {
+/// [-2, 2), some all (signed) zero, some subnormal, some large (capped at `large_scale`).
+fn kv_vectors(
+    ns: u64,
+    prefix: &[u32],
+    write: u64,
+    layer: u32,
+    width: usize,
+    large_scale: f32,
+) -> (Vec<f32>, Vec<f32>) {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ ns ^ write.wrapping_mul(0xd6e8_feb8_6659_fd93);
     for &t in prefix {
         h = (h ^ t as u64).wrapping_mul(0x100_0000_01b3);
@@ -38,7 +45,7 @@ fn kv_vectors(ns: u64, prefix: &[u32], write: u64, layer: u32, width: usize) -> 
         let scale = match next() {
             x if x < -1.8 => 0.0,
             x if x < -1.6 => 1e-38,
-            x if x < -1.4 => 1e4,
+            x if x < -1.4 => large_scale,
             _ => 1.0,
         };
         (0..width).map(|_| next() * scale).collect()
@@ -77,6 +84,11 @@ pub enum Op {
     Fork {
         who: usize,
     },
+    /// Truncates a sequence back by `drop` tokens (may land inside a cached full block!).
+    Truncate {
+        who: usize,
+        drop: usize,
+    },
     Release {
         who: usize,
     },
@@ -92,6 +104,7 @@ pub fn op() -> impl Strategy<Value = Op> {
         6 => (any::<usize>(), 1usize..7).prop_map(|(who, n)| Op::AppendKnown { who, n }),
         12 => any::<usize>().prop_map(|who| Op::Compute { who }),
         5 => any::<usize>().prop_map(|who| Op::Fork { who }),
+        4 => (any::<usize>(), 1usize..6).prop_map(|(who, drop)| Op::Truncate { who, drop }),
         22 => any::<usize>().prop_map(|who| Op::Release { who }),
         1 => Just(Op::ClearCache),
     ]
@@ -138,7 +151,13 @@ impl Model {
 }
 
 /// Writes all uncomputed positions of sequence `i`, in runs of 1 to 6 positions.
-fn compute_all<S: KvStorage>(c: &mut PagedKvCache<S>, layers: u32, i: usize, model: &mut Model) {
+fn compute_all<S: KvStorage>(
+    c: &mut PagedKvCache<S>,
+    layers: u32,
+    i: usize,
+    model: &mut Model,
+    large_scale: f32,
+) {
     let mut s = model.seqs[i].clone();
     let toks = c.manager().tokens(s.id).unwrap().to_vec();
     let from = c.manager().computed(s.id).unwrap();
@@ -151,7 +170,14 @@ fn compute_all<S: KvStorage>(c: &mut PagedKvCache<S>, layers: u32, i: usize, mod
             let n = (1 + (write as usize + p) % 6).min(toks.len() - p);
             let (mut k, mut v) = (Vec::new(), Vec::new());
             for q in p..p + n {
-                let (kq, vq) = kv_vectors(s.ns, &toks[..=q], write, l, c.storage().token_width());
+                let (kq, vq) = kv_vectors(
+                    s.ns,
+                    &toks[..=q],
+                    write,
+                    l,
+                    c.storage().token_width(),
+                    large_scale,
+                );
                 k.extend(kq);
                 v.extend(vq);
             }
@@ -184,11 +210,12 @@ fn holds<S: KvStorage>(
     (seq, ns): (SeqId, u64),
     p: usize,
     write: u64,
+    large_scale: f32,
     check: &impl Check<S>,
 ) -> bool {
     let toks = &c.manager().tokens(seq).unwrap()[..=p];
     (0..layers).all(|l| {
-        let (k, v) = kv_vectors(ns, toks, write, l, c.storage().token_width());
+        let (k, v) = kv_vectors(ns, toks, write, l, c.storage().token_width(), large_scale);
         check(c, seq, p, l, &k, &v)
     })
 }
@@ -201,6 +228,7 @@ fn find_writes<S: KvStorage>(
     at: (SeqId, u64),
     cached: usize,
     model: &Model,
+    large_scale: f32,
     check: &impl Check<S>,
 ) -> Vec<u64> {
     let toks = c.manager().tokens(at.0).unwrap();
@@ -212,7 +240,7 @@ fn find_writes<S: KvStorage>(
         let is_held = |c2: &&Vec<u64>| {
             (0..)
                 .zip(*c2)
-                .all(|(i, &w)| holds(c, layers, at, start + i, w, check))
+                .all(|(i, &w)| holds(c, layers, at, start + i, w, large_scale, check))
         };
         writes.extend(
             copies
@@ -224,7 +252,13 @@ fn find_writes<S: KvStorage>(
     writes
 }
 
-fn verify<S: KvStorage>(c: &PagedKvCache<S>, layers: u32, model: &Model, check: &impl Check<S>) {
+fn verify<S: KvStorage>(
+    c: &PagedKvCache<S>,
+    layers: u32,
+    model: &Model,
+    large_scale: f32,
+    check: &impl Check<S>,
+) {
     c.manager().check_invariants().unwrap();
     if let Some(t) = c.host_tier() {
         t.check_invariants().unwrap();
@@ -233,7 +267,7 @@ fn verify<S: KvStorage>(c: &PagedKvCache<S>, layers: u32, model: &Model, check: 
         assert_eq!(s.writes.len(), c.manager().computed(s.id).unwrap());
         for (p, &w) in s.writes.iter().enumerate() {
             assert!(
-                holds(c, layers, (s.id, s.ns), p, w, check),
+                holds(c, layers, (s.id, s.ns), p, w, large_scale, check),
                 "corrupt KV: {} pos {p}",
                 s.id
             );
@@ -256,6 +290,22 @@ pub fn run_with<S, F>(
     ops: Vec<Op>,
     num_blocks: u32,
     prefix: bool,
+    make: F,
+    check: impl Check<S>,
+) -> PagedKvCache<S>
+where
+    S: KvStorage,
+    F: FnOnce(&ModelGeometry, CacheConfig) -> PagedKvCache<S>,
+{
+    run_with_scale(ops, num_blocks, prefix, 1e4, make, check)
+}
+
+/// [`run_with`] with a custom `large_scale` bound (used for `Fp8E4M3` whose max finite is 448).
+pub fn run_with_scale<S, F>(
+    ops: Vec<Op>,
+    num_blocks: u32,
+    prefix: bool,
+    large_scale: f32,
     make: F,
     check: impl Check<S>,
 ) -> PagedKvCache<S>
@@ -300,7 +350,8 @@ where
                         assert_eq!(a.cached_tokens % BS as usize, 0);
                         assert!(a.cached_tokens <= prompt.len());
                         assert_eq!(free_before - c.manager().num_free_blocks(), need);
-                        let writes = find_writes(&c, layers, (a.seq, ns), a.cached_tokens, &m, &check);
+                        let writes =
+                            find_writes(&c, layers, (a.seq, ns), a.cached_tokens, &m, large_scale, &check);
                         m.seqs.push(Seq {
                             id: a.seq,
                             ns,
@@ -346,7 +397,7 @@ where
             }
             Op::Compute { who } => {
                 if let Some(i) = pick(who, &m) {
-                    compute_all(&mut c, layers, i, &mut m);
+                    compute_all(&mut c, layers, i, &mut m, large_scale);
                 }
             }
             Op::Fork { who } => {
@@ -354,7 +405,7 @@ where
                     let seq = m.seqs[i].id;
                     if c.manager().computed(seq).unwrap() < c.manager().len(seq).unwrap() {
                         assert!(matches!(c.fork(seq), Err(CacheError::NotFullyComputed { .. })));
-                        compute_all(&mut c, layers, i, &mut m);
+                        compute_all(&mut c, layers, i, &mut m, large_scale);
                     }
                     match c.fork(seq) {
                         Ok(child) => {
@@ -375,6 +426,16 @@ where
                     }
                 }
             }
+            Op::Truncate { who, drop } => {
+                if let Some(i) = pick(who, &m) {
+                    let seq = m.seqs[i].id;
+                    let len = c.manager().len(seq).unwrap();
+                    let new_len = len.saturating_sub(drop);
+                    c.truncate(seq, new_len).unwrap();
+                    m.seqs[i].writes.truncate(new_len);
+                    assert_eq!(c.manager().len(seq).unwrap(), new_len);
+                }
+            }
             Op::Release { who } => {
                 if let Some(i) = pick(who, &m) {
                     let seq = m.seqs.swap_remove(i).id;
@@ -386,14 +447,14 @@ where
                 let cached_free = c.manager().pool().num_cached_free();
                 assert_eq!(c.clear_prefix_cache(), cached_free);
                 assert_eq!(c.manager().pool().num_cached_free(), 0);
-                // Prefixes held only by free blocks are gone; owned ones stay findable.
-                m.blocks.clear();
-                for s in m.seqs.clone() {
-                    m.publish(&s, c.manager().tokens(s.id).unwrap());
-                }
+                // Keep entries that remain live & registered in the pool (including cached full
+                // blocks still referenced after a partial truncate).
+                let mgr = c.manager();
+                m.blocks
+                    .retain(|(ns, pref), _| mgr.cached_prefix_len(*ns, pref) == pref.len());
             }
         }
-        verify(&c, layers, &m, &check);
+        verify(&c, layers, &m, large_scale, &check);
     }
 
     for s in m.seqs.drain(..) {

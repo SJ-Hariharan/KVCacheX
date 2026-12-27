@@ -1,9 +1,11 @@
 use std::fmt;
 
-use crate::manager::SeqId;
+use crate::manager::{PinId, SeqId};
 use crate::storage::StorageError;
+use crate::swap::SwappedSeqId;
 
-/// Errors returned by [`crate::CacheManager`]. A failed operation leaves the manager unchanged.
+/// Errors returned by [`crate::CacheManager`] and [`crate::PagedKvCache`].
+/// A failed operation leaves the manager unchanged.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CacheError {
     /// Not enough free blocks. `needed` counts blocks the operation must take from the free
@@ -16,6 +18,17 @@ pub enum CacheError {
     },
     /// The sequence handle does not identify a live sequence.
     UnknownSequence(SeqId),
+    /// The pin handle does not identify an active prefix pin.
+    UnknownPin(PinId),
+    /// The swapped sequence handle does not identify a swapped-out sequence.
+    UnknownSwappedSequence(SwappedSeqId),
+    /// Live swap tier does not have enough capacity for the sequence.
+    SwapCapacityExceeded {
+        /// Blocks required in the swap tier.
+        needed: usize,
+        /// Blocks currently free in the swap tier.
+        available: usize,
+    },
     /// `mark_computed` went backwards or past the sequence length.
     InvalidComputed {
         /// Affected sequence.
@@ -25,6 +38,15 @@ pub enum CacheError {
         /// Previously recorded computed-token count.
         computed: usize,
         /// Current sequence length in tokens.
+        len: usize,
+    },
+    /// `truncate` requested a length past the sequence's current length.
+    InvalidTruncate {
+        /// Affected sequence.
+        seq: SeqId,
+        /// Requested new length.
+        requested: usize,
+        /// Current sequence length.
         len: usize,
     },
     /// `fork` requires all tokens of the parent to be computed, so the child never shares
@@ -55,6 +77,8 @@ pub enum CacheError {
     },
     /// The storage backend rejected or failed an operation.
     Storage(StorageError),
+    /// Persistent disk tier error (I/O failure or manifest mismatch).
+    Disk(String),
     /// An earlier fatal storage error poisoned the cache; its contents cannot be trusted.
     Poisoned(StorageError),
     /// Cache identity check failed ([`crate::identity`]).
@@ -79,6 +103,14 @@ impl fmt::Display for CacheError {
                 write!(f, "out of KV blocks: need {needed}, {available} available")
             }
             CacheError::UnknownSequence(s) => write!(f, "unknown sequence {s}"),
+            CacheError::UnknownPin(p) => write!(f, "unknown pin {p}"),
+            CacheError::UnknownSwappedSequence(s) => write!(f, "unknown swapped sequence {s}"),
+            CacheError::SwapCapacityExceeded { needed, available } => {
+                write!(
+                    f,
+                    "swap tier full: need {needed} blocks, {available} available"
+                )
+            }
             CacheError::InvalidComputed {
                 seq,
                 requested,
@@ -88,6 +120,14 @@ impl fmt::Display for CacheError {
                 f,
                 "invalid computed count {requested} for {seq} (computed {computed}, len {len})"
             ),
+            CacheError::InvalidTruncate {
+                seq,
+                requested,
+                len,
+            } => write!(
+                f,
+                "cannot truncate {seq} to {requested} tokens (current len {len})"
+            ),
             CacheError::NotFullyComputed { seq, computed, len } => {
                 write!(f, "cannot fork {seq}: only {computed}/{len} tokens computed")
             }
@@ -95,9 +135,13 @@ impl fmt::Display for CacheError {
                 write!(f, "position {pos} out of range for {seq} (len {len})")
             }
             CacheError::ReadOnlyPosition { seq, pos } => {
-                write!(f, "position {pos} of {seq} is already computed and read-only")
+                write!(
+                    f,
+                    "position {pos} of {seq} is already computed and read-only"
+                )
             }
             CacheError::Storage(e) => write!(f, "storage: {e}"),
+            CacheError::Disk(m) => write!(f, "disk tier: {m}"),
             CacheError::Poisoned(e) => write!(f, "cache poisoned by earlier storage failure: {e}"),
             CacheError::Identity(e) => write!(f, "identity: {e}"),
             CacheError::StorageMismatch {

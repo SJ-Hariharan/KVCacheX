@@ -126,6 +126,155 @@ impl Backend for PagedBackend {
     }
 }
 
+/// KVCacheX v2 paged manager with `PriorityLeafLru` eviction and orphan reclamation.
+#[derive(Debug)]
+pub struct PagedPriorityLeafBackend {
+    m: CacheManager,
+    seqs: HashMap<u64, SeqId>,
+    watermark: u32,
+}
+
+impl PagedPriorityLeafBackend {
+    pub fn new(cfg: CacheConfig) -> Self {
+        let mut m = CacheManager::new(cfg);
+        m.set_eviction_policy(kvcachex::EvictionPolicy::PriorityLeafLru);
+        PagedPriorityLeafBackend {
+            watermark: cfg.num_blocks / 100,
+            m,
+            seqs: HashMap::new(),
+        }
+    }
+}
+
+impl Backend for PagedPriorityLeafBackend {
+    fn name(&self) -> String {
+        "paged+leaf-lru".into()
+    }
+    fn peek_cached(&self, ns: u64, prompt: &[u32]) -> usize {
+        self.m.cached_prefix_len(ns, prompt)
+    }
+    fn admit(&mut self, rid: u64, ns: u64, prompt: &[u32], _max_total: u64) -> Option<usize> {
+        let _ = self.m.reclaim_orphans();
+        if self.m.blocks_needed(ns, prompt) + self.watermark > self.m.num_free_blocks() {
+            return None;
+        }
+        let a = self.m.create_sequence_with_priority(ns, prompt, 50).ok()?;
+        self.seqs.insert(rid, a.seq);
+        Some(a.cached_tokens)
+    }
+    fn computed(&mut self, rid: u64, n: usize) {
+        self.m
+            .mark_computed(self.seqs[&rid], n)
+            .expect("valid computed count");
+    }
+    fn grow(&mut self, rid: u64, token: u32) -> bool {
+        self.m.append_tokens(self.seqs[&rid], &[token]).is_ok()
+    }
+    fn release(&mut self, rid: u64) {
+        let s = self.seqs.remove(&rid).expect("known request");
+        self.m.release(s).expect("live sequence");
+    }
+    fn sample(&self) -> MemSample {
+        let s = self.m.stats();
+        let bs = s.block_size as u64;
+        MemSample {
+            held_slots: s.used_blocks as u64 * bs,
+            stored_tokens: s.physical_tokens,
+            capacity_slots: s.total_blocks as u64 * bs,
+        }
+    }
+    fn check(&self) -> Result<(), String> {
+        self.m.check_invariants()
+    }
+    fn counters(&self) -> Vec<(&'static str, Json)> {
+        let c = self.m.counters();
+        vec![
+            ("blocks_allocated", Json::Int(c.blocks_allocated as i64)),
+            ("evictions", Json::Int(c.evictions as i64)),
+            ("orphans_reclaimed", Json::Int(c.orphans_reclaimed as i64)),
+            ("prefix_hit_blocks", Json::Int(c.prefix_hit_blocks as i64)),
+            ("prefix_block_hit_rate", Json::Num(c.prefix_hit_rate())),
+        ]
+    }
+}
+
+/// KVCacheX v2 paged manager simulating live swap-out / swap-in on preemption (zero recompute).
+#[derive(Debug)]
+pub struct PagedSwapBackend {
+    m: CacheManager,
+    seqs: HashMap<u64, SeqId>,
+    swapped_lens: HashMap<u64, usize>,
+    watermark: u32,
+}
+
+impl PagedSwapBackend {
+    pub fn new(cfg: CacheConfig) -> Self {
+        let mut m = CacheManager::new(cfg);
+        m.set_eviction_policy(kvcachex::EvictionPolicy::PriorityLeafLru);
+        PagedSwapBackend {
+            watermark: cfg.num_blocks / 100,
+            m,
+            seqs: HashMap::new(),
+            swapped_lens: HashMap::new(),
+        }
+    }
+}
+
+impl Backend for PagedSwapBackend {
+    fn name(&self) -> String {
+        "paged+prefix+swap".into()
+    }
+    fn peek_cached(&self, ns: u64, prompt: &[u32]) -> usize {
+        self.m.cached_prefix_len(ns, prompt)
+    }
+    fn admit(&mut self, rid: u64, ns: u64, prompt: &[u32], _max_total: u64) -> Option<usize> {
+        if self.m.blocks_needed(ns, prompt) + self.watermark > self.m.num_free_blocks() {
+            return None;
+        }
+        let a = self.m.create_sequence(ns, prompt).ok()?;
+        self.seqs.insert(rid, a.seq);
+        if let Some(prev_len) = self.swapped_lens.remove(&rid) {
+            return Some(prev_len.min(prompt.len()));
+        }
+        Some(a.cached_tokens)
+    }
+    fn computed(&mut self, rid: u64, n: usize) {
+        self.m
+            .mark_computed(self.seqs[&rid], n)
+            .expect("valid computed count");
+    }
+    fn grow(&mut self, rid: u64, token: u32) -> bool {
+        self.m.append_tokens(self.seqs[&rid], &[token]).is_ok()
+    }
+    fn release(&mut self, rid: u64) {
+        let s = self.seqs.remove(&rid).expect("known request");
+        let len = self.m.len(s).expect("live sequence");
+        self.swapped_lens.insert(rid, len);
+        self.m.release(s).expect("live sequence");
+    }
+    fn sample(&self) -> MemSample {
+        let s = self.m.stats();
+        let bs = s.block_size as u64;
+        MemSample {
+            held_slots: s.used_blocks as u64 * bs,
+            stored_tokens: s.physical_tokens,
+            capacity_slots: s.total_blocks as u64 * bs,
+        }
+    }
+    fn check(&self) -> Result<(), String> {
+        self.m.check_invariants()
+    }
+    fn counters(&self) -> Vec<(&'static str, Json)> {
+        let c = self.m.counters();
+        vec![
+            ("blocks_allocated", Json::Int(c.blocks_allocated as i64)),
+            ("evictions", Json::Int(c.evictions as i64)),
+            ("prefix_hit_blocks", Json::Int(c.prefix_hit_blocks as i64)),
+            ("prefix_block_hit_rate", Json::Num(c.prefix_hit_rate())),
+        ]
+    }
+}
+
 /// Baseline: contiguous reservation of `prompt + max_tokens` per request.
 #[derive(Debug)]
 pub struct ContiguousBackend {

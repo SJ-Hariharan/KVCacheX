@@ -252,6 +252,9 @@ impl Args {
     pub fn opt(&self, k: &str) -> Option<&str> {
         self.map.get(k).map(String::as_str)
     }
+    pub fn flag(&self, k: &str) -> bool {
+        self.map.contains_key(k)
+    }
     pub fn num<T: std::str::FromStr>(&self, k: &str, default: T) -> Result<T, String> {
         match self.map.get(k) {
             None => Ok(default),

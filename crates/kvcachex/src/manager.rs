@@ -9,13 +9,25 @@
 //! 3. [`CacheManager::mark_computed`] records progress. Only *full, computed* blocks are
 //!    published to the prefix cache. The engine vouches that it wrote all of their KV: a skipped layer
 //!    would publish whatever the block held before.
-//! 4. [`CacheManager::append_tokens`] reserves slots for decoded tokens, copying a shared
-//!    partial tail block first (copy-on-write) when a fork shares it.
-//! 5. [`CacheManager::fork`] shares every block with a new sequence (parallel sampling, beam search).
-//! 6. [`CacheManager::release`] drops references. Blocks that reach zero references keep
-//!    their cached content until the space is needed.
+//! 4. [`CacheManager::append_tokens`] reserves slots for decoded tokens, copying a shared or
+//!    cached partial tail block first (copy-on-write).
+//! 5. [`CacheManager::fork`] and [`CacheManager::fork_at`] share blocks with a new sequence
+//!    (parallel sampling, beam search, speculative tree branching).
+//! 6. [`CacheManager::truncate`] and [`CacheManager::rollback`] rewind a sequence (speculative
+//!    rejection, edit/retry).
+//! 7. [`CacheManager::release`] drops references. Blocks that reach zero references keep
+//!    their cached content until evicted per the active [`EvictionPolicy`].
 //!
 //! Every fallible operation checks capacity before mutating, so on `Err` nothing changed.
+//!
+//! # Performance
+//!
+//! * Sequences are stored in a generational slab (`SeqSlot`) instead of a `HashMap`, making
+//!   every handle lookup a single array index with zero hashing.
+//! * Sequence token lists are stored in `Arc<Vec<u32>>`, so `fork` shares them with zero copy
+//!   and `append_tokens` mutates in place while unshared (`Arc::make_mut`).
+//! * Prefix admission uses the pool's epoch-validated radix run cache to match full-block
+//!   prefixes with a single exact slice comparison (`memcmp`).
 //!
 //! # Write safety
 //!
@@ -25,26 +37,61 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::Arc;
 
 use crate::error::CacheError;
-use crate::pool::{BlockId, BlockPool, ROOT_CID};
+use crate::pool::{BlockId, BlockPool, EvictionPolicy, DEFAULT_PRIORITY, ROOT_CID};
 use crate::stats::{CacheStats, Counters};
 
-/// Sequence handle. Ids are never reused, so a released handle can never resolve to a
-/// different sequence.
+const SEQ_NIL: u32 = u32::MAX;
+
+/// Generational sequence handle. Packs `(generation << 32) | slot_index`.
+/// Stale handles from released sequences are rejected after slot reuse.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SeqId(u64);
 
 impl SeqId {
+    #[inline]
+    const fn pack(gen: u32, idx: u32) -> Self {
+        SeqId(((gen as u64) << 32) | (idx as u64))
+    }
+    #[inline]
+    const fn gen(self) -> u32 {
+        (self.0 >> 32) as u32
+    }
+    #[inline]
+    const fn idx(self) -> usize {
+        (self.0 & 0xffff_ffff) as usize
+    }
     /// Returns the opaque integer representation of this handle.
     pub const fn raw(self) -> u64 {
         self.0
+    }
+    pub(crate) const fn from_raw_internal(v: u64) -> Self {
+        SeqId(v)
     }
 }
 
 impl fmt::Display for SeqId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "seq#{}", self.0)
+    }
+}
+
+/// Handle to an active prefix pin created by [`CacheManager::pin_prefix`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct PinId(u64);
+
+impl PinId {
+    /// Returns the opaque integer representation of this handle.
+    pub const fn raw(self) -> u64 {
+        self.0
+    }
+}
+
+impl fmt::Display for PinId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "pin#{}", self.0)
     }
 }
 
@@ -93,6 +140,17 @@ pub(crate) struct EvictedBlock {
     pub tokens: Vec<u32>,
 }
 
+/// Snapshot of sequence metadata used by live swap-out.
+#[derive(Debug, Clone)]
+pub(crate) struct SequenceSnapshot {
+    pub namespace: u64,
+    pub tokens: Vec<u32>,
+    pub blocks: Vec<BlockId>,
+    pub computed: usize,
+    pub published_cids: Vec<u64>,
+    pub priority: u8,
+}
+
 /// Result of admitting a new sequence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Admission {
@@ -108,24 +166,38 @@ pub struct Admission {
 #[derive(Debug, Clone)]
 struct Sequence {
     namespace: u64,
-    tokens: Vec<u32>,
+    tokens: Arc<Vec<u32>>,
     blocks: Vec<BlockId>,
     computed: usize,
     /// Leading blocks already published to (or matched in) the prefix cache.
     published_blocks: usize,
+    /// Content ids of the published leading blocks (`len == published_blocks`).
+    published_cids: Vec<u64>,
     /// Content id of the last published block (chain parent for the next one).
     last_cid: u64,
+    /// Retention priority (`0..=100`).
+    priority: u8,
 }
 
-/// Paged KV-cache manager: block tables, sharing, prefix caching and eviction.
+#[derive(Debug)]
+enum SeqSlot {
+    Occupied { gen: u32, seq: Sequence },
+    Vacant { gen: u32, next_free: u32 },
+}
+
+/// Paged KV-cache manager: block tables, sharing, prefix caching, eviction policies,
+/// pinning, truncation/rollback, and swap metadata.
 ///
 /// Not internally synchronized; wrap it in [`crate::SharedCacheManager`] to share across threads.
 #[derive(Debug)]
 pub struct CacheManager {
     cfg: CacheConfig,
     pool: BlockPool,
-    seqs: HashMap<u64, Sequence>,
-    next_seq: u64,
+    slots: Vec<SeqSlot>,
+    free_seq_head: u32,
+    live_seqs: usize,
+    pins: HashMap<PinId, Vec<BlockId>>,
+    next_pin: u64,
     peak_used: u32,
     counters: Counters,
     record_evictions: bool,
@@ -138,8 +210,11 @@ impl CacheManager {
         CacheManager {
             cfg,
             pool: BlockPool::new(cfg.num_blocks, cfg.block_size),
-            seqs: HashMap::new(),
-            next_seq: 1,
+            slots: Vec::new(),
+            free_seq_head: SEQ_NIL,
+            live_seqs: 0,
+            pins: HashMap::new(),
+            next_pin: 1,
             peak_used: 0,
             counters: Counters::default(),
             record_evictions: false,
@@ -148,38 +223,127 @@ impl CacheManager {
     }
 
     /// Returns this manager's immutable configuration.
+    #[inline]
     pub fn config(&self) -> CacheConfig {
         self.cfg
     }
     /// Returns read-only access to physical block metadata.
+    #[inline]
     pub fn pool(&self) -> &BlockPool {
         &self.pool
     }
     /// Number of currently unreferenced blocks, including cached blocks.
+    #[inline]
     pub fn num_free_blocks(&self) -> u32 {
         self.pool.num_free()
     }
     /// Returns accumulated operation counters.
+    #[inline]
     pub fn counters(&self) -> &Counters {
         &self.counters
     }
     /// Number of live sequences.
+    #[inline]
     pub fn num_sequences(&self) -> usize {
-        self.seqs.len()
+        self.live_seqs
+    }
+    /// Number of active prefix pins.
+    #[inline]
+    pub fn num_pins(&self) -> usize {
+        self.pins.len()
+    }
+    /// Returns the active eviction policy.
+    #[inline]
+    pub fn eviction_policy(&self) -> EvictionPolicy {
+        self.pool.eviction_policy()
+    }
+    /// Changes the pool's eviction policy.
+    pub fn set_eviction_policy(&mut self, policy: EvictionPolicy) {
+        self.pool.set_eviction_policy(policy);
     }
 
+    /// Reclaims unreachable cached free blocks whose non-root parent was evicted.
+    pub fn reclaim_orphans(&mut self) -> u32 {
+        let n = self.pool.reclaim_orphans();
+        self.counters.orphans_reclaimed += n as u64;
+        n
+    }
+
+    #[inline]
     fn bs(&self) -> usize {
         self.cfg.block_size as usize
     }
 
+    #[inline]
     fn seq(&self, id: SeqId) -> Result<&Sequence, CacheError> {
-        self.seqs.get(&id.0).ok_or(CacheError::UnknownSequence(id))
+        match self.slots.get(id.idx()) {
+            Some(SeqSlot::Occupied { gen, seq }) if *gen == id.gen() => Ok(seq),
+            _ => Err(CacheError::UnknownSequence(id)),
+        }
     }
 
+    #[inline]
+    fn seq_mut(&mut self, id: SeqId) -> Result<&mut Sequence, CacheError> {
+        match self.slots.get_mut(id.idx()) {
+            Some(SeqSlot::Occupied { gen, seq }) if *gen == id.gen() => Ok(seq),
+            _ => Err(CacheError::UnknownSequence(id)),
+        }
+    }
+
+    fn insert_seq(&mut self, seq: Sequence) -> SeqId {
+        self.live_seqs += 1;
+        if self.free_seq_head != SEQ_NIL {
+            let idx = self.free_seq_head;
+            let (gen, next) = match &self.slots[idx as usize] {
+                SeqSlot::Vacant { gen, next_free } => (*gen, *next_free),
+                SeqSlot::Occupied { .. } => unreachable!("free list points at occupied slot"),
+            };
+            self.free_seq_head = next;
+            self.slots[idx as usize] = SeqSlot::Occupied { gen, seq };
+            SeqId::pack(gen, idx)
+        } else {
+            let idx = self.slots.len() as u32;
+            let gen = 1u32;
+            self.slots.push(SeqSlot::Occupied { gen, seq });
+            SeqId::pack(gen, idx)
+        }
+    }
+
+    fn remove_seq(&mut self, id: SeqId) -> Result<Sequence, CacheError> {
+        let idx = id.idx();
+        let next_gen = match self.slots.get(idx) {
+            Some(SeqSlot::Occupied { gen, .. }) if *gen == id.gen() => {
+                let g = gen.wrapping_add(1);
+                if g == 0 {
+                    1
+                } else {
+                    g
+                }
+            }
+            _ => return Err(CacheError::UnknownSequence(id)),
+        };
+        let prev_free = self.free_seq_head;
+        let old = std::mem::replace(
+            &mut self.slots[idx],
+            SeqSlot::Vacant {
+                gen: next_gen,
+                next_free: prev_free,
+            },
+        );
+        self.free_seq_head = idx as u32;
+        self.live_seqs -= 1;
+        match old {
+            SeqSlot::Occupied { seq, .. } => Ok(seq),
+            SeqSlot::Vacant { .. } => unreachable!("checked occupied"),
+        }
+    }
+
+    #[inline]
     fn note_peak(&mut self) {
         self.peak_used = self.peak_used.max(self.pool.num_used());
     }
 
+    #[inline]
     fn take_fresh(&mut self) -> BlockId {
         let fresh = self
             .pool
@@ -223,82 +387,97 @@ impl CacheManager {
         Ok((s.last_cid, s.published_blocks))
     }
 
-    /// Marks the next `cids.len()` full blocks of `seq` as computed and publishes them with the
-    /// given content ids. For restoring blocks whose K/V the caller has just written from an
-    /// offload tier entry with that cid, whose parent is the sequence's current chain end.
-    ///
-    /// Requires `computed == published_blocks * block_size` (nothing computed past the chain)
-    /// and the blocks to be full prompt blocks. On `Err` nothing changed.
-    pub(crate) fn publish_restored(&mut self, seq: SeqId, cids: &[u64]) -> Result<(), CacheError> {
-        let bs = self.bs();
-        let s = self.seq(seq)?;
-        let first = s.published_blocks;
-        let end = (first + cids.len()) * bs;
-        if !self.cfg.enable_prefix_caching || s.computed != first * bs || end > s.tokens.len() {
-            return Err(CacheError::InvalidComputed {
-                seq,
-                requested: end,
-                computed: s.computed,
-                len: s.tokens.len(),
-            });
+    /// Published content ids of `seq`.
+    #[allow(dead_code)]
+    pub(crate) fn published_cids(&self, seq: SeqId) -> Result<&[u64], CacheError> {
+        Ok(&self.seq(seq)?.published_cids)
+    }
+
+    /// Namespace of `seq`.
+    pub(crate) fn namespace(&self, seq: SeqId) -> Result<u64, CacheError> {
+        Ok(self.seq(seq)?.namespace)
+    }
+
+    /// Retention priority of `seq`.
+    pub fn sequence_priority(&self, seq: SeqId) -> Result<u8, CacheError> {
+        Ok(self.seq(seq)?.priority)
+    }
+
+    /// Updates retention priority (`0..=100`, clamped) for `seq` and all blocks it holds.
+    pub fn set_sequence_priority(&mut self, seq: SeqId, priority: u8) -> Result<(), CacheError> {
+        let p = priority.min(100);
+        let blocks: Vec<u32> = {
+            let s = self.seq_mut(seq)?;
+            s.priority = p;
+            s.blocks.iter().map(|b| b.index()).collect()
+        };
+        for idx in blocks {
+            self.pool.set_block_priority(idx, p);
         }
-        let s = self.seqs.get_mut(&seq.0).expect("checked");
-        for (i, &cid) in cids.iter().enumerate() {
-            let b = first + i;
-            let idx = s.blocks[b].index();
-            debug_assert_eq!(self.pool.ref_count(idx), 1, "restore target must be exclusive");
-            let toks = &s.tokens[b * bs..(b + 1) * bs];
-            s.last_cid = self
-                .pool
-                .register_with_cid(idx, s.namespace, s.last_cid, toks, cid);
-            if self.pool.is_cached(idx) {
-                self.counters.blocks_registered += 1;
-            }
-            s.published_blocks += 1;
-        }
-        s.computed = end;
         Ok(())
     }
 
-    /// Number of blocks a prompt of `prompt` tokens would take from the free queue right now,
-    /// accounting for prefix hits. Read-only; useful for admission control.
-    pub fn blocks_needed(&self, namespace: u64, prompt: &[u32]) -> u32 {
-        let (hits, _) = self.match_prefix(namespace, prompt);
-        let total = prompt.len().div_ceil(self.bs());
-        let revive = hits.iter().filter(|&&i| self.pool.ref_count(i) == 0).count();
-        (total - hits.len() + revive) as u32
+    /// Snapshot of `seq` metadata for live swap-out.
+    pub(crate) fn sequence_snapshot(&self, seq: SeqId) -> Result<SequenceSnapshot, CacheError> {
+        let s = self.seq(seq)?;
+        Ok(SequenceSnapshot {
+            namespace: s.namespace,
+            tokens: (*s.tokens).clone(),
+            blocks: s.blocks.clone(),
+            computed: s.computed,
+            published_cids: s.published_cids.clone(),
+            priority: s.priority,
+        })
     }
 
-    /// Prompt tokens that would be served from the prefix cache right now. Read-only.
-    pub fn cached_prefix_len(&self, namespace: u64, prompt: &[u32]) -> usize {
-        self.match_prefix(namespace, prompt).0.len() * self.bs()
+    /// Marks `swaps_out` counter.
+    pub(crate) fn record_swap_out(&mut self) {
+        self.counters.swaps_out += 1;
     }
 
-    /// Longest chain of cached full blocks matching the start of `prompt`.
-    fn match_prefix(&self, namespace: u64, prompt: &[u32]) -> (Vec<u32>, u64) {
-        let mut hits = Vec::new();
-        let mut cid = ROOT_CID;
+    /// Marks speculative acceptance/rejection counters.
+    pub(crate) fn record_speculative(&mut self, accepted: usize, rejected: usize) {
+        self.counters.speculative_accepted += accepted as u64;
+        self.counters.speculative_rejected += rejected as u64;
+    }
+
+    /// Re-admits a swapped-out sequence, relinking only leading primary blocks whose resident
+    /// content id matches `published_cids` exactly (preserving strict bit-identity).
+    /// Returns `(new_seq_id, blocks_to_import: Vec<(swap_slot, primary_block)>, relinked_count)`.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn admit_for_swap_in(
+        &mut self,
+        namespace: u64,
+        tokens: Vec<u32>,
+        computed: usize,
+        published_cids: Vec<u64>,
+        priority: u8,
+    ) -> Result<(SeqId, Vec<(usize, BlockId)>, usize), CacheError> {
+        let bs = self.bs();
+        let total = tokens.len().div_ceil(bs);
+        let mut matched: Vec<(u32, u64)> = Vec::new();
         if self.cfg.enable_prefix_caching {
-            for chunk in prompt.chunks_exact(self.bs()) {
-                match self.pool.lookup(namespace, cid, chunk) {
-                    Some((idx, c)) => {
-                        hits.push(idx);
-                        cid = c;
+            let mut parent_cid = ROOT_CID;
+            for (b, &want_cid) in published_cids.iter().enumerate() {
+                if (b + 1) * bs > tokens.len() {
+                    break;
+                }
+                let chunk = &tokens[b * bs..(b + 1) * bs];
+                match self.pool.lookup(namespace, parent_cid, chunk) {
+                    Some((idx, got_cid)) if got_cid == want_cid => {
+                        matched.push((idx, got_cid));
+                        parent_cid = got_cid;
                     }
-                    None => break,
+                    _ => break,
                 }
             }
         }
-        (hits, cid)
-    }
-
-    /// Admits a sequence with the given prompt, sharing cached prefix blocks.
-    pub fn create_sequence(&mut self, namespace: u64, prompt: &[u32]) -> Result<Admission, CacheError> {
-        let bs = self.bs();
-        let (hits, last_cid) = self.match_prefix(namespace, prompt);
-        let total = prompt.len().div_ceil(bs);
-        let revive = hits.iter().filter(|&&i| self.pool.ref_count(i) == 0).count();
-        let needed = (total - hits.len() + revive) as u32;
+        let revive = matched
+            .iter()
+            .filter(|&&(idx, _)| self.pool.ref_count(idx) == 0)
+            .count();
+        let fresh_needed = total - matched.len();
+        let needed = (fresh_needed + revive) as u32;
         if needed > self.pool.num_free() {
             self.counters.allocation_failures += 1;
             return Err(CacheError::OutOfBlocks {
@@ -307,44 +486,340 @@ impl CacheManager {
             });
         }
 
-        // Pin hits first so allocating fresh blocks cannot evict them.
         let mut blocks = Vec::with_capacity(total);
-        for &i in &hits {
-            if self.pool.incref(i) {
+        let mut kept_cids = Vec::with_capacity(matched.len());
+        let mut last_cid = ROOT_CID;
+        for &(idx, cid) in &matched {
+            if self.pool.incref(idx) {
                 self.counters.prefix_revived_blocks += 1;
             }
-            blocks.push(self.pool.id_of(i));
+            blocks.push(self.pool.id_of(idx));
+            kept_cids.push(cid);
+            last_cid = cid;
         }
-        for b in hits.len()..total {
+        let relinked = matched.len();
+        let mut imports = Vec::with_capacity(fresh_needed);
+        for b in relinked..total {
+            let id = self.take_fresh();
+            let filled = (tokens.len() - b * bs).min(bs) as u32;
+            self.pool.set_filled(id.index(), filled);
+            self.pool.set_block_priority(id.index(), priority);
+            blocks.push(id);
+            imports.push((b, id));
+        }
+
+        // Caller will import KV bytes into `blocks[relinked..total]` before exposing the seq;
+        // set computed to `relinked * bs` until `finish_swap_in` restores the full computed/cids.
+        let id = self.insert_seq(Sequence {
+            namespace,
+            tokens: Arc::new(tokens),
+            blocks,
+            computed: relinked * bs,
+            published_blocks: relinked,
+            published_cids: kept_cids,
+            last_cid,
+            priority: priority.min(100),
+        });
+        let _ = computed;
+        self.counters.sequences_created += 1;
+        self.counters.swaps_in += 1;
+        self.note_peak();
+        Ok((id, imports, relinked))
+    }
+
+    /// Finalizes a swap-in after all imported blocks have been written to storage.
+    pub(crate) fn finish_swap_in(
+        &mut self,
+        seq: SeqId,
+        computed: usize,
+        published_cids: &[u64],
+    ) -> Result<(), CacheError> {
+        let bs = self.bs();
+        let enable_prefix = self.cfg.enable_prefix_caching;
+        let idx_slot = self.seq_slot_idx(seq)?;
+        let pool = &mut self.pool;
+        let counters = &mut self.counters;
+        let SeqSlot::Occupied { seq: s, .. } = &mut self.slots[idx_slot] else {
+            unreachable!("validated");
+        };
+        let start = s.published_blocks;
+        if enable_prefix && start < published_cids.len() {
+            let tokens = Arc::clone(&s.tokens);
+            let ns = s.namespace;
+            for (i, &cid) in published_cids[start..].iter().enumerate() {
+                let b = start + i;
+                if (b + 1) * bs > tokens.len() || (b + 1) * bs > computed {
+                    break;
+                }
+                let idx = s.blocks[b].index();
+                let toks = &tokens[b * bs..(b + 1) * bs];
+                let got = pool.register_with_cid(idx, ns, s.last_cid, toks, cid);
+                if pool.is_cached(idx) {
+                    counters.blocks_registered += 1;
+                }
+                s.last_cid = got;
+                s.published_cids.push(got);
+                s.published_blocks += 1;
+            }
+            if s.published_blocks >= 2 {
+                let bidx: Vec<u32> = s.blocks[..s.published_blocks].iter().map(|b| b.index()).collect();
+                pool.record_prefix_run(ns, &bidx, &s.published_cids, &tokens[..s.published_blocks * bs]);
+            }
+        }
+        s.computed = computed.min(s.tokens.len());
+        Ok(())
+    }
+
+    #[inline]
+    fn seq_slot_idx(&self, id: SeqId) -> Result<usize, CacheError> {
+        match self.slots.get(id.idx()) {
+            Some(SeqSlot::Occupied { gen, .. }) if *gen == id.gen() => Ok(id.idx()),
+            _ => Err(CacheError::UnknownSequence(id)),
+        }
+    }
+
+    /// Marks the next `cids.len()` full blocks of `seq` as computed and publishes them with the
+    /// given content ids. For restoring blocks whose K/V the caller has just written from an
+    /// offload tier entry with that cid, whose parent is the sequence's current chain end.
+    ///
+    /// Requires `computed == published_blocks * block_size` (nothing computed past the chain)
+    /// and the blocks to be full prompt blocks. On `Err` nothing changed.
+    pub(crate) fn publish_restored(&mut self, seq: SeqId, cids: &[u64]) -> Result<(), CacheError> {
+        let bs = self.bs();
+        let enable_prefix = self.cfg.enable_prefix_caching;
+        let idx_slot = self.seq_slot_idx(seq)?;
+        let s = match &self.slots[idx_slot] {
+            SeqSlot::Occupied { seq: s, .. } => s,
+            _ => unreachable!("validated"),
+        };
+        let first = s.published_blocks;
+        let end = (first + cids.len()) * bs;
+        if !enable_prefix || s.computed != first * bs || end > s.tokens.len() {
+            return Err(CacheError::InvalidComputed {
+                seq,
+                requested: end,
+                computed: s.computed,
+                len: s.tokens.len(),
+            });
+        }
+        let pool = &mut self.pool;
+        let counters = &mut self.counters;
+        let SeqSlot::Occupied { seq: s, .. } = &mut self.slots[idx_slot] else {
+            unreachable!("validated");
+        };
+        let tokens = Arc::clone(&s.tokens);
+        for (i, &cid) in cids.iter().enumerate() {
+            let b = first + i;
+            let idx = s.blocks[b].index();
+            debug_assert_eq!(pool.ref_count(idx), 1, "restore target must be exclusive");
+            let toks = &tokens[b * bs..(b + 1) * bs];
+            let got = pool.register_with_cid(idx, s.namespace, s.last_cid, toks, cid);
+            if pool.is_cached(idx) {
+                counters.blocks_registered += 1;
+            }
+            s.last_cid = got;
+            s.published_cids.push(got);
+            s.published_blocks += 1;
+        }
+        s.computed = end;
+        if s.published_blocks >= 2 {
+            let bidx: Vec<u32> = s.blocks[..s.published_blocks].iter().map(|b| b.index()).collect();
+            pool.record_prefix_run(
+                s.namespace,
+                &bidx,
+                &s.published_cids,
+                &tokens[..s.published_blocks * bs],
+            );
+        }
+        Ok(())
+    }
+
+    /// Marks the next `count` full blocks of `seq` as computed and publishes them with fresh
+    /// content ids (used when restoring from the content-addressed persistent disk tier).
+    pub(crate) fn publish_restored_fresh(&mut self, seq: SeqId, count: usize) -> Result<(), CacheError> {
+        let bs = self.bs();
+        let enable_prefix = self.cfg.enable_prefix_caching;
+        let idx_slot = self.seq_slot_idx(seq)?;
+        let s = match &self.slots[idx_slot] {
+            SeqSlot::Occupied { seq: s, .. } => s,
+            _ => unreachable!("validated"),
+        };
+        let first = s.published_blocks;
+        let end = (first + count) * bs;
+        if !enable_prefix || s.computed != first * bs || end > s.tokens.len() {
+            return Err(CacheError::InvalidComputed {
+                seq,
+                requested: end,
+                computed: s.computed,
+                len: s.tokens.len(),
+            });
+        }
+        let pool = &mut self.pool;
+        let counters = &mut self.counters;
+        let SeqSlot::Occupied { seq: s, .. } = &mut self.slots[idx_slot] else {
+            unreachable!("validated");
+        };
+        let tokens = Arc::clone(&s.tokens);
+        for i in 0..count {
+            let b = first + i;
+            let idx = s.blocks[b].index();
+            debug_assert_eq!(pool.ref_count(idx), 1, "restore target must be exclusive");
+            let toks = &tokens[b * bs..(b + 1) * bs];
+            let was_cached = pool.is_cached(idx);
+            let got = pool.register(idx, s.namespace, s.last_cid, toks);
+            if !was_cached && pool.is_cached(idx) {
+                counters.blocks_registered += 1;
+            }
+            s.last_cid = got;
+            s.published_cids.push(got);
+            s.published_blocks += 1;
+        }
+        s.computed = end;
+        if s.published_blocks >= 2 {
+            let bidx: Vec<u32> = s.blocks[..s.published_blocks].iter().map(|b| b.index()).collect();
+            pool.record_prefix_run(
+                s.namespace,
+                &bidx,
+                &s.published_cids,
+                &tokens[..s.published_blocks * bs],
+            );
+        }
+        Ok(())
+    }
+
+    /// Number of blocks a prompt of `prompt` tokens would take from the free queue right now,
+    /// accounting for prefix hits. Read-only; useful for admission control.
+    pub fn blocks_needed(&self, namespace: u64, prompt: &[u32]) -> u32 {
+        let (hits, _) = if self.cfg.enable_prefix_caching {
+            self.pool.match_prefix_readonly(namespace, prompt)
+        } else {
+            (Vec::new(), ROOT_CID)
+        };
+        let total = prompt.len().div_ceil(self.bs());
+        let revive = hits.iter().filter(|&&i| self.pool.ref_count(i) == 0).count();
+        (total - hits.len() + revive) as u32
+    }
+
+    /// Prompt tokens that would be served from the prefix cache right now. Read-only.
+    pub fn cached_prefix_len(&self, namespace: u64, prompt: &[u32]) -> usize {
+        if !self.cfg.enable_prefix_caching {
+            return 0;
+        }
+        self.pool.match_prefix_readonly(namespace, prompt).0.len() * self.bs()
+    }
+
+    /// Pins the currently cached full-block prefix matching `prompt` so it cannot be evicted
+    /// until [`Self::unpin_prefix`] is called. Returns `(PinId, pinned_tokens)`.
+    pub fn pin_prefix(&mut self, namespace: u64, prompt: &[u32]) -> Result<(PinId, usize), CacheError> {
+        let bs = self.bs();
+        let mut pinned = Vec::new();
+        let mut cids = Vec::new();
+        let revive = if self.cfg.enable_prefix_caching {
+            let (_, _, r) = self
+                .pool
+                .match_prefix_into(namespace, prompt, &mut pinned, &mut cids);
+            r
+        } else {
+            0
+        };
+        if revive as u32 > self.pool.num_free() {
+            self.counters.allocation_failures += 1;
+            return Err(CacheError::OutOfBlocks {
+                needed: revive as u32,
+                available: self.pool.num_free(),
+            });
+        }
+        for &b in &pinned {
+            if self.pool.incref(b.index()) {
+                self.counters.prefix_revived_blocks += 1;
+            }
+        }
+        let tokens = pinned.len() * bs;
+        let id = PinId(self.next_pin);
+        self.next_pin += 1;
+        self.pins.insert(id, pinned);
+        self.counters.pins += 1;
+        self.note_peak();
+        Ok((id, tokens))
+    }
+
+    /// Releases a pin created by [`Self::pin_prefix`].
+    pub fn unpin_prefix(&mut self, pin: PinId) -> Result<(), CacheError> {
+        let blocks = self.pins.remove(&pin).ok_or(CacheError::UnknownPin(pin))?;
+        for &b in blocks.iter().rev() {
+            self.pool.decref(b);
+        }
+        Ok(())
+    }
+
+    /// Admits a sequence with default retention priority, sharing cached prefix blocks.
+    pub fn create_sequence(&mut self, namespace: u64, prompt: &[u32]) -> Result<Admission, CacheError> {
+        self.create_sequence_with_priority(namespace, prompt, DEFAULT_PRIORITY)
+    }
+
+    /// Admits a sequence with retention `priority` (`0..=100`, clamped), sharing cached prefix blocks.
+    pub fn create_sequence_with_priority(
+        &mut self,
+        namespace: u64,
+        prompt: &[u32],
+        priority: u8,
+    ) -> Result<Admission, CacheError> {
+        let bs = self.bs();
+        let total = prompt.len().div_ceil(bs);
+        let mut blocks = Vec::with_capacity(total);
+        let mut published_cids = Vec::with_capacity(total);
+        let (hit_len, last_cid, revive) = if self.cfg.enable_prefix_caching {
+            self.pool
+                .match_prefix_into(namespace, prompt, &mut blocks, &mut published_cids)
+        } else {
+            (0, ROOT_CID, 0)
+        };
+        let needed = (total - hit_len + revive) as u32;
+        if needed > self.pool.num_free() {
+            self.counters.allocation_failures += 1;
+            return Err(CacheError::OutOfBlocks {
+                needed,
+                available: self.pool.num_free(),
+            });
+        }
+
+        // Pin hits first so allocating fresh blocks cannot evict them (hot SoA only!).
+        let priority = priority.min(100);
+        for &b in &blocks[..hit_len] {
+            if self.pool.incref_hit(b.index()) {
+                self.counters.prefix_revived_blocks += 1;
+            }
+        }
+        for b in hit_len..total {
             let id = self.take_fresh();
             let filled = (prompt.len() - b * bs).min(bs) as u32;
             self.pool.set_filled(id.index(), filled);
+            if priority != DEFAULT_PRIORITY {
+                self.pool.set_block_priority(id.index(), priority);
+            }
             blocks.push(id);
         }
 
-        let cached_tokens = hits.len() * bs;
+        let cached_tokens = hit_len * bs;
         let c = &mut self.counters;
         c.sequences_created += 1;
         c.prompt_tokens += prompt.len() as u64;
         if self.cfg.enable_prefix_caching {
             c.prefix_query_blocks += (prompt.len() / bs) as u64;
-            c.prefix_hit_blocks += hits.len() as u64;
+            c.prefix_hit_blocks += hit_len as u64;
             c.prefix_hit_tokens += cached_tokens as u64;
         }
 
-        let id = SeqId(self.next_seq);
-        self.next_seq += 1;
-        self.seqs.insert(
-            id.0,
-            Sequence {
-                namespace,
-                tokens: prompt.to_vec(),
-                blocks,
-                computed: cached_tokens,
-                published_blocks: hits.len(),
-                last_cid,
-            },
-        );
+        let id = self.insert_seq(Sequence {
+            namespace,
+            tokens: Arc::new(prompt.to_vec()),
+            blocks,
+            computed: cached_tokens,
+            published_blocks: hit_len,
+            published_cids,
+            last_cid,
+            priority,
+        });
         self.note_peak();
         Ok(Admission {
             seq: id,
@@ -354,18 +829,22 @@ impl CacheManager {
 
     /// Reserves slots for `tokens` at the end of the sequence. Returns the block copies the storage must
     /// perform before any other call to this manager (non-empty only when a fork shares the partial tail
-    /// block; see [`BlockCopy`]).
+    /// block or the tail block is cached after a truncation; see [`BlockCopy`]).
     pub fn append_tokens(&mut self, seq: SeqId, tokens: &[u32]) -> Result<Vec<BlockCopy>, CacheError> {
         let bs = self.bs();
-        let s = self.seq(seq)?;
-        let len = s.tokens.len();
-        let tail_partial_shared = len % bs != 0
-            && s.blocks
-                .last()
-                .is_some_and(|b| self.pool.ref_count(b.index()) > 1)
-            && !tokens.is_empty();
-        let new_blocks = (len + tokens.len()).div_ceil(bs) - s.blocks.len();
-        let needed = (new_blocks + tail_partial_shared as usize) as u32;
+        let (len, tail_partial_immutable, new_blocks, priority) = {
+            let s = self.seq(seq)?;
+            let len = s.tokens.len();
+            let tail_immutable = len % bs != 0
+                && s.blocks.last().is_some_and(|b| {
+                    let i = b.index();
+                    self.pool.ref_count(i) > 1 || self.pool.is_cached(i)
+                })
+                && !tokens.is_empty();
+            let new_blocks = (len + tokens.len()).div_ceil(bs) - s.blocks.len();
+            (len, tail_immutable, new_blocks, s.priority)
+        };
+        let needed = (new_blocks + usize::from(tail_partial_immutable)) as u32;
         if needed > self.pool.num_free() {
             self.counters.allocation_failures += 1;
             return Err(CacheError::OutOfBlocks {
@@ -375,70 +854,193 @@ impl CacheManager {
         }
 
         let mut copies = Vec::new();
-        if tail_partial_shared {
+        if tail_partial_immutable {
             let dst = self.take_fresh();
-            let s = self.seqs.get_mut(&seq.0).expect("checked");
+            let s = self.seq_mut(seq).expect("checked");
             let src = *s.blocks.last().expect("partial tail exists");
             let slots = (len % bs) as u32;
             *s.blocks.last_mut().expect("partial tail exists") = dst;
             self.pool.set_filled(dst.index(), slots);
+            if priority != DEFAULT_PRIORITY {
+                self.pool.set_block_priority(dst.index(), priority);
+            }
             self.pool.decref(src);
             self.counters.cow_copies += 1;
             copies.push(BlockCopy { src, dst, slots });
         }
-        for _ in 0..new_blocks {
-            let id = self.take_fresh();
-            self.seqs.get_mut(&seq.0).expect("checked").blocks.push(id);
+        if new_blocks > 0 {
+            let mut fresh = Vec::with_capacity(new_blocks);
+            for _ in 0..new_blocks {
+                let id = self.take_fresh();
+                if priority != DEFAULT_PRIORITY {
+                    self.pool.set_block_priority(id.index(), priority);
+                }
+                fresh.push(id);
+            }
+            self.seq_mut(seq).expect("checked").blocks.extend(fresh);
         }
-        let s = self.seqs.get_mut(&seq.0).expect("checked");
-        s.tokens.extend_from_slice(tokens);
-        // Update fill levels of every block touched by the append.
-        let first = len / bs;
-        let new_len = s.tokens.len();
-        let touched: Vec<(u32, u32)> = (first..s.blocks.len())
-            .map(|b| (s.blocks[b].index(), (new_len - b * bs).min(bs) as u32))
-            .collect();
-        for (idx, filled) in touched {
-            self.pool.set_filled(idx, filled);
+        let idx_slot = self.seq_slot_idx(seq).expect("checked");
+        let (first, new_len, num_blocks) = {
+            let SeqSlot::Occupied { seq: s, .. } = &mut self.slots[idx_slot] else {
+                unreachable!("validated");
+            };
+            Arc::make_mut(&mut s.tokens).extend_from_slice(tokens);
+            (len / bs, s.tokens.len(), s.blocks.len())
+        };
+        // Zero-allocation fill-level update across touched blocks.
+        let SeqSlot::Occupied { seq: s, .. } = &self.slots[idx_slot] else {
+            unreachable!("validated");
+        };
+        for b in first..num_blocks {
+            let idx = s.blocks[b].index();
+            let filled = (new_len - b * bs).min(bs) as u32;
+            if self.pool.ref_count(idx) == 1 && !self.pool.is_cached(idx) {
+                self.pool.set_filled(idx, filled);
+            }
         }
         self.note_peak();
         Ok(copies)
     }
 
+    /// Truncates `seq` to `new_len` tokens, releasing trailing blocks tail-first.
+    ///
+    /// If `new_len` lands inside a previously cached full block, that block stays immutable
+    /// and a future `append_tokens` triggers copy-on-write automatically.
+    pub fn truncate(&mut self, seq: SeqId, new_len: usize) -> Result<(), CacheError> {
+        let bs = self.bs();
+        let len = self.seq(seq)?.tokens.len();
+        if new_len > len {
+            return Err(CacheError::InvalidTruncate {
+                seq,
+                requested: new_len,
+                len,
+            });
+        }
+        if new_len == len {
+            return Ok(());
+        }
+        let keep_blocks = new_len.div_ceil(bs);
+        let drop_blocks: Vec<BlockId> = {
+            let s = self.seq_mut(seq).expect("checked");
+            s.blocks.split_off(keep_blocks)
+        };
+        for &b in drop_blocks.iter().rev() {
+            self.pool.decref(b);
+        }
+        let s = self.seq_mut(seq).expect("checked");
+        Arc::make_mut(&mut s.tokens).truncate(new_len);
+        s.computed = s.computed.min(new_len);
+        s.published_blocks = s.published_blocks.min(s.computed / bs);
+        s.published_cids.truncate(s.published_blocks);
+        s.last_cid = s.published_cids.last().copied().unwrap_or(ROOT_CID);
+        if keep_blocks > 0 {
+            let tail = s.blocks[keep_blocks - 1].index();
+            if self.pool.ref_count(tail) == 1 && !self.pool.is_cached(tail) {
+                let want = (new_len - (keep_blocks - 1) * bs).min(bs) as u32;
+                self.pool.set_filled(tail, want);
+            }
+        }
+        self.counters.truncations += 1;
+        Ok(())
+    }
+
+    /// Rewinds `seq` by `drop_tokens` tokens, returning the new sequence length.
+    pub fn rollback(&mut self, seq: SeqId, drop_tokens: usize) -> Result<usize, CacheError> {
+        let len = self.seq(seq)?.tokens.len();
+        let new_len = len.checked_sub(drop_tokens).ok_or(CacheError::InvalidTruncate {
+            seq,
+            requested: 0,
+            len,
+        })?;
+        self.truncate(seq, new_len)?;
+        Ok(new_len)
+    }
+
     /// Records that KV for positions `0..computed` is written, and publishes newly completed
     /// full blocks to the prefix cache.
     pub fn mark_computed(&mut self, seq: SeqId, computed: usize) -> Result<(), CacheError> {
-        let s = self.seq(seq)?;
-        if computed < s.computed || computed > s.tokens.len() {
-            return Err(CacheError::InvalidComputed {
-                seq,
-                requested: computed,
-                computed: s.computed,
-                len: s.tokens.len(),
-            });
-        }
         let bs = self.bs();
-        let s = self.seqs.get_mut(&seq.0).expect("checked");
+        let (old_computed, len, pub_before, ns, blocks_to_reg, toks_arc) = {
+            let s = self.seq(seq)?;
+            if computed < s.computed || computed > s.tokens.len() {
+                return Err(CacheError::InvalidComputed {
+                    seq,
+                    requested: computed,
+                    computed: s.computed,
+                    len: s.tokens.len(),
+                });
+            }
+            let full = computed / bs;
+            let count = if self.cfg.enable_prefix_caching && full > s.published_blocks {
+                full - s.published_blocks
+            } else {
+                0
+            };
+            let to_reg: Vec<u32> = if count > 0 {
+                s.blocks[s.published_blocks..full]
+                    .iter()
+                    .map(|b| b.index())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let toks = if count > 0 {
+                Some(Arc::clone(&s.tokens))
+            } else {
+                None
+            };
+            (
+                s.computed,
+                s.tokens.len(),
+                s.published_blocks,
+                s.namespace,
+                to_reg,
+                toks,
+            )
+        };
+        let _ = (old_computed, len);
+        let s = self.seq_mut(seq).expect("checked");
         s.computed = computed;
-        if !self.cfg.enable_prefix_caching {
+        if blocks_to_reg.is_empty() {
             return Ok(());
         }
-        let full = computed / bs;
-        while s.published_blocks < full {
-            let b = s.published_blocks;
-            let idx = s.blocks[b].index();
-            let toks = &s.tokens[b * bs..(b + 1) * bs];
+        let tokens = toks_arc.expect("present when count > 0");
+        let mut last_cid = s.last_cid;
+        let mut new_cids = Vec::with_capacity(blocks_to_reg.len());
+        let mut reg_delta = 0u64;
+        for (i, &idx) in blocks_to_reg.iter().enumerate() {
+            let b = pub_before + i;
+            let toks = &tokens[b * bs..(b + 1) * bs];
             let was_cached = self.pool.is_cached(idx);
-            s.last_cid = self.pool.register(idx, s.namespace, s.last_cid, toks);
+            last_cid = self.pool.register(idx, ns, last_cid, toks);
             if !was_cached && self.pool.is_cached(idx) {
-                self.counters.blocks_registered += 1;
+                reg_delta += 1;
             }
-            s.published_blocks += 1;
+            new_cids.push(last_cid);
         }
+        self.counters.blocks_registered += reg_delta;
+        let full = pub_before + blocks_to_reg.len();
+        let all_cids: Vec<u64>;
+        let all_blocks: Vec<u32>;
+        {
+            let s = self.seq_mut(seq).expect("checked");
+            s.last_cid = last_cid;
+            s.published_cids.extend(new_cids);
+            s.published_blocks = full;
+            if full >= 2 {
+                all_cids = s.published_cids.clone();
+                all_blocks = s.blocks[..full].iter().map(|b| b.index()).collect();
+            } else {
+                return Ok(());
+            }
+        }
+        self.pool
+            .record_prefix_run(ns, &all_blocks, &all_cids, &tokens[..full * bs]);
         Ok(())
     }
 
     /// Creates a new sequence sharing all of `parent`'s blocks. The parent must be fully computed.
+    /// Zero-copy: shares the parent's `Arc<Vec<u32>>` token buffer until either sequence mutates it.
     pub fn fork(&mut self, parent: SeqId) -> Result<SeqId, CacheError> {
         let s = self.seq(parent)?;
         if s.computed != s.tokens.len() {
@@ -448,22 +1050,117 @@ impl CacheManager {
                 len: s.tokens.len(),
             });
         }
-        let child = s.clone();
+        let child = Sequence {
+            namespace: s.namespace,
+            tokens: Arc::clone(&s.tokens),
+            blocks: s.blocks.clone(),
+            computed: s.computed,
+            published_blocks: s.published_blocks,
+            published_cids: s.published_cids.clone(),
+            last_cid: s.last_cid,
+            priority: s.priority,
+        };
         for b in &child.blocks {
             let revived = self.pool.incref(b.index());
             debug_assert!(!revived, "parent holds a reference");
         }
-        let id = SeqId(self.next_seq);
-        self.next_seq += 1;
-        self.seqs.insert(id.0, child);
+        let id = self.insert_seq(child);
         self.counters.forks += 1;
         Ok(id)
+    }
+
+    /// Creates a new sequence sharing the first `prefix_len` tokens of `parent`.
+    /// Requires `prefix_len <= parent.computed`. Zero block copies!
+    pub fn fork_at(&mut self, parent: SeqId, prefix_len: usize) -> Result<SeqId, CacheError> {
+        let bs = self.bs();
+        let s = self.seq(parent)?;
+        if prefix_len > s.computed {
+            return Err(CacheError::NotFullyComputed {
+                seq: parent,
+                computed: s.computed,
+                len: prefix_len,
+            });
+        }
+        let keep_blocks = prefix_len.div_ceil(bs);
+        let child_pub = (prefix_len / bs).min(s.published_blocks);
+        let child_cids = s.published_cids[..child_pub].to_vec();
+        let last_cid = child_cids.last().copied().unwrap_or(ROOT_CID);
+        let tokens = if prefix_len == s.tokens.len() {
+            Arc::clone(&s.tokens)
+        } else {
+            Arc::new(s.tokens[..prefix_len].to_vec())
+        };
+        let blocks = s.blocks[..keep_blocks].to_vec();
+        let child = Sequence {
+            namespace: s.namespace,
+            tokens,
+            blocks,
+            computed: prefix_len,
+            published_blocks: child_pub,
+            published_cids: child_cids,
+            last_cid,
+            priority: s.priority,
+        };
+        for b in &child.blocks {
+            let revived = self.pool.incref(b.index());
+            debug_assert!(!revived, "parent holds a reference");
+        }
+        let id = self.insert_seq(child);
+        self.counters.forks += 1;
+        Ok(id)
+    }
+
+    /// StreamingLLM / sliding-window compaction: retains `0..sink_blocks` and the trailing
+    /// `window_blocks` blocks, releasing all full middle blocks in O(blocks) with zero copies.
+    ///
+    /// Requires the sequence to be fully computed. Returns the number of dropped middle blocks.
+    pub fn compact_sliding_window(
+        &mut self,
+        seq: SeqId,
+        sink_blocks: usize,
+        window_blocks: usize,
+    ) -> Result<usize, CacheError> {
+        let bs = self.bs();
+        let (old_blocks, old_len, old_computed) = {
+            let s = self.seq(seq)?;
+            (s.blocks.len(), s.tokens.len(), s.computed)
+        };
+        if old_computed != old_len {
+            return Err(CacheError::NotFullyComputed {
+                seq,
+                computed: old_computed,
+                len: old_len,
+            });
+        }
+        let keep = sink_blocks.saturating_add(window_blocks);
+        if old_blocks <= keep {
+            return Ok(0);
+        }
+        let drop_start = sink_blocks;
+        let drop_end = old_blocks - window_blocks;
+        let dropped_blocks = drop_end - drop_start;
+        let drop_tok_start = drop_start * bs;
+        let drop_tok_end = drop_end * bs;
+        let dropped: Vec<BlockId> = {
+            let s = self.seq_mut(seq).expect("checked");
+            s.blocks.drain(drop_start..drop_end).collect()
+        };
+        for &b in dropped.iter().rev() {
+            self.pool.decref(b);
+        }
+        let s = self.seq_mut(seq).expect("checked");
+        Arc::make_mut(&mut s.tokens).drain(drop_tok_start..drop_tok_end);
+        s.computed = s.tokens.len();
+        s.published_blocks = s.published_blocks.min(sink_blocks);
+        s.published_cids.truncate(s.published_blocks);
+        s.last_cid = s.published_cids.last().copied().unwrap_or(ROOT_CID);
+        Ok(dropped_blocks)
     }
 
     /// Releases the sequence. Blocks are released tail-first so that, among blocks of the
     /// same request, the deepest (least reusable) ones are evicted first.
     pub fn release(&mut self, seq: SeqId) -> Result<(), CacheError> {
-        let s = self.seqs.remove(&seq.0).ok_or(CacheError::UnknownSequence(seq))?;
+        let s = self.remove_seq(seq)?;
         for &b in s.blocks.iter().rev() {
             self.pool.decref(b);
         }
@@ -472,23 +1169,28 @@ impl CacheManager {
     }
 
     /// Returns the physical blocks mapping sequence token ranges to storage.
+    #[inline]
     pub fn block_table(&self, seq: SeqId) -> Result<&[BlockId], CacheError> {
         Ok(&self.seq(seq)?.blocks)
     }
     /// Returns the sequence length in tokens.
+    #[inline]
     pub fn len(&self, seq: SeqId) -> Result<usize, CacheError> {
         Ok(self.seq(seq)?.tokens.len())
     }
     /// Returns the leading token count whose K/V has been computed.
+    #[inline]
     pub fn computed(&self, seq: SeqId) -> Result<usize, CacheError> {
         Ok(self.seq(seq)?.computed)
     }
     /// Returns the sequence's token ids in position order.
+    #[inline]
     pub fn tokens(&self, seq: SeqId) -> Result<&[u32], CacheError> {
         Ok(&self.seq(seq)?.tokens)
     }
 
     /// Physical location `(block, slot)` of position `pos`.
+    #[inline]
     pub fn slot(&self, seq: SeqId, pos: usize) -> Result<(BlockId, u32), CacheError> {
         let s = self.seq(seq)?;
         if pos >= s.tokens.len() {
@@ -503,13 +1205,23 @@ impl CacheManager {
     }
 
     /// Like [`Self::slot`], but only for positions that may be written (not yet computed).
+    #[inline]
     pub fn writable_slot(&self, seq: SeqId, pos: usize) -> Result<(BlockId, u32), CacheError> {
-        let (b, off) = self.slot(seq, pos)?;
-        if pos < self.seq(seq)?.computed {
+        let s = self.seq(seq)?;
+        if pos >= s.tokens.len() {
+            return Err(CacheError::PositionOutOfRange {
+                seq,
+                pos,
+                len: s.tokens.len(),
+            });
+        }
+        if pos < s.computed {
             return Err(CacheError::ReadOnlyPosition { seq, pos });
         }
+        let bs = self.bs();
+        let b = s.blocks[pos / bs];
         debug_assert_eq!(self.pool.ref_count(b.index()), 1);
-        Ok((b, off))
+        Ok((b, (pos % bs) as u32))
     }
 
     /// [`Self::writable_slot`] with the "not shared" invariant checked in release builds too:
@@ -517,7 +1229,7 @@ impl CacheManager {
     /// many sequences at once, e.g. the batched device write, cannot rely on a debug assertion).
     pub fn exclusive_writable_slot(&self, seq: SeqId, pos: usize) -> Result<(BlockId, u32), CacheError> {
         let (b, off) = self.writable_slot(seq, pos)?;
-        if self.pool.ref_count(b.index()) != 1 {
+        if self.pool.ref_count(b.index()) != 1 || self.pool.is_cached(b.index()) {
             return Err(CacheError::ReadOnlyPosition { seq, pos });
         }
         Ok((b, off))
@@ -532,9 +1244,11 @@ impl CacheManager {
     pub fn stats(&self) -> CacheStats {
         let mut logical_tokens = 0u64;
         let mut logical_blocks = 0u64;
-        for s in self.seqs.values() {
-            logical_tokens += s.tokens.len() as u64;
-            logical_blocks += s.blocks.len() as u64;
+        for slot in &self.slots {
+            if let SeqSlot::Occupied { seq, .. } = slot {
+                logical_tokens += seq.tokens.len() as u64;
+                logical_blocks += seq.blocks.len() as u64;
+            }
         }
         let physical_tokens = (0..self.pool.num_blocks())
             .filter(|&i| self.pool.ref_count(i) > 0)
@@ -548,7 +1262,7 @@ impl CacheManager {
             cached_free_blocks: self.pool.num_cached_free(),
             registered_blocks: self.pool.num_registered(),
             peak_used_blocks: self.peak_used,
-            live_sequences: self.seqs.len(),
+            live_sequences: self.live_seqs,
             logical_tokens,
             logical_blocks,
             physical_tokens,
@@ -561,7 +1275,13 @@ impl CacheManager {
         self.pool.check_invariants()?;
         let bs = self.bs();
         let mut refs = vec![0u32; self.pool.num_blocks() as usize];
-        for (&sid, s) in &self.seqs {
+        let mut live = 0usize;
+        for (slot_idx, slot) in self.slots.iter().enumerate() {
+            let SeqSlot::Occupied { gen, seq: s } = slot else {
+                continue;
+            };
+            live += 1;
+            let sid = SeqId::pack(*gen, slot_idx as u32);
             if s.blocks.len() != s.tokens.len().div_ceil(bs) {
                 return Err(format!(
                     "seq {sid}: {} blocks for {} tokens",
@@ -569,8 +1289,15 @@ impl CacheManager {
                     s.tokens.len()
                 ));
             }
-            if s.computed > s.tokens.len() || s.published_blocks > s.computed / bs {
+            if s.computed > s.tokens.len()
+                || s.published_blocks > s.computed / bs
+                || s.published_cids.len() != s.published_blocks
+            {
                 return Err(format!("seq {sid}: computed/published out of range"));
+            }
+            let expected_last = s.published_cids.last().copied().unwrap_or(ROOT_CID);
+            if s.last_cid != expected_last {
+                return Err(format!("seq {sid}: last_cid {} != {expected_last}", s.last_cid));
             }
             for (b, &id) in s.blocks.iter().enumerate() {
                 if !self.pool.is_live(id) {
@@ -578,11 +1305,9 @@ impl CacheManager {
                 }
                 refs[id.index() as usize] += 1;
                 let want = (s.tokens.len() - b * bs).min(bs) as u32;
-                if self.pool.filled(id.index()) != want {
-                    return Err(format!(
-                        "seq {sid}: block {b} filled {} != {want}",
-                        self.pool.filled(id.index())
-                    ));
+                let filled = self.pool.filled(id.index());
+                if filled < want {
+                    return Err(format!("seq {sid}: block {b} filled {filled} < want {want}"));
                 }
                 // Does any position in [computed, len) fall inside this block?
                 let has_uncomputed = (b * bs).max(s.computed) < ((b + 1) * bs).min(s.tokens.len());
@@ -600,10 +1325,21 @@ impl CacheManager {
                 }
             }
         }
+        if live != self.live_seqs {
+            return Err(format!("live_seqs {} != actual {live}", self.live_seqs));
+        }
+        for (pin, blocks) in &self.pins {
+            for &id in blocks {
+                if !self.pool.is_live(id) {
+                    return Err(format!("pin {pin}: block {id:?} is not live"));
+                }
+                refs[id.index() as usize] += 1;
+            }
+        }
         for (i, &r) in refs.iter().enumerate() {
             if self.pool.ref_count(i as u32) != r {
                 return Err(format!(
-                    "block {i}: ref_count {} but {r} block-table references",
+                    "block {i}: ref_count {} but {r} references",
                     self.pool.ref_count(i as u32)
                 ));
             }
@@ -684,7 +1420,6 @@ mod tests {
         let mut m = mgr(16, 4, true);
         let p = prompt(8, 0);
         let a = m.create_sequence(0, &p).unwrap();
-        // Not computed yet: a concurrent request must not hit.
         assert_eq!(m.create_sequence(0, &p).unwrap().cached_tokens, 0);
         m.mark_computed(a.seq, 4).unwrap();
         assert_eq!(m.create_sequence(0, &p).unwrap().cached_tokens, 4);
@@ -715,7 +1450,6 @@ mod tests {
     fn same_block_tokens_different_prefix_do_not_match() {
         let mut m = mgr(16, 2, true);
         admit_computed(&mut m, 0, &[1, 2, 9, 9]);
-        // Second block [9,9] exists in the cache, but under a different parent.
         assert_eq!(m.create_sequence(0, &[3, 4, 9, 9]).unwrap().cached_tokens, 0);
     }
 
@@ -730,7 +1464,6 @@ mod tests {
         assert_eq!(b.cached_tokens, 8);
         assert_eq!(m.counters().prefix_revived_blocks, 2);
         m.release(b.seq).unwrap();
-        // Fill the pool with unrelated content → evicts.
         let c = m.create_sequence(0, &prompt(16, 1000)).unwrap();
         assert_eq!(m.counters().evictions, 2);
         m.release(c.seq).unwrap();
@@ -740,7 +1473,6 @@ mod tests {
 
     #[test]
     fn hits_are_pinned_before_fresh_allocation() {
-        // 3 blocks; prefix cached in 2 free blocks; new prompt needs both hits + 1 fresh.
         let mut m = mgr(3, 2, true);
         let a = admit_computed(&mut m, 0, &[1, 2, 3, 4]);
         m.release(a.seq).unwrap();
@@ -753,10 +1485,9 @@ mod tests {
     #[test]
     fn revival_counts_against_capacity() {
         let mut m = mgr(3, 2, true);
-        let a = admit_computed(&mut m, 0, &[1, 2, 3, 4]); // 2 blocks
+        let a = admit_computed(&mut m, 0, &[1, 2, 3, 4]);
         m.release(a.seq).unwrap();
-        let _x = m.create_sequence(0, &[9]).unwrap(); // takes the clean block
-                                                      // Hits revive 2 cached free blocks; one more fresh needed → 3 > 2 free.
+        let _x = m.create_sequence(0, &[9]).unwrap();
         assert!(matches!(
             m.create_sequence(0, &[1, 2, 3, 4, 5]),
             Err(CacheError::OutOfBlocks {
@@ -783,7 +1514,6 @@ mod tests {
         assert_ne!(ta[1], tb[1]);
         assert_eq!(copies[0].src, ta[1]);
         assert_eq!(copies[0].dst, tb[1]);
-        // Parent now owns its tail alone: no copy needed.
         assert!(m.append_tokens(a.seq, &[7]).unwrap().is_empty());
         m.check_invariants().unwrap();
     }
@@ -847,9 +1577,6 @@ mod tests {
 
     #[test]
     fn exclusive_writable_slot_matches_writable_slot_on_unshared_blocks() {
-        // The shared-block branch is defensive: through the public API a position >= computed
-        // is never in a shared block (fork needs a fully computed parent; append copies on
-        // write). Here: same answers as writable_slot for unshared blocks.
         let mut m = mgr(16, 4, true);
         let a = m.create_sequence(0, &prompt(6, 0)).unwrap();
         m.mark_computed(a.seq, 4).unwrap();
@@ -858,6 +1585,25 @@ mod tests {
             m.exclusive_writable_slot(a.seq, 4).unwrap(),
             m.writable_slot(a.seq, 4).unwrap()
         );
+    }
+
+    #[test]
+    fn truncate_into_cached_block_triggers_cow_on_append() {
+        let mut m = mgr(16, 4, true);
+        let a = admit_computed(&mut m, 0, &[1, 2, 3, 4]);
+        let orig = m.block_table(a.seq).unwrap()[0];
+        assert!(m.pool().is_cached(orig.index()));
+        m.truncate(a.seq, 2).unwrap();
+        m.check_invariants().unwrap();
+        let copies = m.append_tokens(a.seq, &[99, 100]).unwrap();
+        assert_eq!(copies.len(), 1);
+        assert_eq!(copies[0].src, orig);
+        assert_eq!(copies[0].slots, 2);
+        m.mark_computed(a.seq, 4).unwrap();
+        // Original cached prefix [1, 2, 3, 4] must still hit cleanly.
+        assert_eq!(m.cached_prefix_len(0, &[1, 2, 3, 4]), 4);
+        assert_eq!(m.cached_prefix_len(0, &[1, 2, 99, 100]), 4);
+        m.check_invariants().unwrap();
     }
 
     #[test]

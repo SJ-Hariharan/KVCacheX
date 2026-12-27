@@ -29,6 +29,20 @@ pub struct Counters {
     pub cow_copies: u64,
     /// Full blocks added to the prefix index.
     pub blocks_registered: u64,
+    /// Sequence truncations / rollbacks performed.
+    pub truncations: u64,
+    /// Prefix pins created.
+    pub pins: u64,
+    /// Unreachable orphan cached blocks reclaimed.
+    pub orphans_reclaimed: u64,
+    /// Live sequences swapped out to host memory.
+    pub swaps_out: u64,
+    /// Live sequences swapped back in from host memory.
+    pub swaps_in: u64,
+    /// Speculative draft tokens accepted.
+    pub speculative_accepted: u64,
+    /// Speculative draft tokens rejected and rolled back.
+    pub speculative_rejected: u64,
 }
 
 impl Counters {
@@ -40,6 +54,13 @@ impl Counters {
     pub fn token_hit_rate(&self) -> f64 {
         ratio(self.prefix_hit_tokens, self.prompt_tokens)
     }
+    /// Fraction of speculative draft tokens accepted (zero if none evaluated).
+    pub fn speculative_acceptance_rate(&self) -> f64 {
+        ratio(
+            self.speculative_accepted,
+            self.speculative_accepted + self.speculative_rejected,
+        )
+    }
 }
 
 /// Snapshot of pool occupancy.
@@ -49,7 +70,7 @@ pub struct CacheStats {
     pub block_size: u32,
     /// Physical block capacity.
     pub total_blocks: u32,
-    /// Physical blocks currently referenced by sequences.
+    /// Physical blocks currently referenced by sequences or pins.
     pub used_blocks: u32,
     /// Free blocks (clean + cached).
     pub free_blocks: u32,

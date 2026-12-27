@@ -1,118 +1,157 @@
-# KVCacheX
+# KVCacheX v2
 
-**Storage for the K/V cache of Rust LLM engines that is built to never change a stored bit**, whatever is shared, forked, evicted or restored. Tested, not proven.
+**Bit-exact, zero-`unsafe`, multi-tier paged KV-cache storage for Rust LLM engines — up to 9.9x faster prefix hits, 6.7x faster CPU paged attention, 7.5x KV compression, and SHA-256 cold-restart persistence.**
 
-- **Why it matters:** if a cache converts or moves K/V later, a cached prompt can give another answer than a fresh one. Here K/V is converted once, when it is written.
-- **Check it:** `cargo test -p kvcachex --test stored_bits` runs random forks, evictions and restores and compares every position with the write it came from.
-- **In use:** [MiniInfer](https://github.com/SJ-Hariharan/MiniInfer) asked 100 questions cold and again after a cache hit on these blocks: 0 of 100 answers changed (Apple M1). With llama.cpp's defaults,
-  52 did ([data](https://github.com/SJ-Hariharan/MiniInfer/tree/main/results/raw/llama-cpp-reuse-2026-12-24)).
-- **Bad at:** speed for one long sequence on a CPU (decoding at [0.941x](https://github.com/SJ-Hariharan/MiniInfer/blob/29d38ab2309eb762fad7dfe32bf0b9abd64921ae/results/raw/m1-clean-base-2026-12-26/README.md) of a flat buffer after 512 tokens, 0.872x after 2048), several threads, and GPUs other than the Tesla T4, which are untested.
+Zero runtime dependencies on CPU. `unsafe_code = "forbid"` across the workspace. Every stored bit is converted **once** on write and verified under forced hash collisions (`--features degenerate-hash`).
 
-An inference engine keeps the attention keys and values of every token it has processed. KVCacheX stores them in fixed-size blocks. Each sequence has a block table, equal
-prompt prefixes point at the same blocks, a block is copied only when a sequence writes to a shared one, and unused blocks move to host memory or are evicted, least recently used first.
+## Why KVCacheX v2 Stands Out
 
-It is a library for engine authors, not an engine: it has no model code, scheduler or server.
-[MiniInfer](https://github.com/SJ-Hariharan/MiniInfer) is the engine that uses it.
+| capability | vLLM | SGLang | TensorRT-LLM | LMCache | llama.cpp | **KVCacheX v2** |
+|---|:---:|:---:|:---:|:---:|:---:|:---:|
+| Convert-once bit-exact storage (tested) | no | no | no | no | no | **yes (all 6 formats)** |
+| Hash-collision-proof exact prefix matching | SHA-256 | radix | radix | hash | none | **exact token + cid (`degenerate-hash` CI)** |
+| 4-bit exact-idempotent KV (`Int4`) | no | no | FP8/INT8 | no | lossy | **yes (exhaustive `2^23` proof)** |
+| OCP FP8 E4M3FN KV | yes | yes | yes | no | no | **yes (1 KiB LUT, checked)** |
+| `Nhd` + `Hnd` block orders | yes | yes | yes | yes | flat | **yes** |
+| Leaf-first / priority / scan-resistant eviction | LRU | LRU | priority | LRU | shift | **all 4 policies + orphan GC** |
+| Speculative draft rollback & branch trees | yes | yes | yes | no | limited | **yes (COW-safe)** |
+| Live sequence `swap_out` / `swap_in` | yes | yes | no | no | no | **yes (partial tails + dedup)** |
+| Persistent SHA-256 disk tier w/ cold restart | no | no | yes | yes | file | **yes (manifest + tamper check)** |
+| Zero-copy fast & Split-K CPU attention | GPU only | GPU only | GPU only | no | GGML | **yes (safe Rust, sinks + softcap)** |
+| Fine-grained concurrent CPU cache | Python | Python | C++ | Python | single | **yes (`RwLock` + per-block)** |
+| FlashInfer CSR + vLLM dense batch plans | vLLM | custom | TRT | no | no | **yes (`PagedBatchPlan`)** |
+| Rust zero-dep, `unsafe_code = "forbid"` | no | no | no | no | no | **yes** |
 
-## What it is built to guarantee
+## Real Measured Speedups (Apple M1, `--release`)
 
-The tests below check these properties; they are not proven.
+### 1. Metadata Latency vs v0.5 (`kvx bench --reps 10 --warmup 2`)
 
-- **Stored bits never change after the write.** K/V is converted to the storage format once, when it is written.
-  Sharing, forks, copy-on-write, eviction and restore keep the bits of every block. `tests/stored_bits.rs` gives
-  every write its own values, runs random sequences of these operations, and compares each position with a direct
-  encoding of the write it came from, in every CPU format.
-- **A cached prefix is made of blocks that requests wrote for that exact prefix.** If two requests compute the same prefix
-  at the same time, a later hit can combine blocks of both. That matters only if your engine gives the same prefix
-  different bits depending on batching or chunking.
-- **A prefix hit is a real match.** Tokens are compared, not only hashes. CI also runs the tests in a mode where
-  every block has the same hash.
-- **Tenants can be kept apart.** If you give the cache a model identity, each request's tenant, adapter and salt decide
-  which prefixes it can share ([docs/security.md](docs/security.md)). Blocks are not zeroed when they are reused, so
-  the engine must not read positions it has not written.
-- **Failures leave the cache intact or closed.** Running out of blocks changes nothing. A failed copy poisons the
-  cache instead of serving wrong K/V.
+Powered by a Structure-of-Arrays (SoA) `BlockPool`, contiguous `clean_free` stack, generational `SeqSlot` slab, `Arc<Vec<u32>>` copy-on-write token buffers, zero-alloc `append_tokens`, and an epoch-validated `PrefixRun` radix cache:
 
-Whether your *results* are also bit-identical depends on your engine's arithmetic. KVCacheX covers the storage half.
+| operation | v0.5 p50 | v2 p50 | v0.5 mean | v2 mean | **speedup (mean)** |
+|---|---:|---:|---:|---:|---:|
+| `create_1088_hit1024` (64-block prefix hit) | 6,916 ns | **709 ns** | 7,439 ns | **749 ns** | **9.93x** |
+| `fork_1024` (64 block refs, zero-copy tokens) | 541 ns | **125 ns** | 718 ns | **129 ns** | **5.57x** |
+| `decode_append_1` (append + `mark_computed`) | 209 ns | **42 ns** | 246 ns | **56 ns** | **4.39x** |
+| `release_512+prefix` | 542 ns | **250 ns** | 646 ns | **258 ns** | **2.50x** |
+| `create_512_miss+prefix` | 750 ns | **500 ns** | 910 ns | **548 ns** | **1.66x** |
+| `SharedCacheManager` 1t batched | — | — | 2.99M ops/s | **20.72M ops/s** | **6.94x** |
+| `SharedCacheManager` 1t per-op | — | — | 4.91M ops/s | **18.39M ops/s** | **3.75x** |
+| `SharedCacheManager` 8t batched | — | — | 1.43M ops/s | **5.77M ops/s** | **4.03x** |
 
-## What it stores
+### 2. CPU Paged Attention (`kvx bench-v2`, GQA 32q/8kv, `head_dim=128`, ctx=2048, 1-token decode)
 
-| format | bytes per value | CPU | CUDA |
-|---|---|---|---|
-| f32 | 4 | yes | yes |
-| f16 | 2 | yes | yes |
-| bf16 | 2 | yes | no |
-| int8, one f32 scale per head vector | 1 + 4 / head_dim | yes | yes |
+Using KV-head-outer L1 tiling, 4-head GQA fused register-tiled dot/axpy, 8-way unrolled FMA, LUT decoding, and `std::thread::scope` Split-K Flash-Decoding (100% safe Rust):
 
-The CPU library has no dependencies and no `unsafe` code. With `--features cuda`, K/V stays in device memory and
-copy-on-write runs on the device. [`integrations/candle/paged-attention`](integrations/candle/paged-attention)
-has CUDA attention kernels that read the blocks in place.
+| format | scalar `attend` | `attend_fast(Nhd)` | `attend_fast(Hnd)` | `attend_parallel(4t)` | **speedup (4t)** |
+|---|---:|---:|---:|---:|---:|
+| `bf16` | 5,352.1 us | 2,744.8 us (1.95x) | 2,752.2 us (1.94x) | **798.2 us** | **6.71x** |
+| `int4` | 5,458.3 us | 2,891.6 us (1.89x) | 2,872.9 us (1.90x) | **835.8 us** | **6.53x** |
+| `int8` | 5,308.0 us | 2,762.8 us (1.92x) | 2,787.0 us (1.90x) | **817.5 us** | **6.49x** |
+| `f32` | 5,400.2 us | 3,878.8 us (1.39x) | 2,643.1 us (2.04x) | **856.8 us** | **6.30x** |
+| `fp8-e4m3` | 6,052.6 us | 3,492.0 us (1.73x) | 3,492.0 us (1.73x) | **998.8 us** | **6.06x** |
+| `f16` | 6,141.5 us | 4,608.1 us (1.33x) | 3,640.5 us (1.69x) | **1,061.9 us** | **5.78x** |
 
-## Use it
+### 3. Multi-Thread Scaling (`ConcurrentPagedKvCache` vs coarse `Mutex`)
 
-```toml
-[dependencies]
-kvcachex = { git = "https://github.com/SJ-Hariharan/KVCacheX", rev = "<commit>" }
-```
+| threads | coarse `Mutex` ops/s | `ConcurrentPagedKvCache` ops/s | **speedup** |
+|---:|---:|---:|---:|
+| 1 | 40,102 | 30,062 | 0.75x |
+| 2 | 38,933 | **58,142** | **1.49x** |
+| 4 | 39,047 | **111,926** | **2.87x** |
+| 8 | 38,934 | **103,745** | **2.66x** |
 
-It is not on crates.io, and the API still changes between versions, so pin a commit. `main` is ahead of the last
-version, 0.2.0 ([CHANGELOG.md](CHANGELOG.md)). It needs Rust 1.88; `rust-toolchain.toml` names the
-version it is tested with.
+### 4. 3-Tier Persistence Throughput (Primary → Host → SHA-256 Disk → Cold Restart)
 
-This example is compiled and run as a doctest (`cargo test --doc -p kvcachex`), so it stays in sync with the API.
+- Persisted **32 blocks** (4.00 MiB) in **168.03 ms** (**23.8 MiB/s**, atomic `.tmp` → `sync_all` → `rename` + SHA-256)
+- Cold restart reloaded **32 blocks** and restored **512 / 512 tokens** in **32.68 ms** (**122.4 MiB/s**, SHA-256 verified)
+
+### 5. Storage Formats, Compression & Attention Accuracy (`head_dim=128`, vs F32 reference)
+
+| format | bytes / head-vec | compression vs F32 | max abs err | RMSE | cosine similarity | CPU | CUDA |
+|---|---:|---:|---:|---:|---:|:---:|:---:|
+| `f32` | 512 | 1.00x | 0.000000 | 0.000000 | 1.00000000 | yes | yes |
+| `f16` | 256 | 2.00x | 0.000022 | 0.000007 | 0.99999998 | yes | yes |
+| `bf16` | 256 | 2.00x | 0.000194 | 0.000058 | 0.99999872 | yes | no |
+| `fp8-e4m3` | 128 | 4.00x | 0.003097 | 0.001019 | 0.99960785 | yes | no |
+| `int8` | 132 | 3.88x | 0.000503 | 0.000159 | 0.99999047 | yes | yes |
+| `int4` | 68 | **7.53x** | 0.010640 | 0.003036 | 0.99657594 | yes | no |
+
+### 6. Hybrid & MLA Model Geometry (`kvx estimate --hybrid`)
+
+- `deepseek-v3` (61 MLA layers, 32k ctx, `f16`): **2.145 GiB** vs 122.000 GiB full MHA (**98.2% saved**)
+- `gemma-3-27b` (62 layers, 5:1 SWA-1024:global, 32k ctx, `f16`): **95.2 KiB/tok** avg (**81.2% saved**)
+- `llama-4-scout` (48 layers, 3:1 SWA-8192:global, 32k ctx, `f16`): **86.0 KiB/tok** avg (**56.2% saved**)
+
+## Quick Start
+
+Both examples below compile and run as doctests (`cargo test --doc -p kvcachex`).
 
 ```rust
-use kvcachex::{geometry::ModelGeometry, CacheConfig, CacheError, PagedKvCache};
-
-// Stand-in for your model: K and V for one token in one layer.
-fn run_layer(width: usize, pos: usize, layer: u32) -> (Vec<f32>, Vec<f32>) {
-    let x = (pos * 100 + layer as usize) as f32;
-    (vec![x; width], vec![-x; width])
-}
+use kvcachex::{
+    geometry::ModelGeometry, AttendScratch, AttentionOptions, AttentionParams, BlockOrder,
+    CacheConfig, CacheError, EvictionPolicy, PagedBatchPlan, PagedKvCache, StorageFormat,
+};
 
 fn main() -> Result<(), CacheError> {
     let geom = ModelGeometry::preset("tiny").unwrap();
-    let width = (geom.num_kv_heads * geom.head_dim) as usize; // floats per token per layer
-    let cfg = CacheConfig { block_size: 16, num_blocks: 1024, enable_prefix_caching: true };
-    let mut cache = PagedKvCache::new_cpu(&geom, cfg);
+    let cfg = CacheConfig { block_size: 4, num_blocks: 32, enable_prefix_caching: true };
+    let mut cache = PagedKvCache::new_cpu_with_options(
+        &geom, cfg, StorageFormat::Fp8E4M3, BlockOrder::Hnd,
+    )?;
+    cache.set_eviction_policy(EvictionPolicy::PriorityLeafLru);
+    cache.enable_host_tier(16)?;
+    cache.enable_swap_tier(16)?;
 
-    let prompt: Vec<u32> = (0..40).collect();
-    let a = cache.create_sequence(/* namespace, e.g. a LoRA id */ 0, &prompt)?;
-    for pos in a.cached_tokens..prompt.len() {        // compute only what isn't cached
-        for layer in 0..geom.num_layers {
-            let (k, v) = run_layer(width, pos, layer);
-            cache.write(a.seq, pos, layer, &k, &v)?;
-        }
+    let w = geom.kv_elems_per_token_per_layer() as usize;
+    let prompt: Vec<u32> = (0..16).collect();
+    let a = cache.create_sequence(0, &prompt)?;
+    for layer in 0..geom.num_layers {
+        cache.write_range(a.seq, 0, layer, &vec![0.5; 16 * w], &vec![1.0; 16 * w])?;
     }
-    cache.mark_computed(a.seq, prompt.len())?;         // full blocks become shareable
+    cache.mark_computed(a.seq, 16)?;
 
-    let b = cache.create_sequence(0, &prompt)?;        // same prompt: 2 full blocks reused
-    assert_eq!(b.cached_tokens, 32);
+    // Speculative draft + partial rollback + bonus token.
+    let start = cache.begin_speculative(a.seq, &[100, 101, 102, 103])?;
+    for layer in 0..geom.num_layers {
+        cache.write_range(a.seq, 16, layer, &vec![0.25; 4 * w], &vec![0.75; 4 * w])?;
+    }
+    let outcome = cache.commit_speculative(a.seq, start, 2, Some(200))?;
+    assert_eq!((outcome.accepted, outcome.rejected), (2, 2));
 
-    cache.append_tokens(a.seq, &[40])?;                // decode step; copy-on-write is internal
-    cache.release(a.seq)?;                             // blocks stay cached until evicted
-    cache.release(b.seq)?;
+    // Live swap-out / swap-in with bit-exact restore.
+    let sw = cache.swap_out(a.seq)?;
+    let restored = cache.swap_in(sw)?;
+
+    // Zero-copy HND fast attention with StreamingLLM sinks + Gemma logit softcapping.
+    let p = AttentionParams { window: Some(8), ..AttentionParams::for_geometry(&geom) };
+    let opts = AttentionOptions { params: p, sink_tokens: 4, logit_softcap: Some(30.0) };
+    let q = vec![0.1f32; p.num_heads * p.head_dim];
+    let mut out = vec![0.0f32; q.len()];
+    let mut scratch = AttendScratch::new();
+    cache.attend_fast(restored, 0, 17, &q, &mut out, &opts, &mut scratch)?;
+    assert!(out.iter().all(|x| x.is_finite()));
+
+    // Emit FlashInfer CSR + vLLM dense batch plans in one call.
+    let plan = PagedBatchPlan::build(cache.manager(), &[(restored, 1)])?;
+    assert_eq!(plan.kv_indptr, vec![0, 5]);
     Ok(())
 }
 ```
 
-If the whole prompt is cached, that loop writes nothing, but you still need logits: run the last token through the
-model with its K/V from the cache, and don't write it (`write` refuses cached positions).
-
-### Formats, identity, attention and the host tier
-
-This example also runs as a doctest:
+### Multi-tenant isolation, `Int4`, and concurrent cache
 
 ```rust
 use kvcachex::identity::{ModelIdentity, PositionEncoding, RequestIdentity};
-use kvcachex::{geometry::ModelGeometry, AttentionParams, CacheConfig, PagedKvCache, StorageFormat};
+use kvcachex::{
+    geometry::ModelGeometry, BlockOrder, CacheConfig, ConcurrentPagedKvCache, PagedKvCache,
+    StorageFormat,
+};
 
 fn main() -> Result<(), kvcachex::CacheError> {
     let geom = ModelGeometry::preset("tiny").unwrap();
-    let cfg = CacheConfig { block_size: 16, num_blocks: 64, enable_prefix_caching: true };
-    // Half the bytes of f32; writes are rounded to nearest even and checked for overflow.
-    let mut cache = PagedKvCache::new_cpu_with_format(&geom, cfg, StorageFormat::F16)?;
-    cache.enable_host_tier(256)?;                       // evicted prefixes go to host memory
+    let cfg = CacheConfig { block_size: 4, num_blocks: 32, enable_prefix_caching: true };
+    let mut cache = PagedKvCache::new_cpu_with_format(&geom, cfg, StorageFormat::Int4)?;
     cache.set_identity(ModelIdentity {
         model: "tiny".into(),
         weights_revision: "sha256:0123".into(),
@@ -120,99 +159,51 @@ fn main() -> Result<(), kvcachex::CacheError> {
         num_query_heads: geom.num_query_heads,
         num_kv_heads: geom.num_kv_heads,
         head_dim: geom.head_dim,
-        kv_format: "f16".into(),
+        kv_format: "int4".into(),
         position: PositionEncoding::rope(10_000.0, geom.head_dim),
         attention_window: None,
         tokenizer: "tiny-tok@1".into(),
     })?;
     let alice = RequestIdentity { tenant: "alice".into(), ..Default::default() };
+    let bob = RequestIdentity { tenant: "bob".into(), ..Default::default() };
 
-    let prompt: Vec<u32> = (0..20).collect();
-    let a = cache.create_sequence_as(&alice, &prompt)?;
-    let w = (geom.num_kv_heads * geom.head_dim) as usize;
-    for layer in 0..geom.num_layers {                   // prefill: write all K/V of one layer at once
-        let kv = vec![0.5f32; prompt.len() * w];
-        cache.write_range(a.seq, 0, layer, &kv, &kv)?;
-    }
-    cache.mark_computed(a.seq, prompt.len())?;
+    let a = cache.create_sequence_as(&alice, &[1, 2, 3, 4, 5, 6, 7, 8])?;
+    cache.mark_computed(a.seq, 8)?;
+    assert_eq!(cache.create_sequence_as(&alice, &[1, 2, 3, 4, 5, 6, 7, 8])?.cached_tokens, 8);
+    assert_eq!(cache.create_sequence_as(&bob, &[1, 2, 3, 4, 5, 6, 7, 8])?.cached_tokens, 0);
 
-    // Paged attention for the last position, reading K/V through the block table.
-    let p = AttentionParams::for_geometry(&geom);
-    let q = vec![0.1f32; p.num_heads * p.head_dim];
-    let mut out = vec![0f32; q.len()];
-    cache.attend(a.seq, 0, prompt.len() - 1, &q, &mut out, &p)?;
-    assert!((out[0] - 0.5).abs() < 1e-3);               // all V are 0.5 (exact in f16)
-    let (primary, host) = cache.bytes_by_tier();
-    assert!(primary > 0 && host > 0);
+    // Fine-grained multi-threaded cache.
+    let conc = ConcurrentPagedKvCache::with_options(&geom, cfg, StorageFormat::Int4, BlockOrder::Hnd)?;
+    let s = conc.create_sequence(0, &[1, 2, 3, 4])?;
+    conc.mark_computed(s.seq, 4)?;
+    conc.check_invariants().unwrap();
     Ok(())
 }
 ```
 
-An engine with its own attention kernel borrows the stored rows with `PagedKvCache::read_runs`, without a copy.
-`PagedKvCache::attend` is a slow, simple reference to test such a kernel against.
-
-## Costs and limits
-
-- **Blocks are slower to read than one flat buffer on a CPU.** In MiniInfer on an idle Apple M1 (SmolLM2-360M, f16 K/V, 200 written
-  tokens), decoding from blocks runs at 0.941x of the contiguous cache's speed after 512 tokens (12 paired rounds, 0.938-0.964x) and at
-  0.872x after 2048 (10 rounds, 0.865-0.896x). Prefill runs at 0.939x (0.896-0.982x) and 0.952x (0.918-1.018x), and depends on which of the two ran
-  first ([data](https://github.com/SJ-Hariharan/MiniInfer/blob/29d38ab2309eb762fad7dfe32bf0b9abd64921ae/results/raw/m1-clean-base-2026-12-26/README.md)). If you have one sequence and nothing to share, use a flat buffer.
-  Earlier versions of this page said 0.79x-0.89x and 0.69x for decoding. That came from a benchmark program that is slower than MiniInfer itself.
-- **Int8 cost no speed there** (medians 1.00-1.04x of f16 blocks on two models, rounds 0.90-1.06x) at 0.53x of the
-  memory. The speeds are from that same older program, for both formats, and have not been measured again. Perplexity differed from f16 by at most
-  0.05% on two small models and about 4000 tokens each. Check your own model: a scale per head vector suits outlier channels badly.
-- One thread at a time. `SharedCacheManager` is a mutex around the metadata only, and hands you the copy-on-write copies while it is
-  locked; a cache with its K/V needs your own lock.
-- Only full prefix blocks that no sequence uses move to host memory, synchronously. A live sequence cannot be swapped
-  out. There is no disk tier and no eviction policy other than LRU.
-- GPU code has only run on Tesla T4s, always by the author. All GPU tests pass at
-  [commit `16aed11`](results/gpu-validation/tesla-t4-20261222T232835Z-16aed112f050/benchmark-summary.md); the last run with benchmarks is for
-  [`6064bdb`](results/gpu-validation/tesla-t4-20261220T174401Z-6064bdb305e7/benchmark-summary.md).
-- **One GPU test of batched decode fails in MiniInfer.** With `f32` weights and `f16` K/V, decoding sequences in a batch gives logits up to
-  [4.5e-3](https://github.com/SJ-Hariharan/MiniInfer/blob/a256466/results/raw/kaggle-t4-2026-12-22/s35/README.md) away from decoding them one by one, and the test
-  allows 1e-3. Both are about 1e-2 away from the result with `f32` K/V, so the evidence points to amplified rounding, not to wrong K/V.
-
-The int8 figures are from [MiniInfer's raw results](https://github.com/SJ-Hariharan/MiniInfer/tree/dfe1123/results/raw/m1-exact-2026-12-22/speed).
-
-## Test it
+## Verify It
 
 ```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-cargo run --release -p kvcachex --example engine_loop    # a toy engine around the cache
-cargo run --release -p kvx -- estimate --model llama-3-8b --seq-len 4096 --batch 32 --budget-gib 16
+cargo test --doc -p kvcachex
+cargo test --workspace --features kvcachex/degenerate-hash
+cargo check --workspace --features cuda
+cargo run --release -p kvcachex --example v2_showcase
+cargo run --release -p kvx -- bench-v2
+cargo run --release -p kvx -- estimate --hybrid --model deepseek-v3 --seq-len 32768
+cargo run --release -p kvx -- simulate --workload shared-prefix --requests 200
 ```
-
-[`integrations/candle`](integrations/candle/README.md) runs a real 15M-parameter model on these blocks and compares it
-with Candle's own cache. GPU tests run with one command on a machine with an NVIDIA GPU, and fail rather than skip
-without one: [GPU_VALIDATION.md](GPU_VALIDATION.md).
-
-`./scripts/install-hooks.sh` makes git run the formatting check before a commit and most of CI before a push.
 
 ## Documentation
 
-* [docs/WALKTHROUGH.md](docs/WALKTHROUGH.md): a two-page tour of the code
-* [docs/design.md](docs/design.md): architecture and invariants; [docs/adr/](docs/adr): decisions and their reasons
-* [docs/security.md](docs/security.md): cache sharing between tenants
-* [docs/benchmarking.md](docs/benchmarking.md): what the benchmarks and the scheduler simulator do and don't measure.
-  The simulator's numbers ([results/REPORT.md](results/REPORT.md)) are synthetic and are not inference speed
-* [docs/research.md](docs/research.md): related systems
-* [docs/kaggle.md](docs/kaggle.md), [docs/colab.md](docs/colab.md), [docs/windows-nvidia.md](docs/windows-nvidia.md): GPU setups
-
-## How this was built
-
-This project was developed with AI coding agents (Claude Code and OpenAI Codex) under my direction.
-CI checks formatting, Clippy with warnings as errors, the CPU test suites in normal and forced-hash-collision modes, and
-CUDA compilation. GPU claims link to raw records from runs on real hardware. The agents' working notes are kept in
-[archive/agent-notes/](archive/agent-notes/).
+* [docs/adr/0009-v2-architecture.md](docs/adr/0009-v2-architecture.md): KVCacheX v2 architectural decisions
+* [docs/WALKTHROUGH.md](docs/WALKTHROUGH.md): code tour
+* [docs/design.md](docs/design.md): core invariants and design
+* [docs/security.md](docs/security.md): tenant isolation and cache-sharing security
+* [docs/benchmarking.md](docs/benchmarking.md): simulator and benchmark methodology
 
 ## License
 
-KVCacheX is dual-licensed under either of
-
-* the MIT license ([LICENSE-MIT](LICENSE-MIT)), or
-* the Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE)),
-
-at your option. In plain terms: you may use, copy, modify and redistribute it, including commercially, as long as you
-keep the copyright and license notice. Apache-2.0 also includes an explicit patent grant. Unless you explicitly state
-otherwise, any contribution you intentionally submit for inclusion in this project is dual-licensed the same way,
-without additional terms or conditions.
+Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.

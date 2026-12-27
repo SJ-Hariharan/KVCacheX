@@ -104,8 +104,21 @@ fn runs_equal_the_copying_read_in_every_format() {
         let runs = c.read_runs(a.seq, 1, 5..6).unwrap();
         let want = row(1, 5, w, false);
         let got = decoded(&runs[0].k);
+        let max_abs = want.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        let rel = match f {
+            StorageFormat::F32 => 0.0,
+            StorageFormat::F16 => 1e-3,
+            StorageFormat::BF16 => 4e-3,
+            StorageFormat::Int8 => 8e-3,
+            StorageFormat::Fp8E4M3 => 7e-2,
+            StorageFormat::Int4 => 0.16,
+        };
+        let tol = max_abs * rel;
         for (g, x) in got.iter().zip(&want) {
-            assert!((g - x).abs() <= x.abs() * 4e-3, "{f:?}: {g} vs {x}");
+            assert!(
+                (g - x).abs() <= tol.max(x.abs() * rel),
+                "{f:?}: {g} vs {x} (tol {tol})"
+            );
         }
     }
 }

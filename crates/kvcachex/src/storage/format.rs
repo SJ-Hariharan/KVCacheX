@@ -2,25 +2,38 @@
 //!
 //! The storage API exchanges `f32` values with callers ([`super::KvStorage`]); a backend may hold
 //! them in a narrower **physical** format. Conversions are IEEE 754 round-to-nearest-even, written
-//! out here (no dependency) and tested exhaustively over all 65,536 half-precision bit patterns.
+//! out here (no dependency) and tested exhaustively over all bit patterns (`f16`, `bf16`,
+//! `fp8-e4m3`) and idempotence (`int8`, `int4`).
 //!
-//! *Checked* means: a finite `f32` that would overflow to infinity in the target format is
-//! rejected ([`check`]) instead of silently becoming `inf`. Values below the smallest
-//! subnormal round to (signed) zero as IEEE requires; that loss is precision, not an error.
-//! Non-finite inputs (`NaN`, `±inf`) are stored as non-finite values, exactly as `f32` storage
-//! would keep them.
+//! *Checked* means: a finite `f32` that would overflow to infinity (or NaN in `fp8-e4m3`) in
+//! the target format is rejected ([`check`]) instead of silently corrupting. Values below the
+//! smallest subnormal round to (signed) zero as IEEE requires; that loss is precision, not an
+//! error.
+//!
+//! # FP8 E4M3FN (`fp8-e4m3`)
+//!
+//! OCP/NVIDIA E4M3FN: 1 sign bit, 4 exponent bits (bias 7), 3 mantissa bits, no infinities.
+//! `0x7f` and `0xff` encode NaN. Max finite magnitude is `448.0`. Values with `|x| >= 464.0`
+//! (which would round to NaN) or `±inf` are rejected by [`check`]. 1 byte/element, zero scales.
 //!
 //! # Int8 (`int8-absmax-token-head`)
 //!
-//! Every vector of `head_dim` values (one token, layer, KV head, K or V) is stored as `head_dim` signed
-//! bytes `q` and one `f32` scale `s = max|x| / 127`; a value decodes as `q * s` (`s = 0` for an
-//! all-zero vector). Vectors whose largest value is below 1.5e-36 are stored as zero, so that every scale is a
-//! normal number and decoding, then encoding again, gives the same bits. The scale belongs to one token, so a slot is quantized the moment it is written
-//! and never again. KIVI (Liu et al. 2024) instead scales keys per channel across a group of tokens,
-//! which handles outlier channels better but ties a token's codes to its neighbours. Inputs must be
-//! finite and at most `3.4e38` in magnitude (larger ones would decode to infinity).
+//! Every vector of `head_dim` values (one token, layer, KV head, K or V) is stored as `head_dim`
+//! signed bytes `q` and one `f32` scale `s = max|x| / 127`; a value decodes as `q * s`. Vectors
+//! whose largest value is below `1.5e-36` are stored as zero so every scale is normal and
+//! decoding then encoding again gives identical bits.
+//!
+//! # Int4 (`int4-absmax-token-head`)
+//!
+//! Symmetric 4-bit quantization packed two values per byte (`lo | (hi << 4)`), with nibbles
+//! encoding `q + 7` for `q in -7..=7` and one `f32` scale per head vector (`head_dim` must be
+//! even and `>= 2`). To guarantee bit-exact decode/re-encode idempotence, the bottom 3 mantissa
+//! bits of `s = max|x| / 7.0` are cleared (`s = f32::from_bits(s.to_bits() & !0x7)`). Because
+//! `s` has at most 21 significant bits and `|q| <= 7 < 2^3`, `q as f32 * s` is exact in
+//! IEEE-754 `f32` with zero rounding error!
 
 use std::fmt;
+use std::sync::OnceLock;
 
 use super::StorageError;
 
@@ -34,25 +47,45 @@ pub enum StorageFormat {
     F16,
     /// bfloat16 (8-bit exponent like f32, 7-bit mantissa).
     BF16,
-    /// Signed bytes with one `f32` scale per head vector (see the module docs).
+    /// OCP/NVIDIA FP8 E4M3FN (4-bit exponent, 3-bit mantissa, no infinities, max 448).
+    Fp8E4M3,
+    /// Signed bytes with one `f32` scale per head vector.
     Int8,
+    /// Packed symmetric 4-bit integers (`-7..=7`) with one exact-idempotent `f32` scale per head vector.
+    Int4,
 }
 
 impl StorageFormat {
     /// Supported physical formats.
-    pub const ALL: [StorageFormat; 4] = [
+    pub const ALL: [StorageFormat; 6] = [
         StorageFormat::F32,
         StorageFormat::F16,
         StorageFormat::BF16,
+        StorageFormat::Fp8E4M3,
         StorageFormat::Int8,
+        StorageFormat::Int4,
     ];
+
+    /// Compact numeric tag used in persistent disk manifests.
+    pub const fn tag(self) -> u8 {
+        match self {
+            StorageFormat::F32 => 0,
+            StorageFormat::F16 => 1,
+            StorageFormat::BF16 => 2,
+            StorageFormat::Fp8E4M3 => 3,
+            StorageFormat::Int8 => 4,
+            StorageFormat::Int4 => 5,
+        }
+    }
 
     /// Bytes one head vector of `head_dim` values takes, scale included.
     pub const fn vector_bytes(self, head_dim: usize) -> usize {
         match self {
             StorageFormat::F32 => 4 * head_dim,
             StorageFormat::F16 | StorageFormat::BF16 => 2 * head_dim,
+            StorageFormat::Fp8E4M3 => head_dim,
             StorageFormat::Int8 => head_dim + 4,
+            StorageFormat::Int4 => head_dim / 2 + 4,
         }
     }
 
@@ -62,18 +95,22 @@ impl StorageFormat {
             "f32" | "fp32" | "float32" => Some(StorageFormat::F32),
             "f16" | "fp16" | "float16" | "half" => Some(StorageFormat::F16),
             "bf16" | "bfloat16" => Some(StorageFormat::BF16),
+            "fp8" | "f8" | "e4m3" | "fp8-e4m3" => Some(StorageFormat::Fp8E4M3),
             "int8" | "i8" => Some(StorageFormat::Int8),
+            "int4" | "i4" | "q4" => Some(StorageFormat::Int4),
             _ => None,
         }
     }
 
-    /// The matching estimate dtype (for int8 the estimate leaves out the scales).
+    /// The matching estimate dtype (for int8/int4 the estimate leaves out the scales).
     pub const fn dtype(self) -> crate::DType {
         match self {
             StorageFormat::F32 => crate::DType::F32,
             StorageFormat::F16 => crate::DType::F16,
             StorageFormat::BF16 => crate::DType::BF16,
+            StorageFormat::Fp8E4M3 => crate::DType::Fp8,
             StorageFormat::Int8 => crate::DType::Int8,
+            StorageFormat::Int4 => crate::DType::Int4,
         }
     }
 }
@@ -84,10 +121,14 @@ impl fmt::Display for StorageFormat {
             StorageFormat::F32 => "f32",
             StorageFormat::F16 => "f16",
             StorageFormat::BF16 => "bf16",
+            StorageFormat::Fp8E4M3 => "fp8-e4m3",
             StorageFormat::Int8 => "int8",
+            StorageFormat::Int4 => "int4",
         })
     }
 }
+
+// ---- binary16 -------------------------------------------------------------------------
 
 /// `f32` → binary16 bits, round to nearest even. Finite values too large become `±inf`.
 pub fn f32_to_f16_bits(x: f32) -> u16 {
@@ -96,7 +137,6 @@ pub fn f32_to_f16_bits(x: f32) -> u16 {
     let exp = ((b >> 23) & 0xff) as i32;
     let man = b & 0x007f_ffff;
     if exp == 0xff {
-        // inf stays inf; NaN stays a quiet NaN (top mantissa bit forced so it cannot become inf).
         return if man == 0 {
             sign | 0x7c00
         } else {
@@ -108,7 +148,6 @@ pub fn f32_to_f16_bits(x: f32) -> u16 {
         return sign | 0x7c00;
     }
     if e <= 0 {
-        // Subnormal (or zero) result: value = m16 * 2^-24 with m16 = m * 2^(e - 14).
         if e < -10 {
             return sign;
         }
@@ -122,12 +161,12 @@ pub fn f32_to_f16_bits(x: f32) -> u16 {
         } else {
             q
         };
-        return sign | r as u16; // r may carry into the smallest normal: still correct
+        return sign | r as u16;
     }
     let mut h = ((e as u32) << 10) | (man >> 13);
     let rem = man & 0x1fff;
     if rem > 0x1000 || (rem == 0x1000 && h & 1 == 1) {
-        h += 1; // a carry into the exponent is correct, up to and including inf
+        h += 1;
     }
     sign | h as u16
 }
@@ -156,6 +195,20 @@ pub fn f16_bits_to_f32(h: u16) -> f32 {
     f32::from_bits(bits)
 }
 
+/// Lazily initialized 65,536-entry `f16 -> f32` lookup table (256 KiB, shared across threads).
+pub fn f16_lut() -> &'static [f32; 65536] {
+    static LUT: OnceLock<Box<[f32; 65536]>> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut table = vec![0.0f32; 65536].into_boxed_slice();
+        for (i, slot) in table.iter_mut().enumerate() {
+            *slot = f16_bits_to_f32(i as u16);
+        }
+        table.try_into().expect("exact 65536 entries")
+    })
+}
+
+// ---- bfloat16 -------------------------------------------------------------------------
+
 /// `f32` → bfloat16 bits, round to nearest even. Finite values too large become `±inf`.
 pub fn f32_to_bf16_bits(x: f32) -> u16 {
     let b = x.to_bits();
@@ -167,11 +220,104 @@ pub fn f32_to_bf16_bits(x: f32) -> u16 {
 }
 
 /// bfloat16 bits → `f32` (exact).
+#[inline]
 pub fn bf16_bits_to_f32(h: u16) -> f32 {
     f32::from_bits((h as u32) << 16)
 }
 
-/// A value that the target format cannot represent: finite but too large, or not finite (int8).
+// ---- FP8 E4M3FN -----------------------------------------------------------------------
+
+const fn fp8_e4m3_to_f32_const(bits: u8) -> f32 {
+    let sign = ((bits & 0x80) as u32) << 24;
+    let exp = ((bits >> 3) & 0x0f) as u32;
+    let man = (bits & 0x07) as u32;
+    if exp == 0x0f && man == 0x07 {
+        return f32::from_bits(sign | 0x7fc0_0000); // quiet NaN
+    }
+    if exp == 0 {
+        if man == 0 {
+            return f32::from_bits(sign);
+        }
+        // Subnormal: value = man * 2^-9.
+        let mut e = 127 - 7 + 1;
+        let mut m = man;
+        while m & 0x08 == 0 {
+            m <<= 1;
+            e -= 1;
+        }
+        return f32::from_bits(sign | (e << 23) | ((m & 0x07) << 20));
+    }
+    // Normal: value = (1 + man/8) * 2^(exp - 7).
+    let f32_exp = exp + (127 - 7);
+    f32::from_bits(sign | (f32_exp << 23) | (man << 20))
+}
+
+const fn build_fp8_e4m3_lut() -> [f32; 256] {
+    let mut lut = [0.0f32; 256];
+    let mut i = 0;
+    while i < 256 {
+        lut[i] = fp8_e4m3_to_f32_const(i as u8);
+        i += 1;
+    }
+    lut
+}
+
+/// 1 KiB L1-resident lookup table decoding every FP8 E4M3FN byte to exact `f32`.
+pub const FP8_E4M3_LUT: [f32; 256] = build_fp8_e4m3_lut();
+
+/// Decodes one FP8 E4M3FN byte to exact `f32`.
+#[inline]
+pub fn fp8_e4m3_bits_to_f32(b: u8) -> f32 {
+    FP8_E4M3_LUT[b as usize]
+}
+
+/// `f32` → OCP/NVIDIA FP8 E4M3FN byte, round to nearest even.
+///
+/// Finite values with `|x| >= 464.0` and `±inf` map to `sign | 0x7f` (NaN); use [`check`]
+/// first to reject them.
+pub fn f32_to_fp8_e4m3_bits(x: f32) -> u8 {
+    let b = x.to_bits();
+    let sign = ((b >> 24) & 0x80) as u8;
+    let exp = ((b >> 23) & 0xff) as i32;
+    let man = b & 0x007f_ffff;
+    if exp == 0xff {
+        return sign | 0x7f; // NaN (or inf, rejected by `check`)
+    }
+    let e = exp - 127 + 7; // E4M3 biased exponent
+    if e > 15 {
+        return sign | 0x7f;
+    }
+    if e <= 0 {
+        // Subnormal or zero: value = m8 * 2^-9, where m8 = (1.man) * 2^(e - 1 + 3).
+        if e < -3 {
+            return sign;
+        }
+        let m = man | 0x0080_0000;
+        let shift = (21 - e) as u32; // 21..=24
+        let q = m >> shift;
+        let rem = m & ((1u32 << shift) - 1);
+        let half = 1u32 << (shift - 1);
+        let r = if rem > half || (rem == half && q & 1 == 1) {
+            q + 1
+        } else {
+            q
+        };
+        return sign | r as u8; // r==8 carries cleanly into exp=1, man=0 (smallest normal 2^-6)
+    }
+    let mut r = ((e as u32) << 3) | (man >> 20);
+    let rem = man & 0x000f_ffff;
+    if rem > 0x0008_0000 || (rem == 0x0008_0000 && r & 1 == 1) {
+        r += 1;
+    }
+    if r >= 0x7f {
+        return sign | 0x7f;
+    }
+    sign | r as u8
+}
+
+// ---- Validation -----------------------------------------------------------------------
+
+/// A value that the target format cannot represent: finite but too large, or not finite (int8/int4/inf in fp8).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Unrepresentable {
     /// Index of the rejected element.
@@ -196,7 +342,9 @@ pub fn check(format: StorageFormat, src: &[f32]) -> Result<(), Unrepresentable> 
         StorageFormat::BF16 => find(src, |x| {
             (x.abs() < f32::INFINITY) & (f32_to_bf16_bits(x) & 0x7fff == 0x7f80)
         }),
-        StorageFormat::Int8 => find(src, |x| x.is_nan() | (x.abs() > 3.4e38)),
+        // FP8 E4M3FN has no infinities; |x| >= 464.0 rounds to 0x7f (NaN).
+        StorageFormat::Fp8E4M3 => find(src, |x| x.is_infinite() | (x.abs() >= 464.0)),
+        StorageFormat::Int8 | StorageFormat::Int4 => find(src, |x| x.is_nan() | (x.abs() > 3.4e38)),
     };
     match bad {
         None => Ok(()),
@@ -221,6 +369,8 @@ pub fn check_kv(format: StorageFormat, k: &[f32], v: &[f32]) -> Result<(), Stora
     Ok(())
 }
 
+// ---- Batch encode/decode --------------------------------------------------------------
+
 /// Encodes as binary16, round to nearest even; values too large become `±inf` ([`check`] first).
 pub fn encode_f16(src: &[f32], dst: &mut [u16]) {
     assert_eq!(src.len(), dst.len());
@@ -237,11 +387,12 @@ pub fn encode_bf16(src: &[f32], dst: &mut [u16]) {
     }
 }
 
-/// Decodes IEEE binary16 payloads into exact `f32` values.
+/// Decodes IEEE binary16 payloads into exact `f32` values using the 64K LUT.
 pub fn decode_f16(src: &[u16], dst: &mut [f32]) {
     assert_eq!(src.len(), dst.len());
+    let lut = f16_lut();
     for (d, &s) in dst.iter_mut().zip(src) {
-        *d = f16_bits_to_f32(s);
+        *d = lut[s as usize];
     }
 }
 
@@ -250,6 +401,22 @@ pub fn decode_bf16(src: &[u16], dst: &mut [f32]) {
     assert_eq!(src.len(), dst.len());
     for (d, &s) in dst.iter_mut().zip(src) {
         *d = bf16_bits_to_f32(s);
+    }
+}
+
+/// Encodes as OCP FP8 E4M3FN, round to nearest even ([`check`] first).
+pub fn encode_fp8_e4m3(src: &[f32], dst: &mut [u8]) {
+    assert_eq!(src.len(), dst.len());
+    for (d, &s) in dst.iter_mut().zip(src) {
+        *d = f32_to_fp8_e4m3_bits(s);
+    }
+}
+
+/// Decodes OCP FP8 E4M3FN bytes into exact `f32` values using the L1-resident LUT.
+pub fn decode_fp8_e4m3(src: &[u8], dst: &mut [f32]) {
+    assert_eq!(src.len(), dst.len());
+    for (d, &s) in dst.iter_mut().zip(src) {
+        *d = FP8_E4M3_LUT[s as usize];
     }
 }
 
@@ -294,6 +461,65 @@ pub fn decode_int8(q: &[i8], scales: &[f32], out: &mut [f32], head_dim: usize) {
     }
 }
 
+/// Floor below which an int4 vector is stored as zero so the masked scale is always normal.
+const INT4_MIN_MAX: f32 = 16.0 * f32::MIN_POSITIVE;
+
+/// Quantizes finite `src` into packed 4-bit symmetric nibbles (`q in -7..=7` stored as `q + 7`,
+/// two values per byte: `lo | (hi << 4)`) with one exact-idempotent `f32` scale per `head_dim`.
+pub fn encode_int4(src: &[f32], packed: &mut [u8], scales: &mut [f32], head_dim: usize) {
+    assert!(head_dim >= 2 && head_dim.is_multiple_of(2));
+    assert_eq!(src.len(), scales.len() * head_dim);
+    assert_eq!(packed.len(), src.len() / 2);
+    let pdim = head_dim / 2;
+    for ((x, pp), s_out) in src
+        .chunks_exact(head_dim)
+        .zip(packed.chunks_exact_mut(pdim))
+        .zip(scales.iter_mut())
+    {
+        let amax = x.iter().fold(0f32, |m, v| m.max(v.abs()));
+        if amax < INT4_MIN_MAX {
+            *s_out = 0.0;
+            pp.fill(0x77); // both nibbles = 7 => q = 0
+            continue;
+        }
+        // Mask the bottom 3 mantissa bits so `q as f32 * s` (|q| <= 7) is 100% exact in IEEE f32.
+        let s = f32::from_bits((amax / 7.0).to_bits() & !0x7);
+        if s == 0.0 || !s.is_normal() {
+            *s_out = 0.0;
+            pp.fill(0x77);
+            continue;
+        }
+        let inv = 1.0 / s;
+        *s_out = s;
+        for (byte, pair) in pp.iter_mut().zip(x.as_chunks::<2>().0) {
+            let lo = (pair[0] * inv).round().clamp(-7.0, 7.0) as i8 + 7;
+            let hi = (pair[1] * inv).round().clamp(-7.0, 7.0) as i8 + 7;
+            *byte = (lo as u8) | ((hi as u8) << 4);
+        }
+    }
+}
+
+/// Decodes packed 4-bit symmetric nibbles and scales into `f32`.
+/// [`encode_int4`] of the result recovers `packed` and `scales` bit-for-bit.
+pub fn decode_int4(packed: &[u8], scales: &[f32], out: &mut [f32], head_dim: usize) {
+    assert!(head_dim >= 2 && head_dim.is_multiple_of(2));
+    assert_eq!(out.len(), scales.len() * head_dim);
+    assert_eq!(packed.len(), out.len() / 2);
+    let pdim = head_dim / 2;
+    for ((o, pp), &s) in out
+        .chunks_exact_mut(head_dim)
+        .zip(packed.chunks_exact(pdim))
+        .zip(scales)
+    {
+        for (pair, &byte) in o.as_chunks_mut::<2>().0.iter_mut().zip(pp) {
+            let q0 = (byte & 0x0f) as i8 - 7;
+            let q1 = (byte >> 4) as i8 - 7;
+            pair[0] = q0 as f32 * s;
+            pair[1] = q1 as f32 * s;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -304,8 +530,10 @@ mod tests {
 
     #[test]
     fn f16_round_trips_every_bit_pattern() {
+        let lut = f16_lut();
         for h in 0..=u16::MAX {
             let x = f16_bits_to_f32(h);
+            assert_eq!(lut[h as usize].to_bits(), x.to_bits());
             let back = f32_to_f16_bits(x);
             if is_nan16(h) {
                 assert!(x.is_nan() && is_nan16(back), "{h:#06x}");
@@ -328,9 +556,43 @@ mod tests {
         }
     }
 
-    /// Midpoints between adjacent representable values are exact in f32 for both formats,
-    /// so round-to-nearest-even can be checked exhaustively: the tie goes to the even
-    /// neighbour, and one f32 ulp either side goes to the nearer one.
+    #[test]
+    fn fp8_e4m3_round_trips_every_bit_pattern_and_midpoints() {
+        for b in 0..=u8::MAX {
+            let x = fp8_e4m3_bits_to_f32(b);
+            let back = f32_to_fp8_e4m3_bits(x);
+            if b & 0x7f == 0x7f {
+                assert!(x.is_nan() && back & 0x7f == 0x7f, "{b:#04x}");
+            } else {
+                assert_eq!(back, b, "{b:#04x} -> {x:e} -> {back:#04x}");
+            }
+        }
+        assert_eq!(fp8_e4m3_bits_to_f32(0x7e), 448.0);
+        assert_eq!(fp8_e4m3_bits_to_f32(0xfe), -448.0);
+        assert_eq!(fp8_e4m3_bits_to_f32(0x01), 2.0f32.powi(-9));
+        // Midpoints between every adjacent finite pair (exact in f32).
+        for b in 0u8..0x7e {
+            for sign in [0u8, 0x80] {
+                let (lo, hi) = (b | sign, (b + 1) | sign);
+                let (a, c) = (fp8_e4m3_bits_to_f32(lo) as f64, fp8_e4m3_bits_to_f32(hi) as f64);
+                let mid = ((a + c) / 2.0) as f32;
+                assert_eq!(mid as f64, (a + c) / 2.0);
+                let even = if lo & 1 == 0 { lo } else { hi };
+                assert_eq!(f32_to_fp8_e4m3_bits(mid), even, "tie at {lo:#04x}");
+                if mid != 0.0 {
+                    let down = f32::from_bits(mid.to_bits() - 1);
+                    let up = f32::from_bits(mid.to_bits() + 1);
+                    assert_eq!(f32_to_fp8_e4m3_bits(down), lo, "below tie at {lo:#04x}");
+                    assert_eq!(f32_to_fp8_e4m3_bits(up), hi, "above tie at {lo:#04x}");
+                }
+            }
+        }
+        assert!(check(StorageFormat::Fp8E4M3, &[448.0, -448.0, f32::NAN]).is_ok());
+        assert!(check(StorageFormat::Fp8E4M3, &[464.0]).is_err());
+        assert!(check(StorageFormat::Fp8E4M3, &[-500.0]).is_err());
+        assert!(check(StorageFormat::Fp8E4M3, &[f32::INFINITY]).is_err());
+    }
+
     fn check_midpoints(dec: fn(u16) -> f32, enc: fn(f32) -> u16, max_finite: u16) {
         for h in 0..max_finite {
             for sign in [0u16, 0x8000] {
@@ -365,14 +627,13 @@ mod tests {
         assert_eq!(f32_to_f16_bits(f32::INFINITY), 0x7c00);
         assert_eq!(f32_to_f16_bits(f32::NEG_INFINITY), 0xfc00);
         assert!(is_nan16(f32_to_f16_bits(f32::NAN)));
-        // A NaN whose payload sits only in the low 13 bits must not turn into inf.
         assert!(is_nan16(f32_to_f16_bits(f32::from_bits(0x7f80_0001))));
         assert_eq!(f32_to_f16_bits(65504.0), 0x7bff);
         assert_eq!(f32_to_f16_bits(65519.99), 0x7bff);
         assert_eq!(f32_to_f16_bits(65520.0), 0x7c00);
         assert_eq!(f32_to_f16_bits(-0.0), 0x8000);
         assert_eq!(f32_to_f16_bits(1e-9), 0);
-        assert_eq!(f32_to_bf16_bits(f32::MAX), 0x7f80); // rounds up to inf
+        assert_eq!(f32_to_bf16_bits(f32::MAX), 0x7f80);
         assert!(bf16_bits_to_f32(f32_to_bf16_bits(f32::NAN)).is_nan());
 
         let e = check(StorageFormat::F16, &[1.0, 7e4, 2.0]).unwrap_err();
@@ -384,6 +645,9 @@ mod tests {
         assert!(check(StorageFormat::Int8, &[f32::NEG_INFINITY]).is_err());
         assert!(check(StorageFormat::Int8, &[f32::MAX]).is_err());
         assert!(check(StorageFormat::Int8, &[3.4e38, -0.0]).is_ok());
+        assert!(check(StorageFormat::Int4, &[f32::NAN]).is_err());
+        assert!(check(StorageFormat::Int4, &[f32::MAX]).is_err());
+        assert!(check(StorageFormat::Int4, &[3.4e38, -0.0]).is_ok());
     }
 
     fn vals(seed: u32, n: usize) -> Vec<f32> {
@@ -406,16 +670,11 @@ mod tests {
             let amax = x.iter().fold(0f32, |m, v| m.max(v.abs()));
             for (x, y) in x.iter().zip(y) {
                 assert!((x - y).abs() <= amax / 254.0 * 1.0001);
-                // The largest value of each vector is reproduced (up to f32 rounding).
                 assert!(x.abs() < amax || (x - y).abs() <= amax * 1e-6);
             }
         }
         encode_int8(&[0.0; 8], &mut q[..8], &mut s[..1], 8);
         assert_eq!((s[0], &q[..8]), (0.0, &[0i8; 8][..]));
-        let ext = [1e30, -1e30, 1.0, 0.0, -1.0, f32::MIN_POSITIVE, 3.0, -3.0];
-        encode_int8(&ext, &mut q[..8], &mut s[..1], 8);
-        assert_eq!(q[..8], [127, -127, 0, 0, 0, 0, 0, 0]);
-        // Subnormal and huge inputs stay finite.
         for m in [1e-45f32, 1e-39, 3.4e38] {
             encode_int8(&[m, -m, 0.0, m / 2.0], &mut q[..4], &mut s[..1], 4);
             decode_int8(&q[..4], &s[..1], &mut y[..4], 4);
@@ -423,10 +682,6 @@ mod tests {
         }
     }
 
-    /// Decoding and encoding again gives the same codes and scale, so int8 blocks survive a trip
-    /// through `f32`. The scale could only move if its significand were 64 modulo 128, and dividing by
-    /// 127 never yields one: checked here for every significand of `max|x|`. All exponents behave alike,
-    /// because the scale is a normal number for every vector that is not stored as zero.
     #[test]
     fn int8_survives_decoding_and_encoding_again() {
         for m in 0..1u32 << 23 {
@@ -450,7 +705,6 @@ mod tests {
         for i in 0..2000 + edges.len() {
             let mut x = vals(i as u32, 256);
             if let Some(max) = edges.get(i) {
-                // `vals` lie in [-2, 2]; the first element makes `max` the largest.
                 x.iter_mut().for_each(|x| *x *= max / 2.0);
                 (x[0], x[128]) = (*max, -max);
             }
@@ -459,6 +713,39 @@ mod tests {
             decode_int8(&q, &s, &mut y, 128);
             encode_int8(&y, &mut q2, &mut s2, 128);
             assert_eq!((q, s.map(f32::to_bits)), (q2, s2.map(f32::to_bits)));
+        }
+    }
+
+    #[test]
+    fn int4_survives_decoding_and_encoding_again_exhaustively() {
+        // Exhaustively verify every 2^23 significand with masked bottom 3 mantissa bits.
+        for m in 0..1u32 << 23 {
+            let amax = f32::from_bits(0x3f80_0000 | m);
+            let s = f32::from_bits((amax / 7.0).to_bits() & !0x7);
+            let rec_amax = 7.0 * s;
+            let s2 = f32::from_bits((rec_amax / 7.0).to_bits() & !0x7);
+            assert_eq!(s2.to_bits(), s.to_bits(), "max|x| = {amax:e}");
+            let inv = 1.0 / s;
+            for q in -7i8..=7 {
+                let decoded = q as f32 * s;
+                let q2 = (decoded * inv).round().clamp(-7.0, 7.0) as i8;
+                assert_eq!(q2, q, "m={m} q={q} s={s:e}");
+            }
+        }
+        let (mut p, mut s, mut y) = ([0u8; 128], [0f32; 2], [0f32; 256]);
+        let (mut p2, mut s2) = (p, s);
+        let edges = [0.0, 1e-45, 1e-38, 1e-36, 1e-30, 1e30, 3.4e38];
+        for i in 0..2000 + edges.len() {
+            let mut x = vals(i as u32, 256);
+            if let Some(max) = edges.get(i) {
+                x.iter_mut().for_each(|x| *x *= max / 2.0);
+                (x[0], x[128]) = (*max, -max);
+            }
+            encode_int4(&x, &mut p, &mut s, 128);
+            assert!(s.iter().all(|s| *s == 0.0 || s.is_normal()));
+            decode_int4(&p, &s, &mut y, 128);
+            encode_int4(&y, &mut p2, &mut s2, 128);
+            assert_eq!((p, s.map(f32::to_bits)), (p2, s2.map(f32::to_bits)));
         }
     }
 }

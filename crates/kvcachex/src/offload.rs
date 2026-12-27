@@ -163,6 +163,21 @@ impl HostTier {
         self.by_cid.contains_key(&cid)
     }
 
+    pub(crate) fn store_ref(&self) -> &CpuKvStorage {
+        &self.store
+    }
+
+    pub(crate) fn exportable_entries(&self) -> Vec<(usize, u64, u64, u64, Vec<u32>)> {
+        self.slots
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| {
+                e.as_ref()
+                    .map(|e| (i, e.key.namespace, e.key.parent_cid, e.cid, e.key.tokens.clone()))
+            })
+            .collect()
+    }
+
     fn touch(&mut self, slot: usize) {
         self.tick += 1;
         let e = self.slots[slot].as_mut().expect("live slot");
@@ -180,14 +195,18 @@ impl HostTier {
     }
 
     /// A free slot, evicting the least recently used entry if needed.
-    fn alloc(&mut self) -> Option<usize> {
+    /// Returns `(slot, evicted_entry)`.
+    fn alloc_with_eviction(&mut self) -> Option<(usize, Option<(Key, u64)>)> {
         if let Some(s) = self.free.pop() {
-            return Some(s);
+            return Some((s, None));
         }
         let (_, &slot) = self.lru.first_key_value()?;
-        self.drop_slot(slot);
+        let e = self.slots[slot].take().expect("live slot");
+        self.index.remove(&e.key);
+        self.by_cid.remove(&e.cid);
+        self.lru.remove(&e.tick);
         self.stats.host_evictions += 1;
-        self.free.pop()
+        Some((slot, Some((e.key, e.cid))))
     }
 
     fn lookup(&mut self, namespace: u64, parent_cid: u64, tokens: &[u32]) -> Option<(usize, u64)> {
@@ -262,19 +281,43 @@ impl<S: KvStorage> PagedKvCache<S> {
         )
     }
 
-    /// Copies blocks the last manager call evicted into the host tier. Must run before any
-    /// write or copy into those blocks. `admitted` names the sequence whose admission caused the
-    /// evictions: what [`Self::restore_from_host`] will look up for it is not dropped to make room.
+    /// Bytes held across all three tiers: `(primary storage, host tier, disk tier)`.
+    pub fn bytes_by_all_tiers(&self) -> (usize, usize, usize) {
+        (
+            self.storage.storage_bytes(),
+            self.host.as_ref().map_or(0, HostTier::bytes),
+            self.disk.as_ref().map_or(0, crate::disk::DiskTier::bytes),
+        )
+    }
+
+    /// Copies blocks the last manager call evicted into the host tier (cascading evicted host
+    /// entries to the disk tier if enabled). Must run before any write or copy into those blocks.
     pub(crate) fn offload_evicted(&mut self, admitted: Option<(SeqId, u64)>) -> Result<(), CacheError> {
         let evicted = self.manager.take_evictions();
-        if evicted.is_empty() || self.host.is_none() {
+        if evicted.is_empty() || (self.host.is_none() && self.disk.is_none()) {
+            return Ok(());
+        }
+        if self.host.is_none() {
+            // Direct Primary -> Disk offload when host tier is not enabled.
+            for EvictedBlock {
+                block,
+                namespace,
+                parent_cid,
+                cid,
+                tokens,
+            } in evicted
+            {
+                let copied = self.storage.export_block_raw_for_disk(block);
+                if let (Ok((payload, scales)), Some(d)) = (copied, self.disk.as_mut()) {
+                    let _ = d.put_by_cid(namespace, parent_cid, cid, &tokens, &payload, &scales);
+                }
+            }
             return Ok(());
         }
         let keep = match admitted {
             Some((seq, namespace)) => self.restorable(seq, namespace, &evicted)?,
             None => Vec::new(),
         };
-        // Entries outside the LRU queue cannot be dropped.
         let host = self.host.as_mut().expect("checked");
         for cid in &keep {
             if let Some(&slot) = host.by_cid.get(cid) {
@@ -311,10 +354,23 @@ impl<S: KvStorage> PagedKvCache<S> {
                 host.stats.offload_dedup += 1;
                 continue;
             }
-            let Some(slot) = host.alloc() else {
+            let Some((slot, victim)) = host.alloc_with_eviction() else {
                 host.stats.offload_failures += 1;
                 continue;
             };
+            // Cascade evicted host entry down to the persistent disk tier before overwriting `slot`.
+            if let (Some((vkey, vcid)), Some(d)) = (victim, self.disk.as_mut()) {
+                if let Ok((payload, scales)) = host.store.export_block_raw(BlockId::physical(slot as u32)) {
+                    let _ = d.put_by_cid(
+                        vkey.namespace,
+                        vkey.parent_cid,
+                        vcid,
+                        &vkey.tokens,
+                        &payload,
+                        &scales,
+                    );
+                }
+            }
             let copied = self
                 .storage
                 .export_block(block, &mut host.store, BlockId::physical(slot as u32));

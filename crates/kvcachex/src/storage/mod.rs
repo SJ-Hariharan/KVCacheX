@@ -35,7 +35,7 @@ pub mod format;
 use std::fmt;
 use std::sync::OnceLock;
 
-pub use cpu::{CpuKvStorage, SlotsRef};
+pub use cpu::{BlockOrder, CpuKvStorage, SlotsRef};
 pub use format::StorageFormat;
 
 use crate::error::CacheError;
@@ -237,6 +237,37 @@ pub trait KvStorage {
         }
         Ok(())
     }
+
+    /// Exports one block's raw little-endian bytes `(payload, scales)` for the persistent disk tier.
+    fn export_block_raw_for_disk(&self, _block: BlockId) -> Result<(Vec<u8>, Vec<u8>), StorageError> {
+        Err(StorageError::Unsupported(
+            "raw disk export requires host storage".into(),
+        ))
+    }
+
+    /// Imports one block's raw little-endian bytes produced by [`Self::export_block_raw_for_disk`].
+    fn import_block_raw_for_disk(
+        &mut self,
+        _block: BlockId,
+        _payload: &[u8],
+        _scales: &[u8],
+    ) -> Result<(), StorageError> {
+        Err(StorageError::Unsupported(
+            "raw disk import requires host storage".into(),
+        ))
+    }
+
+    /// Like [`Self::write_slots`] when the caller already validated `k` and `v` via `format::check_kv`.
+    fn write_slots_prechecked(
+        &mut self,
+        block: BlockId,
+        slot: u32,
+        layer: u32,
+        k: &[f32],
+        v: &[f32],
+    ) -> Result<(), StorageError> {
+        self.write_slots(block, slot, layer, k, v)
+    }
 }
 
 /// Shape of a block-structured KV store and checked offset arithmetic shared by backends.
@@ -396,6 +427,10 @@ pub struct PagedKvCache<S: KvStorage = CpuKvStorage> {
     poisoned: OnceLock<StorageError>,
     /// Optional host offload tier ([`crate::offload`]).
     pub(crate) host: Option<crate::offload::HostTier>,
+    /// Optional live sequence preemption swap tier ([`crate::swap`]).
+    pub(crate) swap: Option<crate::swap::SwapTier>,
+    /// Optional persistent SHA-256 content-addressed disk tier ([`crate::disk`]).
+    pub(crate) disk: Option<crate::disk::DiskTier>,
     /// Optional identity registry ([`crate::identity`]).
     registry: Option<NamespaceRegistry>,
 }
@@ -443,8 +478,18 @@ impl PagedKvCache<CpuKvStorage> {
         cfg: CacheConfig,
         format: StorageFormat,
     ) -> Result<Self, CacheError> {
+        Self::new_cpu_with_options(geom, cfg, format, BlockOrder::default())
+    }
+
+    /// Host cache storing values in `format` with the specified [`BlockOrder`] (`Nhd` or `Hnd`).
+    pub fn new_cpu_with_options(
+        geom: &ModelGeometry,
+        cfg: CacheConfig,
+        format: StorageFormat,
+        order: BlockOrder,
+    ) -> Result<Self, CacheError> {
         check_config(cfg)?;
-        let st = CpuKvStorage::try_with_format(geom, cfg.block_size, cfg.num_blocks, format)?;
+        let st = CpuKvStorage::try_with_options(geom, cfg.block_size, cfg.num_blocks, format, order)?;
         Self::with_storage(cfg, st)
     }
 
@@ -526,6 +571,8 @@ impl<S: KvStorage> PagedKvCache<S> {
             storage,
             poisoned: OnceLock::new(),
             host: None,
+            swap: None,
+            disk: None,
             registry: None,
         })
     }
@@ -637,6 +684,7 @@ impl<S: KvStorage> PagedKvCache<S> {
         let mut adm = self.manager.create_sequence(namespace, prompt)?;
         self.offload_evicted(Some((adm.seq, namespace)))?;
         adm.cached_tokens += self.restore_from_host(&adm, namespace)?;
+        adm.cached_tokens += self.restore_from_disk(&adm, namespace)?;
         Ok(adm)
     }
 
@@ -711,7 +759,9 @@ impl<S: KvStorage> PagedKvCache<S> {
             let (block, slot) = self.manager.writable_slot(seq, pos)?;
             let run = (bs - slot as usize).min(end - pos);
             let (a, b) = ((pos - start) * w, (pos - start + run) * w);
-            let r = self.storage.write_slots(block, slot, layer, &k[a..b], &v[a..b]);
+            let r = self
+                .storage
+                .write_slots_prechecked(block, slot, layer, &k[a..b], &v[a..b]);
             self.storage_result(r)?;
             pos += run;
         }
@@ -777,7 +827,15 @@ impl<S: KvStorage> PagedKvCache<S> {
     /// Records that K/V for the leading `computed` tokens has been written.
     pub fn mark_computed(&mut self, seq: SeqId, computed: usize) -> Result<(), CacheError> {
         self.check_poison()?;
-        self.manager.mark_computed(seq, computed)
+        self.manager.mark_computed(seq, computed)?;
+        if let Some(d) = self.disk.as_mut() {
+            let ns = self.manager.namespace(seq)?;
+            let bs = self.manager.config().block_size as usize;
+            let tokens = self.manager.tokens(seq)?;
+            let cids = self.manager.published_cids(seq)?;
+            d.record_sequence_hashes(ns, tokens, cids, bs);
+        }
+        Ok(())
     }
 
     /// Forks a fully computed sequence, sharing its blocks until a later write needs a copy.
@@ -786,16 +844,75 @@ impl<S: KvStorage> PagedKvCache<S> {
         self.manager.fork(seq)
     }
 
+    /// Forks `seq` at any computed prefix length `prefix_len <= computed`.
+    pub fn fork_at(&mut self, seq: SeqId, prefix_len: usize) -> Result<SeqId, CacheError> {
+        self.check_poison()?;
+        self.manager.fork_at(seq, prefix_len)
+    }
+
+    /// Truncates `seq` to `new_len` tokens (see [`CacheManager::truncate`]).
+    pub fn truncate(&mut self, seq: SeqId, new_len: usize) -> Result<(), CacheError> {
+        self.check_poison()?;
+        self.manager.truncate(seq, new_len)
+    }
+
+    /// Rolls back `drop_tokens` tokens from `seq` (see [`CacheManager::rollback`]).
+    pub fn rollback(&mut self, seq: SeqId, drop_tokens: usize) -> Result<usize, CacheError> {
+        self.check_poison()?;
+        self.manager.rollback(seq, drop_tokens)
+    }
+
+    /// Pins a cached prefix so eviction cannot drop it until [`Self::unpin_prefix`].
+    pub fn pin_prefix(
+        &mut self,
+        namespace: u64,
+        prompt: &[u32],
+    ) -> Result<(crate::manager::PinId, usize), CacheError> {
+        self.check_poison()?;
+        self.manager.pin_prefix(namespace, prompt)
+    }
+
+    /// Releases a previously created prefix pin.
+    pub fn unpin_prefix(&mut self, pin: crate::manager::PinId) -> Result<(), CacheError> {
+        self.check_poison()?;
+        self.manager.unpin_prefix(pin)
+    }
+
+    /// Sets the active eviction policy on the underlying block pool.
+    pub fn set_eviction_policy(&mut self, policy: crate::pool::EvictionPolicy) {
+        self.manager.set_eviction_policy(policy);
+    }
+
+    /// Reclaims unreachable cached free blocks whose non-root parent was evicted.
+    pub fn reclaim_orphans(&mut self) -> u32 {
+        self.manager.reclaim_orphans()
+    }
+
+    /// StreamingLLM compaction retaining `sink_blocks` and trailing `window_blocks`.
+    pub fn compact_sliding_window(
+        &mut self,
+        seq: SeqId,
+        sink_blocks: usize,
+        window_blocks: usize,
+    ) -> Result<usize, CacheError> {
+        self.check_poison()?;
+        self.manager
+            .compact_sliding_window(seq, sink_blocks, window_blocks)
+    }
+
     /// Releases the sequence and decrements its references to physical blocks.
     pub fn release(&mut self, seq: SeqId) -> Result<(), CacheError> {
         self.check_poison()?;
         self.manager.release(seq)
     }
 
-    /// Drops cached content from free primary blocks and the whole host tier.
+    /// Drops cached content from free primary blocks, the host tier, and the disk tier.
     pub fn clear_prefix_cache(&mut self) -> u32 {
         if let Some(h) = self.host.as_mut() {
             h.clear();
+        }
+        if let Some(d) = self.disk.as_mut() {
+            d.clear();
         }
         self.manager.clear_prefix_cache()
     }

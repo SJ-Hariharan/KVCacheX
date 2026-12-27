@@ -1,6 +1,7 @@
 //! `kvx`: KVCacheX command-line tool.
 
 mod bench;
+mod bench_v2;
 #[cfg(feature = "cuda")]
 mod gpu;
 mod sim;
@@ -10,23 +11,28 @@ mod workload;
 use std::fmt::Write as _;
 use std::path::Path;
 
-use kvcachex::geometry::{estimate, ModelGeometry};
+use kvcachex::geometry::{estimate, HybridModelGeometry, ModelGeometry};
 use kvcachex::{CacheConfig, DType};
 
-use sim::{Backend, ContiguousBackend, PagedBackend, SchedConfig, SimResult};
+use sim::{
+    Backend, ContiguousBackend, PagedBackend, PagedPriorityLeafBackend, PagedSwapBackend, SchedConfig,
+    SimResult,
+};
 use util::{Args, Json};
 use workload::{Kind, WorkloadSpec};
 
 const USAGE: &str = "\
-kvx: KVCacheX tools
+kvx: KVCacheX v2 tools
 
 USAGE:
-  kvx estimate  [--model llama-3-8b] [--dtype f16] [--block-size 16] [--seq-len 4096] [--batch 32]
-                [--reserve-len <tokens>] [--budget-gib <GiB>]
-  kvx simulate  [--workload short|long|mixed|shared-prefix|parallel] [--requests 400]
+  kvx estimate  [--model llama-3-8b] [--dtype f16|fp8|int8|int4] [--block-size 16] [--seq-len 4096]
+                [--batch 32] [--reserve-len <tokens>] [--budget-gib <GiB>] [--hybrid]
+  kvx simulate  [--workload short|long|mixed|shared-prefix|parallel|speculative] [--requests 400]
                 [--rate 2.0] [--seed 1] [--model llama-3-8b] [--kv-gib 2] [--block-size 16]
-                [--max-batch-tokens 4096] [--max-seqs 256] [--check-every 0] [--json out.json]
+                [--max-batch-tokens 4096] [--max-seqs 256] [--check-every 0] [--trace file.jsonl]
+                [--json out.json]
   kvx bench     [--reps 20] [--warmup 3] [--block-size 16] [--json out.json]
+  kvx bench-v2  (CPU attention speedups, concurrency scaling, 3-tier persistence, quantization accuracy)
   kvx report    [--out results] [--requests 400] [--seeds 3]   (all workloads + bench → REPORT.md)
   kvx models
   kvx gpu-info  [--device 0]                                   (build with --features cuda)
@@ -59,6 +65,7 @@ fn main() {
         "estimate" => cmd_estimate(&args),
         "simulate" => cmd_simulate(&args),
         "bench" => cmd_bench(&args),
+        "bench-v2" => bench_v2::run_all(),
         "report" => cmd_report(&args),
         #[cfg(feature = "cuda")]
         "gpu-info" => gpu::cmd_info(&args),
@@ -103,6 +110,7 @@ fn known_flags(cmd: &str) -> Option<&'static [&'static str]> {
             "batch",
             "reserve-len",
             "budget-gib",
+            "hybrid",
         ],
         "simulate" => &[
             "workload",
@@ -116,9 +124,11 @@ fn known_flags(cmd: &str) -> Option<&'static [&'static str]> {
             "max-batch-tokens",
             "max-seqs",
             "check-every",
+            "trace",
             "json",
         ],
         "bench" => &["reps", "warmup", "block-size", "json"],
+        "bench-v2" => &[],
         "report" => &[
             "out",
             "requests",
@@ -163,6 +173,34 @@ fn geometry(args: &Args) -> Result<ModelGeometry, String> {
 const GIB: f64 = (1u64 << 30) as f64;
 
 fn cmd_estimate(args: &Args) -> Result<(), String> {
+    if args.flag("hybrid") {
+        let name = args.str("model", "gemma-3-27b");
+        let mut h = HybridModelGeometry::preset(&name).ok_or_else(|| {
+            format!(
+                "unknown hybrid model '{name}' (choices: {:?})",
+                HybridModelGeometry::PRESETS
+            )
+        })?;
+        if let Some(d) = args.opt("dtype") {
+            h.dtype = DType::parse(d).ok_or_else(|| format!("unknown dtype '{d}'"))?;
+        }
+        let len: u64 = args.num("seq-len", 32768)?;
+        let batch: usize = args.num("batch", 1)?;
+        let total = h.total_bytes_at_seq_len(len) * batch as u64;
+        let full = h.full_baseline_bytes_at_seq_len(len) * batch as u64;
+        println!(
+            "hybrid model     {} ({}, {} layers)",
+            h.name,
+            h.dtype,
+            h.layers.len()
+        );
+        println!("seq_len / batch  {len} x {batch}");
+        println!("avg bytes/token  {:.1}", h.bytes_per_token_at_seq_len(len));
+        println!("hybrid KV        {:.3} GiB", total as f64 / GIB);
+        println!("full baseline    {:.3} GiB", full as f64 / GIB);
+        println!("savings vs full  {:.1}%", 100.0 * h.savings_vs_full(len));
+        return Ok(());
+    }
     let g = geometry(args)?;
     let bs: u32 = args.num("block-size", 16)?;
     let len: u64 = args.num("seq-len", 4096)?;
@@ -258,6 +296,10 @@ fn sim_setup(args: &Args) -> Result<SimSetup, String> {
 
 fn run_all_backends(s: &SimSetup) -> Result<Vec<SimResult>, String> {
     let reqs = workload::generate(&s.spec);
+    run_all_backends_on(&reqs, s)
+}
+
+fn run_all_backends_on(reqs: &[workload::Request], s: &SimSetup) -> Result<Vec<SimResult>, String> {
     let cfg = |prefix| CacheConfig {
         block_size: s.block_size,
         num_blocks: s.num_blocks,
@@ -267,10 +309,12 @@ fn run_all_backends(s: &SimSetup) -> Result<Vec<SimResult>, String> {
         Box::new(ContiguousBackend::new(s.num_blocks as u64 * s.block_size as u64)),
         Box::new(PagedBackend::new(cfg(false))),
         Box::new(PagedBackend::new(cfg(true))),
+        Box::new(PagedPriorityLeafBackend::new(cfg(true))),
+        Box::new(PagedSwapBackend::new(cfg(true))),
     ];
     let results: Vec<SimResult> = backends
         .iter_mut()
-        .map(|b| sim::run(&reqs, b.as_mut(), s.sched))
+        .map(|b| sim::run(reqs, b.as_mut(), s.sched))
         .collect();
     if let Some(r) = results.iter().find(|r| r.truncated) {
         return Err(format!(
@@ -326,19 +370,32 @@ fn setup_json(s: &SimSetup) -> Json {
 
 fn cmd_simulate(args: &Args) -> Result<(), String> {
     let s = sim_setup(args)?;
-    println!(
-        "workload {} ({}), {} requests, rate {}/step, seed {}; {} {:.2} GiB KV = {} blocks x {} tokens\n",
-        s.spec.kind.name(),
-        s.spec.kind.describe(),
-        s.spec.requests,
-        s.spec.arrival_rate,
-        s.spec.seed,
-        s.model.name,
-        s.kv_gib,
-        s.num_blocks,
-        s.block_size
-    );
-    let results = run_all_backends(&s)?;
+    let results = if let Some(trace_path) = args.opt("trace") {
+        let reqs = workload::load_jsonl_trace(trace_path)?;
+        println!(
+            "trace {trace_path} ({} requests); {} {:.2} GiB KV = {} blocks x {} tokens\n",
+            reqs.len(),
+            s.model.name,
+            s.kv_gib,
+            s.num_blocks,
+            s.block_size
+        );
+        run_all_backends_on(&reqs, &s)?
+    } else {
+        println!(
+            "workload {} ({}), {} requests, rate {}/step, seed {}; {} {:.2} GiB KV = {} blocks x {} tokens\n",
+            s.spec.kind.name(),
+            s.spec.kind.describe(),
+            s.spec.requests,
+            s.spec.arrival_rate,
+            s.spec.seed,
+            s.model.name,
+            s.kv_gib,
+            s.num_blocks,
+            s.block_size
+        );
+        run_all_backends(&s)?
+    };
     print!("{}", sim_table(&results));
     if let Some(path) = args.opt("json") {
         let j = Json::obj(vec![

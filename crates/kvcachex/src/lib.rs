@@ -1,21 +1,14 @@
-//! # KVCacheX
+//! # KVCacheX v2
 //!
-//! Paged storage for the K/V tensors of an LLM inference engine: fixed-size blocks, per-sequence block
-//! tables, reference-counted sharing (fork and copy-on-write), exact prefix caching, LRU eviction and a
-//! host offload tier. A value is converted to the storage format once, when it is written; sharing,
-//! copying, evicting and restoring never change its bits.
-//!
-//! The crate manages **attention KV-cache memory**: the Key/Value tensors an inference engine
-//! keeps per token. It is not API-level prompt caching.
-//!
-//! * [`geometry`]: per-token and per-block memory sizes for MHA, GQA and MQA models.
-//! * [`BlockPool`]: block ownership, the free/LRU queue and the prefix index.
-//! * [`CacheManager`]: sequence lifecycle (create, append, mark computed, fork, release).
-//! * [`storage`]: tensor storage behind a trait: host memory (`f32`, `f16`, `bf16`, int8) and,
-//!   with feature `cuda`, a CUDA device backend (`CudaKvStorage`: `f32`, `f16`, int8).
-//! * [`attention`]: CPU reference paged attention (causal prefill/decode, GQA/MQA, sliding
-//!   window) that reads K/V through the block table.
-//! * [`baseline`]: a contiguous reservation allocator used as the comparison baseline.
+//! High-performance, bit-exact paged storage for the K/V tensors of Rust LLM engines:
+//! fixed-size blocks with Structure-of-Arrays (SoA) metadata, generational sequence slab,
+//! epoch-validated radix run cache, copy-on-write sharing (`fork`, `fork_at`, `truncate`,
+//! `rollback`, speculative draft trees), collision-proof exact prefix caching, leaf-first /
+//! priority / scan-resistant eviction, live sequence swap-out/swap-in, a 3-tier
+//! Primary → Host → SHA-256 content-addressed persistent Disk hierarchy, six storage formats
+//! (`f32`, `f16`, `bf16`, `fp8-e4m3`, `int8`, `int4`) in `Nhd` or `Hnd` order, zero-copy
+//! SIMD-friendly & Split-K parallel CPU attention, fine-grained `ConcurrentPagedKvCache`,
+//! and FlashInfer/vLLM execution plans.
 //!
 //! ```
 //! use kvcachex::{CacheConfig, CacheManager};
@@ -25,10 +18,10 @@
 //!
 //! let a = m.create_sequence(0, &system_prompt).unwrap();
 //! assert_eq!(a.cached_tokens, 0);
-//! m.mark_computed(a.seq, system_prompt.len()).unwrap(); // engine wrote the KV
+//! m.mark_computed(a.seq, system_prompt.len()).unwrap();
 //!
 //! let b = m.create_sequence(0, &system_prompt).unwrap();
-//! assert_eq!(b.cached_tokens, 8);                       // both blocks shared
+//! assert_eq!(b.cached_tokens, 8);
 //! assert_eq!(m.stats().used_blocks, 2);
 //! m.check_invariants().unwrap();
 //! ```
@@ -42,33 +35,47 @@ struct ReadmeDoctests;
 
 pub mod attention;
 pub mod baseline;
+pub mod concurrent;
+pub mod disk;
 mod error;
 pub mod geometry;
 mod hash;
 pub mod identity;
 mod manager;
 pub mod offload;
+pub mod plan;
 mod pool;
+pub mod sha256;
 mod shared;
+pub mod speculative;
 mod stats;
 pub mod storage;
+pub mod swap;
 
-pub use attention::{AttentionParams, AttentionStats};
+pub use attention::{
+    dense_reference_with_options, AttendScratch, AttentionOptions, AttentionParams, AttentionStats,
+};
+pub use concurrent::ConcurrentPagedKvCache;
 /// The exact `cudarc` (=0.19.10) the CUDA backend is built on, for callers that need its device
 /// buffer types (`CudaSlice`, `CudaView`) without adding a second, possibly different, version.
 #[cfg(feature = "cuda-api")]
 pub use cudarc;
+pub use disk::{chain_hash, DiskTier, DiskTierStats};
 pub use error::CacheError;
-pub use geometry::{DType, ModelGeometry};
-pub use manager::{Admission, BlockCopy, CacheConfig, CacheManager, SeqId};
-pub use pool::{BlockId, BlockPool};
+pub use geometry::{DType, HybridModelGeometry, LayerAttention, ModelGeometry};
+pub use manager::{Admission, BlockCopy, CacheConfig, CacheManager, PinId, SeqId};
+pub use plan::PagedBatchPlan;
+pub use pool::{BlockId, BlockPool, EvictionPolicy, DEFAULT_PRIORITY};
+pub use sha256::Sha256;
 pub use shared::SharedCacheManager;
+pub use speculative::SpeculativeOutcome;
 pub use stats::{CacheStats, Counters};
 #[cfg(feature = "cuda-api")]
 pub use storage::cuda::{
     CudaBuffers, CudaDeviceInfo, CudaKvFormat, CudaKvStorage, DevicePool, DevicePoolMut,
 };
 pub use storage::{
-    BlockLayout, CpuKvStorage, KvRun, KvStorage, PagedKvCache, Residency, SlotsRef, StorageError,
+    BlockLayout, BlockOrder, CpuKvStorage, KvRun, KvStorage, PagedKvCache, Residency, SlotsRef, StorageError,
     StorageFormat,
 };
+pub use swap::{SwapStats, SwapTier, SwappedSeqId};
