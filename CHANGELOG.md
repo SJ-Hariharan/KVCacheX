@@ -8,6 +8,9 @@ Short form. Details, evidence and migration notes for 0.2.0 and earlier are in [
 - **Disk tier** (`disk`): prefix blocks survive a restart and the death of the process. `PagedKvCache::enable_disk_tier`, `persist`,
   `persist_all`, `flush_disk`; `disk::file_digest` for the weights revision. Design and limits:
   [ADR-0009](docs/adr/0009-disk-tier.md).
+- **Reuse up to the first different token.** Admission shares whole blocks as before, and copies the common start of the next
+  one from the cached block that begins most like it (`Counters::partial_hit_tokens`). `cached_tokens` is therefore no longer
+  a multiple of the block size.
 
 ### Changed (breaking)
 - Int8 is a format of `CpuKvStorage` (`StorageFormat::Int8`). `QuantizedKvStorage` and its full-precision

@@ -80,12 +80,12 @@ fn prefix_hit_skips_cached_positions_and_matches_native() {
     generate(&mut k, 0, &a, 10);
     k.finish(0).unwrap();
     let (kt, kl, pre) = generate(&mut k, 1, &b, 20);
-    // 21 shared tokens = 5 full blocks of 4 are reused; only positions 20..26 run.
+    // 21 shared tokens: 5 full blocks of 4 are shared, one position of the sixth is copied; only positions 21..26 run.
     assert_eq!(
         pre,
         Prefill {
-            computed_tokens: 6,
-            cached_tokens: 20
+            computed_tokens: 5,
+            cached_tokens: 21
         }
     );
     let (nt, nl, _) = generate(&mut native(), 1, &b, 20);

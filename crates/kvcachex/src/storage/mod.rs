@@ -699,7 +699,22 @@ impl<S: KvStorage> PagedKvCache<S> {
         self.offload_evicted(Some((adm.seq, namespace)))?;
         adm.cached_tokens += self.restore_from_host(&adm, namespace)?;
         adm.cached_tokens += self.restore_from_disk(adm.seq, namespace)?;
+        adm.cached_tokens += self.copy_start_of_block(adm.seq)?;
         Ok(adm)
+    }
+
+    /// Whole blocks are shared. Of a cached block that begins like the next one of `seq` and then differs, the common slots are
+    /// copied. Returns their number.
+    fn copy_start_of_block(&mut self, seq: SeqId) -> Result<usize, CacheError> {
+        let Some(c) = self.manager.start_of_next_block(seq)? else {
+            return Ok(0);
+        };
+        if let Err(e) = self.storage.copy_block(c) {
+            self.set_poison(&e);
+            return Err(CacheError::Storage(e));
+        }
+        self.manager.adopt_start(seq, c.slots)?;
+        Ok(c.slots as usize)
     }
 
     /// Reserves slots for `tokens` and performs any copy-on-write block copies in storage.
@@ -1291,6 +1306,56 @@ mod tests {
             PagedKvCache::with_storage(cfg(), CpuKvStorage::new(&g, 8, 8)),
             Err(CacheError::StorageMismatch { .. })
         ));
+    }
+
+    /// Prompts that part ways inside a block: the common start is copied, from the block with the longest one, within the
+    /// namespace, and the copy is the new sequence's own.
+    #[test]
+    fn the_start_of_a_block_is_copied() {
+        let g = ModelGeometry::preset("tiny").unwrap();
+        let on = CacheConfig {
+            num_blocks: 16,
+            enable_prefix_caching: true,
+            ..cfg()
+        };
+        let mut c = PagedKvCache::new_cpu(&g, on);
+        let w = c.storage().token_width();
+        let fill = |c: &mut PagedKvCache, seq, x: f32| {
+            let (from, n) = (c.manager().computed(seq).unwrap(), c.manager().len(seq).unwrap());
+            for (p, l) in (from..n).flat_map(|p| (0..g.num_layers).map(move |l| (p, l))) {
+                c.write(seq, p, l, &vec![x; w], &vec![-x; w]).unwrap();
+            }
+            c.mark_computed(seq, n).unwrap();
+        };
+        let read = |c: &PagedKvCache, seq, p| {
+            let (mut k, mut v) = (vec![0.0; w], vec![0.0; w]);
+            c.read_into(seq, p, g.num_layers - 1, &mut k, &mut v).unwrap();
+            assert_eq!(k[0], -v[w - 1]);
+            k[0]
+        };
+        let a = c.create_sequence(0, &[1, 2, 3, 4, 5, 6, 7, 8]).unwrap().seq;
+        fill(&mut c, a, 1.0);
+        let b = c.create_sequence(0, &[1, 2, 3, 4, 5, 9, 9, 9]).unwrap();
+        assert_eq!(b.cached_tokens, 5);
+        fill(&mut c, b.seq, 2.0);
+        c.release(a).unwrap(); // its blocks are cached, and nobody's
+        let d = c.create_sequence(0, &[1, 2, 3, 4, 5, 6, 7]).unwrap();
+        assert_eq!(d.cached_tokens, 7);
+        fill(&mut c, d.seq, 3.0);
+        let of = |c: &PagedKvCache, s, n| (0..n).map(|p| read(c, s, p)).collect::<Vec<_>>();
+        assert_eq!(of(&c, b.seq, 8), [1.0, 1.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0]);
+        assert_eq!(of(&c, d.seq, 7), [1.0; 7]);
+        assert_eq!(c.manager().counters().partial_hit_tokens, 1 + 3);
+        c.manager().check_invariants().unwrap();
+        // Another namespace, another first token: nothing.
+        assert_eq!(c.create_sequence(1, &[1, 2, 3]).unwrap().cached_tokens, 0);
+        assert_eq!(c.create_sequence(0, &[2, 2, 3]).unwrap().cached_tokens, 0);
+        // A copy can be written on: the block it came from stays.
+        c.append_tokens(d.seq, &[70]).unwrap();
+        fill(&mut c, d.seq, 4.0);
+        let again = c.create_sequence(0, &[1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+        assert_eq!(of(&c, again.seq, 8), [1.0; 8]);
+        assert_eq!(read(&c, d.seq, 7), 4.0);
     }
 
     #[test]
