@@ -47,6 +47,10 @@ A prefix cache shares memory between requests. That is the point, and it is also
   that repeat.
 - The host tier holds evicted K/V in plain process memory. It is not encrypted or zeroed on drop. Treat
   process memory dumps as containing prompt-derived data.
+- The disk tier writes token ids and K/V to files that only the owner of the process can read. They are not encrypted. Its checksums
+  find accidents, not manipulation: whoever can write to the directory can change what a model answers.
+- With a disk tier, name everything that changes a bit of K/V in `DiskConfig::arithmetic`, and call `persist` only for request
+  identities, or for raw namespaces that mean the same in every process.
 
 ## Not covered
 

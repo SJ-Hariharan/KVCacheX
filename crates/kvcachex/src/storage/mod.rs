@@ -222,6 +222,57 @@ pub trait KvStorage {
         Ok(())
     }
 
+    /// Bytes of one block as [`Self::block_to_bytes`] gives them.
+    fn block_bytes(&self) -> usize {
+        self.layout().block_elems() * 4
+    }
+
+    /// Name of the encoding of those bytes and of their order. Blocks written under another name are never read back, so give
+    /// it another name with every change.
+    fn bytes_format(&self) -> &'static str {
+        "f32 [layer][k, v][slot][head][dim]"
+    }
+
+    /// Replaces `out` by the values of a whole block, little endian, in layout order, for [`crate::disk`].
+    ///
+    /// The default goes through `f32`, like [`Self::export_block`].
+    fn block_to_bytes(&self, block: BlockId, out: &mut Vec<u8>) -> Result<(), StorageError> {
+        let l = *self.layout();
+        let (mut k, mut v) = (vec![0f32; l.plane_elems()], vec![0f32; l.plane_elems()]);
+        out.clear();
+        for layer in 0..l.layers as u32 {
+            self.read_slots_into(block, 0, layer, &mut k, &mut v)?;
+            out.extend(k.iter().chain(&v).flat_map(|x| x.to_le_bytes()));
+        }
+        Ok(())
+    }
+
+    /// Fills whole blocks with bytes from `source`, which [`Self::block_to_bytes`] gave, with up to `threads` threads.
+    /// Returns how many of the first blocks are good. What the others hold afterwards is unspecified.
+    fn blocks_from_bytes(
+        &mut self,
+        blocks: &[BlockId],
+        source: &dyn BlockSource,
+        _threads: usize,
+    ) -> Result<usize, StorageError> {
+        let l = *self.layout();
+        let plane = l.plane_elems();
+        for (i, &block) in blocks.iter().enumerate() {
+            let mut bytes = Vec::with_capacity(self.block_bytes());
+            if !source.read_block(i, &mut |b| bytes.extend_from_slice(b)) || bytes.len() != self.block_bytes()
+            {
+                return Ok(i);
+            }
+            let x: Vec<f32> = (bytes.as_chunks::<4>().0.iter())
+                .map(|b| f32::from_le_bytes(*b))
+                .collect();
+            for (layer, kv) in x.chunks_exact(2 * plane).enumerate() {
+                self.write_slots(block, 0, layer as u32, &kv[..plane], &kv[plane..])?;
+            }
+        }
+        Ok(blocks.len())
+    }
+
     /// Copies block `slot` of `tier` back into `block`; the inverse of [`Self::export_block`].
     fn import_block(
         &mut self,
@@ -237,6 +288,13 @@ pub trait KvStorage {
         }
         Ok(())
     }
+}
+
+/// Where [`KvStorage::blocks_from_bytes`] gets its bytes. Several threads read different blocks at the same time.
+pub trait BlockSource: Sync {
+    /// Gives the bytes of block `i` to `store`, piece by piece and in order. `false` if they are not all there or are
+    /// not what was written.
+    fn read_block(&self, i: usize, store: &mut dyn FnMut(&[u8])) -> bool;
 }
 
 /// Shape of a block-structured KV store and checked offset arithmetic shared by backends.
@@ -396,6 +454,8 @@ pub struct PagedKvCache<S: KvStorage = CpuKvStorage> {
     poisoned: OnceLock<StorageError>,
     /// Optional host offload tier ([`crate::offload`]).
     pub(crate) host: Option<crate::offload::HostTier>,
+    /// Optional disk tier ([`crate::disk`]).
+    pub(crate) disk: Option<crate::disk::DiskTier>,
     /// Optional identity registry ([`crate::identity`]).
     registry: Option<NamespaceRegistry>,
 }
@@ -526,6 +586,7 @@ impl<S: KvStorage> PagedKvCache<S> {
             storage,
             poisoned: OnceLock::new(),
             host: None,
+            disk: None,
             registry: None,
         })
     }
@@ -637,6 +698,7 @@ impl<S: KvStorage> PagedKvCache<S> {
         let mut adm = self.manager.create_sequence(namespace, prompt)?;
         self.offload_evicted(Some((adm.seq, namespace)))?;
         adm.cached_tokens += self.restore_from_host(&adm, namespace)?;
+        adm.cached_tokens += self.restore_from_disk(adm.seq, namespace)?;
         Ok(adm)
     }
 
@@ -789,13 +851,19 @@ impl<S: KvStorage> PagedKvCache<S> {
     /// Releases the sequence and decrements its references to physical blocks.
     pub fn release(&mut self, seq: SeqId) -> Result<(), CacheError> {
         self.check_poison()?;
+        if let Some(d) = self.disk.as_mut() {
+            d.released(seq);
+        }
         self.manager.release(seq)
     }
 
-    /// Drops cached content from free primary blocks and the whole host tier.
+    /// Drops cached content from free primary blocks, the whole host tier, and what the disk tier has for this identity.
     pub fn clear_prefix_cache(&mut self) -> u32 {
         if let Some(h) = self.host.as_mut() {
             h.clear();
+        }
+        if let Some(d) = self.disk.as_mut() {
+            d.clear();
         }
         self.manager.clear_prefix_cache()
     }

@@ -371,6 +371,12 @@ impl BlockPool {
         got
     }
 
+    /// A content id that no block has had, for [`Self::register_with_cid`].
+    pub(crate) fn issue_cid(&mut self) -> u64 {
+        self.next_cid += 1;
+        self.next_cid - 1
+    }
+
     /// Token ids of a registered block, or `None` if it is not in the prefix cache.
     pub fn cached_tokens(&self, index: u32) -> Option<&[u32]> {
         self.meta[index as usize].cached.map(|_| self.block_tokens(index))

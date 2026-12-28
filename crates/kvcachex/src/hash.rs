@@ -36,7 +36,7 @@ pub(crate) fn block_hash(namespace: u64, parent_cid: u64, tokens: &[u32]) -> u64
 
 /// Hash of a block's token ids, four independent lanes for instruction-level parallelism.
 #[inline]
-fn token_hash(tokens: &[u32]) -> u64 {
+pub(crate) fn token_hash(tokens: &[u32]) -> u64 {
     let mut lanes = [
         0x243f_6a88_85a3_08d3u64,
         0x1319_8a2e_0370_7344,
@@ -54,6 +54,56 @@ fn token_hash(tokens: &[u32]) -> u64 {
         h = fx(h, t as u64 | (1 << 63));
     }
     fx(h, tokens.len() as u64)
+}
+
+/// Checksum of stored bytes in eight independent lanes of 64 bits, 128 bits at the end.
+///
+/// Every step is a bijection of its lane for a given word, and of the word for a given lane, so damage within one word of
+/// 8 bytes always changes the lane. It is made to notice accidents at the speed of memory, not to resist an attacker.
+#[derive(Debug, Clone)]
+pub(crate) struct Checksum {
+    lanes: [u64; 8],
+    len: u64,
+}
+
+impl Checksum {
+    pub(crate) fn new(seed: u64) -> Self {
+        let mut lanes = [0; 8];
+        for (i, l) in lanes.iter_mut().enumerate() {
+            *l = finalize(seed.wrapping_add((i as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15)));
+        }
+        Checksum { lanes, len: 0 }
+    }
+
+    /// Adds bytes. All calls but the last one must bring a multiple of 64.
+    pub(crate) fn update(&mut self, bytes: &[u8]) {
+        debug_assert!(self.len.is_multiple_of(64), "bytes after an unfinished stripe");
+        let mut lanes = self.lanes;
+        let mut stripe = |s: &[u8; 64]| {
+            for (l, w) in lanes.iter_mut().zip(s.as_chunks::<8>().0) {
+                *l = (*l ^ u64::from_le_bytes(*w))
+                    .wrapping_mul(0x9fb2_1c65_1e98_df25)
+                    .rotate_left(29);
+            }
+        };
+        let (whole, rest) = bytes.as_chunks::<64>();
+        whole.iter().for_each(&mut stripe);
+        if !rest.is_empty() {
+            let mut last = [0; 64];
+            last[..rest.len()].copy_from_slice(rest);
+            stripe(&last);
+        }
+        self.lanes = lanes;
+        self.len += bytes.len() as u64;
+    }
+
+    pub(crate) fn finish(&self) -> [u64; 2] {
+        let fold = |start: u64| {
+            let mix = |h: u64, l: &u64| finalize(h.rotate_left(23) ^ l).wrapping_mul(K);
+            finalize(self.lanes.iter().fold(start ^ self.len, mix))
+        };
+        [fold(0x243f_6a88_85a3_08d3), fold(0x1319_8a2e_0370_7344)]
+    }
 }
 
 /// Hasher for `u64` keys that are already well mixed.

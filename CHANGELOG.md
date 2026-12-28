@@ -4,6 +4,11 @@ Short form. Details, evidence and migration notes for 0.2.0 and earlier are in [
 
 ## Unreleased
 
+### Added
+- **Disk tier** (`disk`): prefix blocks survive a restart and the death of the process. `PagedKvCache::enable_disk_tier`, `persist`,
+  `persist_all`, `flush_disk`; `disk::file_digest` for the weights revision. Design and limits:
+  [ADR-0009](docs/adr/0009-disk-tier.md).
+
 ### Changed (breaking)
 - Int8 is a format of `CpuKvStorage` (`StorageFormat::Int8`). `QuantizedKvStorage` and its full-precision
   residual are gone: they kept recent blocks in f32 and quantized them later, so a prefix hit read other

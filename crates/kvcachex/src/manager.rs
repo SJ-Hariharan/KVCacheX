@@ -488,6 +488,16 @@ impl CacheManager {
         Ok(&self.seq(seq)?.tokens)
     }
 
+    /// The namespace in which the sequence was admitted.
+    pub fn namespace(&self, seq: SeqId) -> Result<u64, CacheError> {
+        Ok(self.seq(seq)?.namespace)
+    }
+
+    /// A new content id for a block restored from outside this process ([`Self::publish_restored`]).
+    pub(crate) fn issue_cid(&mut self) -> u64 {
+        self.pool.issue_cid()
+    }
+
     /// Physical location `(block, slot)` of position `pos`.
     pub fn slot(&self, seq: SeqId, pos: usize) -> Result<(BlockId, u32), CacheError> {
         let s = self.seq(seq)?;

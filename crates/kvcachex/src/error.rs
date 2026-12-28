@@ -59,6 +59,8 @@ pub enum CacheError {
     Poisoned(StorageError),
     /// Cache identity check failed ([`crate::identity`]).
     Identity(crate::identity::IdentityError),
+    /// The disk tier ([`crate::disk`]) cannot be used. Problems with single blocks are not errors but misses.
+    Disk(String),
     /// Storage shape does not match the cache configuration.
     StorageMismatch {
         /// Block size reported by storage, in token slots.
@@ -100,6 +102,7 @@ impl fmt::Display for CacheError {
             CacheError::Storage(e) => write!(f, "storage: {e}"),
             CacheError::Poisoned(e) => write!(f, "cache poisoned by earlier storage failure: {e}"),
             CacheError::Identity(e) => write!(f, "identity: {e}"),
+            CacheError::Disk(m) => write!(f, "disk tier: {m}"),
             CacheError::StorageMismatch {
                 storage_block_size,
                 storage_blocks,

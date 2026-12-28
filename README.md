@@ -113,6 +113,7 @@ fn main() -> Result<(), kvcachex::CacheError> {
     // Half the bytes of f32; writes are rounded to nearest even and checked for overflow.
     let mut cache = PagedKvCache::new_cpu_with_format(&geom, cfg, StorageFormat::F16)?;
     cache.enable_host_tier(256)?;                       // evicted prefixes go to host memory
+    // `enable_disk_tier` and `persist` keep prefixes in files, for the next process (docs/adr/0009-disk-tier.md).
     cache.set_identity(ModelIdentity {
         model: "tiny".into(),
         weights_revision: "sha256:0123".into(),
