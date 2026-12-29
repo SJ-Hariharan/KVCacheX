@@ -2,6 +2,8 @@
 
 **Storage for the K/V cache of Rust LLM engines that is built to never change a stored bit**, whatever is shared, forked, evicted or restored. Tested, not proven.
 
+Made by [Hariharan S J](https://hariharansj.com).
+
 - **Why it matters:** if a cache converts or moves K/V later, a cached prompt can give another answer than a fresh one. Here K/V is converted once, when it is written.
 - **Check it:** `cargo test -p kvcachex --test stored_bits` runs random forks, evictions and restores and compares every position with the write it came from.
 - **In use:** [MiniInfer](https://github.com/SJ-Hariharan/MiniInfer) asked 100 questions cold and again after a cache hit on these blocks: 0 of 100 answers changed (Apple M1). With llama.cpp's defaults,
