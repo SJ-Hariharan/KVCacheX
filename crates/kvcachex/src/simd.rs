@@ -714,7 +714,7 @@ mod imp {
 mod imp {
     use core::arch::x86_64::*;
 
-    #[inline(always)]
+    #[inline]
     #[target_feature(enable = "avx2")]
     unsafe fn hsum256(v: __m256) -> f32 {
         let lo = _mm256_castps256_ps128(v);
