@@ -105,7 +105,7 @@ impl ConcurrentPagedKvCache {
             ))));
         }
         let fmt = self.format.to_string();
-        if model.kv_format.split('-').next() != Some(&fmt) {
+        if model.kv_format != fmt && !model.kv_format.starts_with(&format!("{fmt}-")) {
             return Err(CacheError::Identity(IdentityError::GeometryMismatch(format!(
                 "identity has {} K/V, storage holds {fmt}",
                 model.kv_format
@@ -323,6 +323,18 @@ impl ConcurrentPagedKvCache {
         let _ = scratch;
         out.fill(0.0);
 
+        let is_turbo = self.format == StorageFormat::TurboInt4;
+        let mut q_rot_buf = Vec::new();
+        let q_use: &[f32] = if is_turbo {
+            q_rot_buf.extend_from_slice(q);
+            for v in q_rot_buf.chunks_exact_mut(hd) {
+                crate::storage::format::fwht_inplace(v);
+            }
+            &q_rot_buf
+        } else {
+            q
+        };
+
         let min_lo = p.window.map_or(0, |w| (start + 1).saturating_sub(w));
         let sink_end = opts.sink_tokens.min(min_lo);
 
@@ -343,7 +355,7 @@ impl ConcurrentPagedKvCache {
                 run,
                 start,
                 n,
-                q,
+                q_use,
                 &mut pout,
                 &mut pm,
                 &mut pl,
@@ -384,6 +396,11 @@ impl ConcurrentPagedKvCache {
                         out[st_i * hd..(st_i + 1) * hd].iter_mut().for_each(|a| *a *= inv);
                     }
                 }
+            }
+        }
+        if is_turbo {
+            for v in out.chunks_exact_mut(hd) {
+                crate::storage::format::fwht_inplace(v);
             }
         }
         Ok(stats)

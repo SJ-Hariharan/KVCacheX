@@ -163,6 +163,7 @@ impl std::error::Error for IdentityError {}
 pub struct NamespaceRegistry {
     model: ModelIdentity,
     map: HashMap<RequestIdentity, u64>,
+    by_ns: Vec<RequestIdentity>,
     next: u64,
 }
 
@@ -172,6 +173,7 @@ impl NamespaceRegistry {
         NamespaceRegistry {
             model,
             map: HashMap::new(),
+            by_ns: Vec::new(),
             next: REGISTRY_NAMESPACE_BASE,
         }
     }
@@ -201,8 +203,15 @@ impl NamespaceRegistry {
         }
         let n = self.next;
         self.next += 1;
+        self.by_ns.push(req.clone());
         self.map.insert(req.clone(), n);
         Ok(n)
+    }
+
+    /// Returns the request identity interned at `namespace`, if any.
+    pub fn request(&self, namespace: u64) -> Option<&RequestIdentity> {
+        let idx = namespace.checked_sub(REGISTRY_NAMESPACE_BASE)? as usize;
+        self.by_ns.get(idx)
     }
 
     /// The namespace for `req` under `model`, refusing a different model identity.

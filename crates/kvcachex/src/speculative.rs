@@ -1,7 +1,7 @@
 //! Speculative decoding and multi-branch draft-tree helpers on [`PagedKvCache`].
 //!
 //! Engines draft `k` candidate tokens (or a tree of candidate branches sharing the verified
-//! prefix via zero-copy [`CacheManager::fork`]), verify them in one forward pass, then commit
+//! prefix via zero-copy [`crate::CacheManager::fork`]), verify them in one forward pass, then commit
 //! only the accepted prefix and roll back rejected draft tokens atomically. Because KVCacheX
 //! tracks exact published blocks and triggers copy-on-write on any truncated cached block,
 //! rejected draft K/V never corrupts shared prefix state.

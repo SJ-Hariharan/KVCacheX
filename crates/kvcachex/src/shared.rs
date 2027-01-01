@@ -255,6 +255,7 @@ impl ShardedCacheManager {
             acc.counters.prefix_query_blocks += st.counters.prefix_query_blocks;
             acc.counters.prefix_hit_blocks += st.counters.prefix_hit_blocks;
             acc.counters.prefix_hit_tokens += st.counters.prefix_hit_tokens;
+            acc.counters.partial_hit_tokens += st.counters.partial_hit_tokens;
             acc.counters.prefix_revived_blocks += st.counters.prefix_revived_blocks;
             acc.counters.blocks_allocated += st.counters.blocks_allocated;
             acc.counters.blocks_registered += st.counters.blocks_registered;

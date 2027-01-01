@@ -13,8 +13,8 @@ use std::time::Instant;
 use kvcachex::geometry::ModelGeometry;
 use kvcachex::{
     dense_reference_with_options, AttendPool, AttendScratch, AttentionOptions, AttentionParams, BlockOrder,
-    CacheConfig, ConcurrentPagedKvCache, DType, PagedKvCache, ShardedCacheManager, SharedCacheManager,
-    StorageFormat,
+    CacheConfig, ConcurrentPagedKvCache, DType, DiskConfig, PagedKvCache, ShardedCacheManager,
+    SharedCacheManager, StorageFormat,
 };
 
 fn pseudo(seed: u64, n: usize) -> Vec<f32> {
@@ -44,6 +44,7 @@ pub fn run_all() -> Result<(), String> {
     bench_sharded_metadata()?;
     bench_three_tier()?;
     bench_quantization_accuracy()?;
+    bench_outlier_turbo_int4()?;
     Ok(())
 }
 
@@ -351,19 +352,38 @@ fn bench_sharded_metadata() -> Result<(), String> {
 }
 
 fn bench_three_tier() -> Result<(), String> {
-    println!("## 3. 3-Tier Persistence Throughput (Primary -> Host -> SHA-256 Disk -> Cold Restart)\n");
+    use kvcachex::identity::{ModelIdentity, PositionEncoding, RequestIdentity};
+
+    println!("## 3. Segmented Async Disk Tier Throughput (Append-Only Segments, Parallel 4t Restore)\n");
     let geom = ModelGeometry {
         name: "bench-tier".into(),
-        num_layers: 8,
-        num_query_heads: 8,
-        num_kv_heads: 4,
-        head_dim: 64,
+        num_layers: 16,
+        num_query_heads: 16,
+        num_kv_heads: 8,
+        head_dim: 128,
         dtype: DType::F16,
     };
     let cfg = CacheConfig {
         block_size: 16,
         num_blocks: 32,
         enable_prefix_caching: true,
+    };
+    let id = ModelIdentity {
+        model: "bench-tier".into(),
+        weights_revision: "bench".into(),
+        num_layers: geom.num_layers,
+        num_query_heads: geom.num_query_heads,
+        num_kv_heads: geom.num_kv_heads,
+        head_dim: geom.head_dim,
+        kv_format: "f16".into(),
+        position: PositionEncoding::rope(10_000.0, geom.head_dim),
+        attention_window: None,
+        tokenizer: "bench-tok".into(),
+    };
+    let req = RequestIdentity {
+        tenant: "bench-tenant".into(),
+        adapter: None,
+        salt: Vec::new(),
     };
     let dir = std::env::temp_dir().join(format!("kvx-bench-disk-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -375,10 +395,12 @@ fn bench_three_tier() -> Result<(), String> {
 
     let mut c = PagedKvCache::new_cpu_with_options(&geom, cfg, StorageFormat::F16, BlockOrder::Hnd)
         .map_err(|e| e.to_string())?;
+    c.set_identity(id.clone()).map_err(|e| e.to_string())?;
     c.enable_host_tier(16).map_err(|e| e.to_string())?;
-    c.enable_disk_tier(&dir, 64).map_err(|e| e.to_string())?;
+    c.enable_disk_tier(DiskConfig::new(&dir, "bench-cpu"))
+        .map_err(|e| e.to_string())?;
 
-    let a = c.create_sequence(0, &prompt).map_err(|e| e.to_string())?;
+    let a = c.create_sequence_as(&req, &prompt).map_err(|e| e.to_string())?;
     for layer in 0..geom.num_layers {
         c.write_range(a.seq, 0, layer, &k, &v)
             .map_err(|e| e.to_string())?;
@@ -386,35 +408,114 @@ fn bench_three_tier() -> Result<(), String> {
     c.mark_computed(a.seq, prompt.len()).map_err(|e| e.to_string())?;
 
     let t_write = Instant::now();
-    let written_blocks = c.persist_sequence_to_disk(a.seq).map_err(|e| e.to_string())?;
+    let handed = c.persist_all(a.seq).map_err(|e| e.to_string())?;
+    c.flush_disk();
     let write_s = t_write.elapsed().as_secs_f64();
-    let disk_bytes = c.disk_tier().unwrap().stats().write_bytes as f64;
+    let disk_bytes = c.disk_tier().unwrap().stats().stored_bytes as f64;
     let write_mb_s = (disk_bytes / (1024.0 * 1024.0)) / write_s.max(1e-9);
     drop(c);
 
-    // Cold restart reopen + SHA-256 verified restore.
-    let t_open = Instant::now();
+    // Cold restart reopen + parallel 4-thread checksum-verified restore.
     let mut c2 = PagedKvCache::new_cpu_with_options(&geom, cfg, StorageFormat::F16, BlockOrder::Hnd)
         .map_err(|e| e.to_string())?;
-    c2.enable_disk_tier(&dir, 64).map_err(|e| e.to_string())?;
-    let reloaded = c2.disk_tier().unwrap().stats().cold_reloaded_blocks;
-    let b = c2.create_sequence(0, &prompt).map_err(|e| e.to_string())?;
+    c2.set_identity(id).map_err(|e| e.to_string())?;
+    let t_open = Instant::now();
+    c2.enable_disk_tier(DiskConfig::new(&dir, "bench-cpu"))
+        .map_err(|e| e.to_string())?;
+    let reloaded = c2.disk_tier().unwrap().stats().loaded_blocks;
+    let b = c2.create_sequence_as(&req, &prompt).map_err(|e| e.to_string())?;
     let read_s = t_open.elapsed().as_secs_f64();
     let read_mb_s = (disk_bytes / (1024.0 * 1024.0)) / read_s.max(1e-9);
 
     let _ = std::fs::remove_dir_all(&dir);
 
     println!(
-        "- Persisted **{written_blocks} blocks** ({:.2} MiB) in {:.2} ms (**{write_mb_s:.1} MiB/s**, atomic fsync + SHA-256)",
+        "- Persisted **{} blocks** ({:.2} MiB) in {:.2} ms (**{write_mb_s:.1} MiB/s**, async segmented + 128-bit checksum)",
+        handed.copied,
         disk_bytes / (1024.0 * 1024.0),
         write_s * 1e3
     );
     println!(
-        "- Cold restart reloaded **{reloaded} blocks** and restored **{} / {} tokens** in {:.2} ms (**{read_mb_s:.1} MiB/s**, SHA-256 verified)\n",
+        "- Cold restart reloaded **{reloaded} blocks** and restored **{} / {} tokens** in {:.2} ms (**{read_mb_s:.1} MiB/s**, parallel 4t verified)\n",
         b.cached_tokens,
         prompt.len(),
         read_s * 1e3
     );
+    Ok(())
+}
+
+fn bench_outlier_turbo_int4() -> Result<(), String> {
+    println!(
+        "## 5. Outlier-Heavy LLM KV Accuracy (20x Channel Outliers: Int4 vs QuaRot/TurboQuant TurboInt4)\n"
+    );
+    println!("| format | bytes/head-vec | compression vs F32 | max abs err | RMSE | cosine similarity |");
+    println!("|---|---:|---:|---:|---:|---:|");
+
+    let geom = ModelGeometry {
+        name: "bench-outlier".into(),
+        num_layers: 1,
+        num_query_heads: 16,
+        num_kv_heads: 4,
+        head_dim: 128,
+        dtype: DType::F32,
+    };
+    let w = geom.kv_elems_per_token_per_layer() as usize;
+    let len = 256usize;
+    let mut k = pseudo(101, len * w);
+    let mut v = pseudo(202, len * w);
+    // Inject realistic LLM KV outlier channels (Llama/Qwen style: 2 outlier channels at ~20x).
+    for tok in 0..len {
+        for h in 0..geom.num_kv_heads as usize {
+            let base = tok * w + h * 128;
+            k[base + 5] = 20.0;
+            k[base + 63] = -18.0;
+            v[base + 11] = 16.0;
+        }
+    }
+    let p = AttentionParams::for_geometry(&geom);
+    let opts = AttentionOptions::from_params(p);
+    let q = pseudo(303, p.num_heads * p.head_dim);
+    let ref_out = dense_reference_with_options(&opts, len - 1, &q, &k, &v);
+    let cfg = CacheConfig {
+        block_size: 16,
+        num_blocks: 20,
+        enable_prefix_caching: false,
+    };
+    let prompt: Vec<u32> = (0..len as u32).collect();
+
+    for f in [
+        StorageFormat::Fp8E4M3,
+        StorageFormat::Int8,
+        StorageFormat::Int4,
+        StorageFormat::TurboInt4,
+    ] {
+        let mut c =
+            PagedKvCache::new_cpu_with_options(&geom, cfg, f, BlockOrder::Hnd).map_err(|e| e.to_string())?;
+        let a = c.create_sequence(0, &prompt).map_err(|e| e.to_string())?;
+        c.write_range(a.seq, 0, 0, &k, &v).map_err(|e| e.to_string())?;
+        let mut got = vec![0.0f32; q.len()];
+        let mut scratch = AttendScratch::new();
+        c.attend_fast(a.seq, 0, len - 1, &q, &mut got, &opts, &mut scratch)
+            .map_err(|e| e.to_string())?;
+
+        let mut max_err = 0.0f64;
+        let mut sq = 0.0f64;
+        let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+        for (&r, &g) in ref_out.iter().zip(&got) {
+            let d = (r - g) as f64;
+            max_err = max_err.max(d.abs());
+            sq += d * d;
+            dot += r as f64 * g as f64;
+            na += (r as f64) * (r as f64);
+            nb += (g as f64) * (g as f64);
+        }
+        let rmse = (sq / got.len() as f64).sqrt();
+        let cos = dot / (na.sqrt() * nb.sqrt()).max(1e-18);
+        let vb = f.vector_bytes(128);
+        let ratio = StorageFormat::F32.vector_bytes(128) as f64 / vb as f64;
+        println!("| {f:<10} | {vb:>14} | {ratio:>17.2}x | {max_err:>11.6} | {rmse:>10.6} | {cos:>17.8} |");
+    }
+    println!();
     Ok(())
 }
 

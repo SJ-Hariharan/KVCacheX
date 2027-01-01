@@ -25,7 +25,7 @@ fn bits(x: SlotsRef) -> Vec<u32> {
             let q = q.iter().map(|&q| q as u8 as u32);
             q.chain(scales.iter().map(|s| s.to_bits())).collect()
         }
-        SlotsRef::Int4 { packed, scales, .. } => {
+        SlotsRef::Int4 { packed, scales, .. } | SlotsRef::TurboInt4 { packed, scales, .. } => {
             let p = packed.iter().map(|&b| b as u32);
             p.chain(scales.iter().map(|s| s.to_bits())).collect()
         }
@@ -61,6 +61,15 @@ fn encoded(f: StorageFormat, x: &[f32], head_dim: usize) -> Vec<u32> {
             let (mut packed, mut scales) = (vec![0u8; x.len() / 2], vec![0f32; x.len() / head_dim]);
             format::encode_int4(x, &mut packed, &mut scales, head_dim);
             bits(SlotsRef::Int4 {
+                packed: &packed,
+                scales: &scales,
+                head_dim,
+            })
+        }
+        StorageFormat::TurboInt4 => {
+            let (mut packed, mut scales) = (vec![0u8; x.len() / 2], vec![0f32; x.len() / head_dim]);
+            format::encode_turbo_int4(x, &mut packed, &mut scales, head_dim);
+            bits(SlotsRef::TurboInt4 {
                 packed: &packed,
                 scales: &scales,
                 head_dim,
@@ -214,7 +223,7 @@ fn stored_bits_never_change() {
 
 #[test]
 fn stored_bits_survive_a_tier_of_f32_that_sometimes_fails() {
-    for f in StorageFormat::ALL {
+    for f in StorageFormat::F32_IDEMPOTENT {
         let wrap = |inner| ViaF32 {
             inner,
             moves: Cell::new(0),

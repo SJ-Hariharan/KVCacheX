@@ -163,21 +163,6 @@ impl HostTier {
         self.by_cid.contains_key(&cid)
     }
 
-    pub(crate) fn store_ref(&self) -> &CpuKvStorage {
-        &self.store
-    }
-
-    pub(crate) fn exportable_entries(&self) -> Vec<(usize, u64, u64, u64, Vec<u32>)> {
-        self.slots
-            .iter()
-            .enumerate()
-            .filter_map(|(i, e)| {
-                e.as_ref()
-                    .map(|e| (i, e.key.namespace, e.key.parent_cid, e.cid, e.key.tokens.clone()))
-            })
-            .collect()
-    }
-
     fn touch(&mut self, slot: usize) {
         self.tick += 1;
         let e = self.slots[slot].as_mut().expect("live slot");
@@ -290,28 +275,11 @@ impl<S: KvStorage> PagedKvCache<S> {
         )
     }
 
-    /// Copies blocks the last manager call evicted into the host tier (cascading evicted host
-    /// entries to the disk tier if enabled). Must run before any write or copy into those blocks.
+    /// Copies blocks the last manager call evicted into the host tier. Must run before any write
+    /// or copy into those blocks.
     pub(crate) fn offload_evicted(&mut self, admitted: Option<(SeqId, u64)>) -> Result<(), CacheError> {
         let evicted = self.manager.take_evictions();
-        if evicted.is_empty() || (self.host.is_none() && self.disk.is_none()) {
-            return Ok(());
-        }
-        if self.host.is_none() {
-            // Direct Primary -> Disk offload when host tier is not enabled.
-            for EvictedBlock {
-                block,
-                namespace,
-                parent_cid,
-                cid,
-                tokens,
-            } in evicted
-            {
-                let copied = self.storage.export_block_raw_for_disk(block);
-                if let (Ok((payload, scales)), Some(d)) = (copied, self.disk.as_mut()) {
-                    let _ = d.put_by_cid(namespace, parent_cid, cid, &tokens, &payload, &scales);
-                }
-            }
+        if evicted.is_empty() || self.host.is_none() {
             return Ok(());
         }
         let keep = match admitted {
@@ -354,23 +322,10 @@ impl<S: KvStorage> PagedKvCache<S> {
                 host.stats.offload_dedup += 1;
                 continue;
             }
-            let Some((slot, victim)) = host.alloc_with_eviction() else {
+            let Some((slot, _victim)) = host.alloc_with_eviction() else {
                 host.stats.offload_failures += 1;
                 continue;
             };
-            // Cascade evicted host entry down to the persistent disk tier before overwriting `slot`.
-            if let (Some((vkey, vcid)), Some(d)) = (victim, self.disk.as_mut()) {
-                if let Ok((payload, scales)) = host.store.export_block_raw(BlockId::physical(slot as u32)) {
-                    let _ = d.put_by_cid(
-                        vkey.namespace,
-                        vkey.parent_cid,
-                        vcid,
-                        &vkey.tokens,
-                        &payload,
-                        &scales,
-                    );
-                }
-            }
             let copied = self
                 .storage
                 .export_block(block, &mut host.store, BlockId::physical(slot as u32));

@@ -218,14 +218,6 @@ impl<S: KvStorage> PagedKvCache<S> {
         }
         self.manager
             .finish_swap_in(seq, rec.computed, &rec.published_cids)?;
-        if let Some(d) = self.disk.as_mut() {
-            d.record_sequence_hashes(
-                rec.namespace,
-                &rec.tokens,
-                self.manager.published_cids(seq)?,
-                self.manager.config().block_size as usize,
-            );
-        }
         let tier = self.swap.as_mut().expect("checked");
         tier.used_blocks -= rec.num_blocks;
         tier.stats.sequences_swapped_in += 1;

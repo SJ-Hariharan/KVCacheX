@@ -66,7 +66,7 @@ pub use concurrent::ConcurrentPagedKvCache;
 /// buffer types (`CudaSlice`, `CudaView`) without adding a second, possibly different, version.
 #[cfg(feature = "cuda-api")]
 pub use cudarc;
-pub use disk::{chain_hash, DiskTier, DiskTierStats};
+pub use disk::{file_digest, DiskConfig, DiskStats, DiskTier, HandedOver};
 pub use error::CacheError;
 pub use geometry::{DType, HybridModelGeometry, LayerAttention, ModelGeometry};
 pub use manager::{Admission, BlockCopy, CacheConfig, CacheManager, PinId, SeqId};
@@ -81,7 +81,7 @@ pub use storage::cuda::{
     CudaBuffers, CudaDeviceInfo, CudaKvFormat, CudaKvStorage, DevicePool, DevicePoolMut,
 };
 pub use storage::{
-    BlockLayout, BlockOrder, CpuKvStorage, KvRun, KvStorage, PagedKvCache, Residency, SlotsRef, StorageError,
-    StorageFormat,
+    BlockLayout, BlockOrder, BlockSource, CpuKvStorage, KvRun, KvStorage, PagedKvCache, Residency, SlotsRef,
+    StorageError, StorageFormat,
 };
 pub use swap::{SwapStats, SwapTier, SwappedSeqId};

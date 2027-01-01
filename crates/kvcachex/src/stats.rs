@@ -23,6 +23,8 @@ pub struct Counters {
     pub prefix_revived_blocks: u64,
     /// Prompt tokens whose KV was found in the cache.
     pub prefix_hit_tokens: u64,
+    /// Prompt tokens whose KV were copied from the start of a cached block that diverges mid-block.
+    pub partial_hit_tokens: u64,
     /// Prompt tokens submitted.
     pub prompt_tokens: u64,
     /// Copy-on-write block copies performed.
@@ -50,9 +52,12 @@ impl Counters {
     pub fn prefix_hit_rate(&self) -> f64 {
         ratio(self.prefix_hit_blocks, self.prefix_query_blocks)
     }
-    /// Fraction of prompt tokens served from the cache.
+    /// Fraction of prompt tokens served from the cache (whole blocks + sub-block starts).
     pub fn token_hit_rate(&self) -> f64 {
-        ratio(self.prefix_hit_tokens, self.prompt_tokens)
+        ratio(
+            self.prefix_hit_tokens + self.partial_hit_tokens,
+            self.prompt_tokens,
+        )
     }
     /// Fraction of speculative draft tokens accepted (zero if none evaluated).
     pub fn speculative_acceptance_rate(&self) -> f64 {

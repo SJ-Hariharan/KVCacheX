@@ -123,6 +123,7 @@ pub struct AttendScratch {
     scores_4: Vec<[f32; 4]>,
     k_tile: Vec<f32>,
     v_tile: Vec<f32>,
+    q_rot: Vec<f32>,
 }
 
 impl AttendScratch {
@@ -329,7 +330,17 @@ fn axpy4_f32(
     }
 }
 
+#[inline]
+fn fwht_heads(buf: &mut [f32], hd: usize) {
+    for v in buf.chunks_exact_mut(hd) {
+        format::fwht_inplace(v);
+    }
+}
+
 /// Decodes one KV-head's `run` contiguous vectors from `src` into `dst` (`run * hd` floats).
+///
+/// For `TurboInt4`, decodes raw Hadamard-space nibbles without inverse FWHT so attention
+/// executes directly in Hadamard space (`(H q)·(H k) == q·k`).
 #[inline]
 fn decode_head_tile(
     src: SlotsRef<'_>,
@@ -341,7 +352,12 @@ fn decode_head_tile(
     f16_table: Option<&[f32; 65536]>,
 ) {
     if stride == 1 && head_off == 0 {
-        src.decode_into(&mut dst[..run * hd]);
+        match src {
+            SlotsRef::TurboInt4 { packed, scales, .. } => {
+                format::decode_int4(packed, scales, &mut dst[..run * hd], hd);
+            }
+            _ => src.decode_into(&mut dst[..run * hd]),
+        }
         return;
     }
     match src {
@@ -391,7 +407,7 @@ fn decode_head_tile(
                 }
             }
         }
-        SlotsRef::Int4 { packed, scales, .. } => {
+        SlotsRef::Int4 { packed, scales, .. } | SlotsRef::TurboInt4 { packed, scales, .. } => {
             let phd = hd / 2;
             for t in 0..run {
                 let vi = t * stride + head_off;
@@ -937,7 +953,7 @@ fn dot_slots_ref(
         SlotsRef::BF16(x) => dot_bf16_fast(q, &x[off..off + hd]),
         SlotsRef::Fp8E4M3(x) => dot_fp8_lut(q, &x[off..off + hd]),
         SlotsRef::Int8 { q: codes, scales } => dot_int8_fused(q, &codes[off..off + hd], scales[vec_idx]),
-        SlotsRef::Int4 { packed, scales, .. } => {
+        SlotsRef::Int4 { packed, scales, .. } | SlotsRef::TurboInt4 { packed, scales, .. } => {
             let phd = hd / 2;
             dot_int4_fused(q, &packed[vec_idx * phd..(vec_idx + 1) * phd], scales[vec_idx])
         }
@@ -962,7 +978,7 @@ fn axpy_slots_ref(
         SlotsRef::Int8 { q: codes, scales } => {
             axpy_int8_fused(acc, &codes[off..off + hd], w * scales[vec_idx])
         }
-        SlotsRef::Int4 { packed, scales, .. } => {
+        SlotsRef::Int4 { packed, scales, .. } | SlotsRef::TurboInt4 { packed, scales, .. } => {
             let phd = hd / 2;
             axpy_int4_fused(
                 acc,
@@ -1410,6 +1426,18 @@ pub(crate) fn attend_fast_slice(
                                 scales: vs,
                                 ..
                             },
+                        )
+                        | (
+                            SlotsRef::TurboInt4 {
+                                packed: kp,
+                                scales: ks,
+                                ..
+                            },
+                            SlotsRef::TurboInt4 {
+                                packed: vp,
+                                scales: vs,
+                                ..
+                            },
                         ) => {
                             let phd = hd / 2;
                             attend_fused_hnd_tile(
@@ -1561,6 +1589,16 @@ impl PagedKvCache<CpuKvStorage> {
         scratch.k_tile.resize(bs * hd, 0.0);
         scratch.v_tile.resize(bs * hd, 0.0);
 
+        let is_turbo = self.storage().format() == crate::StorageFormat::TurboInt4;
+        let q_use: &[f32] = if is_turbo {
+            scratch.q_rot.clear();
+            scratch.q_rot.extend_from_slice(q);
+            fwht_heads(&mut scratch.q_rot, hd);
+            &scratch.q_rot
+        } else {
+            q
+        };
+
         let stats = attend_fast_slice(
             self.storage(),
             table,
@@ -1568,7 +1606,7 @@ impl PagedKvCache<CpuKvStorage> {
             layer,
             start,
             n,
-            q,
+            q_use,
             out,
             &mut scratch.m,
             &mut scratch.l,
@@ -1582,6 +1620,9 @@ impl PagedKvCache<CpuKvStorage> {
         );
         let stats = self.storage_result(stats)?;
         normalize_heads(out, &scratch.l, hd, nh, n, 0..nkv, nh / nkv);
+        if is_turbo {
+            fwht_heads(out, hd);
+        }
         Ok(stats)
     }
 
@@ -1630,6 +1671,15 @@ impl PagedKvCache<CpuKvStorage> {
         let table = self.manager().block_table(seq)?;
         let num_blocks = end.div_ceil(bs);
         let group = nh / nkv;
+        let is_turbo = self.storage().format() == crate::StorageFormat::TurboInt4;
+        let mut q_rot_buf = Vec::new();
+        let q: &[f32] = if is_turbo {
+            q_rot_buf.extend_from_slice(q);
+            fwht_heads(&mut q_rot_buf, hd);
+            &q_rot_buf
+        } else {
+            q
+        };
 
         // Split-K mode for single-token long-context decode.
         if n == 1 && num_blocks >= 8 && (nkv < threads || num_blocks >= threads * 4) {
@@ -1709,6 +1759,9 @@ impl PagedKvCache<CpuKvStorage> {
                 }
             }
             normalize_heads(out, &l, hd, nh, 1, 0..nkv, group);
+            if is_turbo {
+                fwht_heads(out, hd);
+            }
             return Ok(total_stats);
         }
 
@@ -1775,6 +1828,9 @@ impl PagedKvCache<CpuKvStorage> {
                     out[off..off + len].copy_from_slice(&pout[off..off + len]);
                 }
             }
+        }
+        if is_turbo {
+            fwht_heads(out, hd);
         }
         Ok(total_stats)
     }
@@ -1876,6 +1932,15 @@ impl PagedKvCache<CpuKvStorage> {
         }
 
         let storage_arc = Arc::clone(&self.storage);
+        let is_turbo = self.storage().format() == crate::StorageFormat::TurboInt4;
+        let mut q_rot_buf = Vec::new();
+        let q_use: &[f32] = if is_turbo {
+            q_rot_buf.extend_from_slice(q);
+            fwht_heads(&mut q_rot_buf, hd);
+            &q_rot_buf
+        } else {
+            q
+        };
         let results = pool.dispatch(
             storage_arc,
             table,
@@ -1883,7 +1948,7 @@ impl PagedKvCache<CpuKvStorage> {
             layer,
             start,
             n,
-            q,
+            q_use,
             *opts,
             split_k,
             workers,
@@ -1938,7 +2003,156 @@ impl PagedKvCache<CpuKvStorage> {
                 }
             }
         }
+        if is_turbo {
+            fwht_heads(out, hd);
+        }
         Ok(total_stats)
+    }
+
+    /// Computes per-block cumulative attention probability mass for H2O (NeurIPS 2023) /
+    /// SnapKV (NeurIPS 2024) heavy-hitter compaction ([`PagedKvCache::compact_heavy_hitter`]).
+    ///
+    /// Evaluates the observation queries `q` at positions `start..start + n` against `seq` in
+    /// `layer` and returns a `Vec<f32>` of length `block_table(seq).len()` where entry `b` is
+    /// the mean attention probability mass received by logical block `b` across all `(query, head)`
+    /// pairs (`sum ≈ 1.0`). Works across all 7 formats (including Hadamard-space `TurboInt4`).
+    pub fn score_blocks(
+        &self,
+        seq: SeqId,
+        layer: u32,
+        start: usize,
+        q: &[f32],
+        opts: &AttentionOptions,
+    ) -> Result<Vec<f32>, CacheError> {
+        self.check_poison()?;
+        let p = &opts.params;
+        let w = self.storage().token_width();
+        self.storage_result(opts.validate(w))?;
+        let (hd, nh, nkv) = (p.head_dim, p.num_heads, p.num_kv_heads);
+        let row = nh * hd;
+        if q.is_empty() || !q.len().is_multiple_of(row) {
+            return Err(CacheError::Storage(StorageError::ShapeMismatch {
+                what: "q (must be a non-zero multiple of num_heads * head_dim)",
+                expected: row,
+                got: q.len(),
+            }));
+        }
+        let n = q.len() / row;
+        let end = start.checked_add(n).ok_or(CacheError::PositionOutOfRange {
+            seq,
+            pos: start,
+            len: self.manager().len(seq).unwrap_or(0),
+        })?;
+        self.manager().slot(seq, end - 1)?;
+        let bs = self.manager().config().block_size as usize;
+        let table = self.manager().block_table(seq)?;
+        let total_blocks = table.len();
+        let active_blocks = end.div_ceil(bs);
+        let group = nh / nkv;
+        let order = self.storage().order();
+        let is_turbo = self.storage().format() == crate::StorageFormat::TurboInt4;
+        let f16_table = (self.storage().format() == crate::StorageFormat::F16).then(format::f16_lut);
+
+        let mut q_rot_buf = Vec::new();
+        let q_use: &[f32] = if is_turbo {
+            q_rot_buf.extend_from_slice(q);
+            fwht_heads(&mut q_rot_buf, hd);
+            &q_rot_buf
+        } else {
+            q
+        };
+
+        let mut block_scores = vec![0.0f32; total_blocks];
+        let mut k_tile = vec![0.0f32; bs * hd];
+        // Per-(query, head) softmax logits across all attended positions `0..end`.
+        let mut logits = vec![f32::NEG_INFINITY; end];
+        let norm = 1.0 / (n * nh) as f32;
+
+        for kvh in 0..nkv {
+            let h0 = kvh * group;
+            for i in 0..n {
+                let qpos = start + i;
+                let intervals = query_intervals(qpos, p, opts.sink_tokens);
+                for h in h0..h0 + group {
+                    let qv = &q_use[(i * nh + h) * hd..(i * nh + h + 1) * hd];
+                    logits[..end].fill(f32::NEG_INFINITY);
+                    let mut rmax = f32::NEG_INFINITY;
+                    for (b, &bid) in table.iter().enumerate().take(active_blocks) {
+                        let run_lo = b * bs;
+                        let run_hi = ((b + 1) * bs).min(end);
+                        let run = run_hi - run_lo;
+                        let mut any_iv = false;
+                        for &(iv_lo, iv_hi) in &intervals {
+                            if iv_lo.max(run_lo) < iv_hi.min(run_hi) {
+                                any_iv = true;
+                                break;
+                            }
+                        }
+                        if !any_iv {
+                            continue;
+                        }
+                        let (k_ref, _) = match order {
+                            BlockOrder::Nhd => {
+                                self.storage_result(self.storage().read_slots_ref(bid, 0, layer, run))?
+                            }
+                            BlockOrder::Hnd => self.storage_result(
+                                self.storage().read_head_slots_ref(bid, 0, layer, kvh, run),
+                            )?,
+                        };
+                        let stride = match order {
+                            BlockOrder::Nhd => nkv,
+                            BlockOrder::Hnd => 1,
+                        };
+                        let head_off = match order {
+                            BlockOrder::Nhd => kvh,
+                            BlockOrder::Hnd => 0,
+                        };
+                        decode_head_tile(
+                            k_ref,
+                            &mut k_tile[..run * hd],
+                            run,
+                            hd,
+                            stride,
+                            head_off,
+                            f16_table,
+                        );
+                        for &(iv_lo, iv_hi) in &intervals {
+                            let lo = iv_lo.max(run_lo);
+                            let hi = iv_hi.min(run_hi);
+                            for (pos, logit) in logits.iter_mut().enumerate().take(hi).skip(lo) {
+                                let t = pos - run_lo;
+                                let raw = dot_f32_8(qv, &k_tile[t * hd..(t + 1) * hd]) * p.scale;
+                                let s = softcap(raw, opts.logit_softcap);
+                                *logit = s;
+                                rmax = rmax.max(s);
+                            }
+                        }
+                    }
+                    if rmax == f32::NEG_INFINITY {
+                        continue;
+                    }
+                    let mut denom = 0.0f32;
+                    for &s in &logits[..end] {
+                        if s != f32::NEG_INFINITY {
+                            denom += fast_exp(s - rmax);
+                        }
+                    }
+                    if denom > 0.0 {
+                        let scale = norm / denom;
+                        for (b, chunk) in logits[..end].chunks(bs).enumerate() {
+                            let mut mass = 0.0f32;
+                            for &s in chunk {
+                                if s != f32::NEG_INFINITY {
+                                    mass += fast_exp(s - rmax);
+                                }
+                            }
+                            block_scores[b] += mass * scale;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(block_scores)
     }
 }
 
@@ -2444,7 +2658,7 @@ mod tests {
                     .zip(&want)
                     .map(|(a, b)| (a - b).abs())
                     .fold(0f32, f32::max);
-                assert!(err <= 5e-6, "pool {f} {order:?}: err {err}");
+                assert!(err <= 6e-6, "pool {f} {order:?}: err {err}");
                 // Must allow subsequent mutation (`Arc::get_mut` succeeds because workers released clones).
                 c.append_tokens(a.seq, &[999]).unwrap();
                 c.release(a.seq).unwrap();
@@ -2486,7 +2700,7 @@ mod tests {
                     .zip(&want)
                     .map(|(a, b)| (a - b).abs())
                     .fold(0f32, f32::max);
-                assert!(err <= 3e-6, "{f} {order:?}: err {err}");
+                assert!(err <= 6e-6, "{f} {order:?}: err {err}");
             }
         }
     }

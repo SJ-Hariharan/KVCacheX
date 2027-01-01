@@ -1,752 +1,1274 @@
-//! Content-addressed, SHA-256 checksummed persistent disk tier (Tier 3).
+//! Append-only segmented asynchronous disk tier for prefix blocks that survive restarts.
 //!
-//! Stores evicted (or explicitly flushed) full prefix blocks as atomic `.kvb` files verified
-//! on every read for:
+//! # Design (upgraded from `v0.6-persist` ADR-0009)
 //!
-//! 1. **Manifest match**: model identity/fingerprint, layer count, width, block size,
-//!    head dim, [`StorageFormat`], and [`BlockOrder`].
-//! 2. **Exact key match**: `namespace`, `parent_hash`, and exact block `tokens`.
-//! 3. **Bit-level integrity**: `SHA256(payload || scales) == payload_sha256`.
-//!
-//! Corrupted or tampered `.kvb` files are deleted/ignored cleanly as cache misses
-//! (`corrupt_blocks` increments) — never silently serving bad K/V. Reopening an existing
-//! directory scans all `.kvb` headers to rebuild the index and LRU state (`cold_reloaded_blocks`),
-//! giving instant bit-exact prefix reuse across full process restarts.
+//! * **Asynchronous append-only segments (`<id>.kv` + `<id>.idx`)**: [`PagedKvCache::persist`]
+//!   copies full computed blocks into a bounded queue and returns immediately; one background
+//!   writer thread computes 128-bit memory-speed checksums and appends K/V before its framed
+//!   index record. No per-block `fsync` is issued (it is a cache — partial writes after power
+//!   loss are caught by the framing and payload checksums and recomputed).
+//! * **Zero-allocation lookup**: unlike naive `HashMap<(owner, parent, Box<[u32]>), RecId>`,
+//!   lookups probe a `PassThroughBuild` hash bucket on `block_hash(owner, parent, tokens)` and
+//!   compare `&*rec.tokens == tokens` in place — zero heap allocations on admission and persist,
+//!   and 100% exact even under `--features degenerate-hash`.
+//! * **Identity & tenant safety across restarts**: blocks are scoped by full [`ModelIdentity`],
+//!   [`DiskConfig::arithmetic`], [`KvStorage::bytes_format`] (including format and `Nhd`/`Hnd`
+//!   order), endianness, full [`RequestIdentity`] (never process-local namespace numbers), all
+//!   prefix tokens, and a 128-bit checksum bound to `(segment, ordinal)`.
+//! * **Multi-process safe & private**: existing segments are never mutated, new files use
+//!   mode `0600` (directories `0700`), corrupt segments are deleted automatically, and LRU
+//!   eviction removes oldest segments across all identities in `dir`.
+//! * **Parallel readback & weight digest**: [`PagedKvCache::create_sequence`] restores missing
+//!   blocks across `DiskConfig::threads` threads directly into primary storage; [`file_digest`]
+//!   hashes weight files in parallel at memory/SSD speed.
 
-use std::collections::{BTreeMap, HashMap};
-use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File, OpenOptions};
+use std::hash::{BuildHasher, Hasher};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Mutex;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::error::CacheError;
-use crate::identity::ModelIdentity;
-use crate::manager::{Admission, SeqId};
-use crate::pool::ROOT_CID;
-use crate::sha256::Sha256;
-use crate::storage::{BlockLayout, BlockOrder, CpuKvStorage, KvStorage, PagedKvCache, StorageFormat};
+use crate::hash::{block_hash, finalize, token_hash, Checksum, PassThroughBuild};
+use crate::identity::{ModelIdentity, PositionEncoding, RequestIdentity, REGISTRY_NAMESPACE_BASE};
+use crate::manager::SeqId;
+use crate::storage::{BlockSource, KvStorage, PagedKvCache};
 
-const MANIFEST_MAGIC: &[u8; 8] = b"KVXD0002";
-const BLOCK_MAGIC: &[u8; 8] = b"KVXB0002";
-const MANIFEST_VERSION: u32 = 2;
-const ZERO_HASH: [u8; 32] = [0u8; 32];
+const MAGIC: &[u8; 8] = b"KVXDISK2";
+/// Chunk size streamed during checksum & readback so data stays hot in L2 cache.
+const PIECE: usize = 128 << 10;
+/// Minimum interval between updating an `.idx` file's mtime for cross-process LRU.
+const MARK_EVERY: Duration = Duration::from_secs(60);
 
-/// Counters and occupancy of the persistent disk tier.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct DiskTierStats {
-    /// Blocks written to disk.
-    pub stored_blocks: u64,
-    /// Blocks restored from disk into primary storage.
-    pub restored_blocks: u64,
-    /// Tokens represented by restored blocks.
-    pub restored_tokens: u64,
-    /// Stores skipped because the exact content hash was already on disk.
-    pub dedup_hits: u64,
-    /// Oldest blocks removed from disk due to capacity limit.
-    pub evicted_blocks: u64,
-    /// Files rejected due to header mismatch, truncation, or SHA-256 checksum failure.
-    pub corrupt_blocks: u64,
-    /// Total payload+scale bytes written.
-    pub write_bytes: u64,
-    /// Total payload+scale bytes read.
-    pub read_bytes: u64,
-    /// Total nanoseconds spent writing blocks.
-    pub write_ns: u64,
-    /// Total nanoseconds spent reading and verifying blocks.
-    pub read_ns: u64,
-    /// Valid entries discovered on disk when reopening an existing directory.
-    pub cold_reloaded_blocks: u64,
-    /// Current number of blocks indexed on disk.
-    pub entries: usize,
-    /// Configured capacity in blocks.
-    pub capacity_blocks: usize,
-}
-
+/// Settings of the segmented async disk tier.
 #[derive(Debug, Clone)]
-struct DiskEntry {
-    path: PathBuf,
-    payload_bytes: u64,
-    tick: u64,
+pub struct DiskConfig {
+    /// Directory of the cache (created with mode `0700` on Unix if absent).
+    pub dir: PathBuf,
+    /// Everything about the engine and hardware that can change a bit of K/V and is not in
+    /// [`ModelIdentity`] (e.g., `"candle-0.9-neon"`). Must not be empty.
+    pub arithmetic: String,
+    /// Byte limit for all segment files in `dir`, across all model identities.
+    pub max_bytes: u64,
+    /// Target size at which a new segment is opened (clamped to at most `max_bytes / 4`).
+    pub segment_bytes: u64,
+    /// Maximum bytes queued for the background writer thread.
+    pub queue_bytes: usize,
+    /// Number of threads reading blocks back in parallel on admission.
+    pub threads: usize,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Manifest {
-    model_fp: [u8; 32],
-    layers: u32,
-    width: u32,
-    block_size: u32,
-    head_dim: u32,
-    format_tag: u8,
-    order_tag: u8,
-}
-
-impl Manifest {
-    fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(62);
-        out.extend_from_slice(MANIFEST_MAGIC);
-        out.extend_from_slice(&MANIFEST_VERSION.to_le_bytes());
-        out.extend_from_slice(&self.model_fp);
-        out.extend_from_slice(&self.layers.to_le_bytes());
-        out.extend_from_slice(&self.width.to_le_bytes());
-        out.extend_from_slice(&self.block_size.to_le_bytes());
-        out.extend_from_slice(&self.head_dim.to_le_bytes());
-        out.push(self.format_tag);
-        out.push(self.order_tag);
-        out
-    }
-
-    fn decode(bytes: &[u8]) -> Result<Self, String> {
-        if bytes.len() != 62 || &bytes[0..8] != MANIFEST_MAGIC {
-            return Err("invalid disk tier manifest header".into());
+impl DiskConfig {
+    /// Defaults: 4 GiB cap, 128 MiB segments, 32 MiB async write queue, 4 reader threads.
+    pub fn new(dir: impl Into<PathBuf>, arithmetic: impl Into<String>) -> Self {
+        DiskConfig {
+            dir: dir.into(),
+            arithmetic: arithmetic.into(),
+            max_bytes: 4 << 30,
+            segment_bytes: 128 << 20,
+            queue_bytes: 32 << 20,
+            threads: 4,
         }
-        let ver = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
-        if ver != MANIFEST_VERSION {
-            return Err(format!("unsupported manifest version {ver}"));
-        }
-        let mut model_fp = [0u8; 32];
-        model_fp.copy_from_slice(&bytes[12..44]);
-        let layers = u32::from_le_bytes(bytes[44..48].try_into().unwrap());
-        let width = u32::from_le_bytes(bytes[48..52].try_into().unwrap());
-        let block_size = u32::from_le_bytes(bytes[52..56].try_into().unwrap());
-        let head_dim = u32::from_le_bytes(bytes[56..60].try_into().unwrap());
-        let format_tag = bytes[60];
-        let order_tag = bytes[61];
-        Ok(Manifest {
-            model_fp,
-            layers,
-            width,
-            block_size,
-            head_dim,
-            format_tag,
-            order_tag,
-        })
     }
 }
 
-/// Computes the deterministic chained content hash of one full block.
-pub fn chain_hash(model_fp: &[u8; 32], namespace: u64, parent_hash: &[u8; 32], tokens: &[u32]) -> [u8; 32] {
-    let mut h = Sha256::new();
-    h.update(b"KVXCH002");
-    h.update(model_fp);
-    h.update_u64_le(namespace);
-    h.update(parent_hash);
-    h.update_u32_le(tokens.len() as u32);
-    for &t in tokens {
-        h.update_u32_le(t);
-    }
-    h.finalize()
+/// Counters and occupancy of the disk tier.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DiskStats {
+    /// Valid blocks loaded from existing segments when opened.
+    pub loaded_blocks: u64,
+    /// Blocks written by this process.
+    pub stored_blocks: u64,
+    /// Bytes of K/V written by this process.
+    pub stored_bytes: u64,
+    /// Blocks skipped during `persist` because the tier already held them.
+    pub known_blocks: u64,
+    /// Blocks read back into primary storage.
+    pub restored_blocks: u64,
+    /// Bytes of K/V read back into primary storage.
+    pub restored_bytes: u64,
+    /// Nanoseconds admissions spent reading back from disk.
+    pub restore_ns: u64,
+    /// Blocks rejected due to checksum mismatch or I/O error (triggers segment deletion).
+    pub bad_blocks: u64,
+    /// Segments deleted to stay under `max_bytes`.
+    pub evicted_segments: u64,
+    /// Failed write operations (after a write error this process stops writing).
+    pub write_errors: u64,
+    /// Number of blocks currently readable from disk.
+    pub blocks: usize,
 }
 
-fn model_fingerprint(
-    identity: Option<&ModelIdentity>,
-    layout: &BlockLayout,
-    format: StorageFormat,
-    head_dim: usize,
-    order: BlockOrder,
-) -> [u8; 32] {
-    let mut h = Sha256::new();
-    h.update(b"KVXFP002");
-    if let Some(id) = identity {
-        h.update(id.model.as_bytes());
-        h.update(&[0]);
-        h.update(id.weights_revision.as_bytes());
-        h.update(&[0]);
-        h.update_u32_le(id.num_layers);
-        h.update_u32_le(id.num_query_heads);
-        h.update_u32_le(id.num_kv_heads);
-        h.update_u32_le(id.head_dim);
-        h.update(id.kv_format.as_bytes());
-        h.update(&[0]);
-        match &id.position {
-            crate::identity::PositionEncoding::Rope {
-                theta_bits,
-                scaling,
-                rotary_dims,
-            } => {
-                h.update(&[1]);
-                h.update_u64_le(*theta_bits);
-                h.update_u32_le(*rotary_dims);
-                if let Some(s) = scaling {
-                    h.update(s.as_bytes());
-                }
-            }
-            crate::identity::PositionEncoding::None => h.update(&[0]),
-            crate::identity::PositionEncoding::Other(s) => {
-                h.update(&[2]);
-                h.update(s.as_bytes());
-            }
-        }
-        h.update_u32_le(id.attention_window.unwrap_or(u32::MAX));
-        h.update(id.tokenizer.as_bytes());
-    }
-    h.update_u32_le(layout.layers as u32);
-    h.update_u32_le(layout.width as u32);
-    h.update_u32_le(layout.block_size as u32);
-    h.update_u32_le(head_dim as u32);
-    h.update(&[format.tag(), order.tag()]);
-    h.finalize()
+/// Result of [`PagedKvCache::persist`] / [`PagedKvCache::persist_all`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HandedOver {
+    /// Blocks copied into the async writer queue during this call.
+    pub copied: usize,
+    /// Remaining full computed blocks of the sequence not yet handed over.
+    pub left: usize,
 }
 
-/// Persistent content-addressed block store on the local filesystem.
+type RecId = u64;
+const ROOT: RecId = 0;
+
+#[derive(Debug)]
+struct Rec {
+    segment: u64,
+    ordinal: u32,
+    owner: u32,
+    depth: u32,
+    parent: RecId,
+    /// Exact tokens of this block (enables zero-allocation bucket verification).
+    tokens: Box<[u32]>,
+    /// Hash of the owner and all tokens up to the end of this block.
+    chain: u64,
+    /// `None` while still queued in the background writer thread.
+    sum: Option<[u64; 2]>,
+    /// Content id last assigned to this block in primary storage.
+    cid: Option<u64>,
+}
+
+#[derive(Debug)]
+struct Segment {
+    used: SystemTime,
+    marked: SystemTime,
+    waiting: usize,
+}
+
+#[derive(Debug)]
+struct Current {
+    id: u64,
+    next: u32,
+    owners: HashSet<u32>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Cursor {
+    blocks: usize,
+    rec: RecId,
+}
+
+#[derive(Debug)]
+enum Job {
+    Begin(PathBuf, Vec<u8>),
+    Note(Vec<u8>),
+    Block {
+        rec: RecId,
+        seed: u64,
+        kv: Vec<u8>,
+        head: Vec<u8>,
+        tail: Vec<u8>,
+    },
+}
+
+#[derive(Debug)]
+struct Ack {
+    rec: RecId,
+    kv: Vec<u8>,
+    sum: Result<[u64; 2], String>,
+}
+
+/// Append-only segmented asynchronous disk tier (see module docs).
 #[derive(Debug)]
 pub struct DiskTier {
-    dir: PathBuf,
-    manifest: Manifest,
-    capacity_blocks: usize,
-    index: HashMap<[u8; 32], DiskEntry>,
-    lru: BTreeMap<u64, [u8; 32]>,
-    tick: u64,
-    total_bytes: usize,
-    /// Maps live-process content ids to their deterministic chain hashes so evictions can
-    /// persist blocks at any depth without walking from root.
-    hash_by_cid: HashMap<u64, [u8; 32]>,
-    stats: DiskTierStats,
+    cfg: DiskConfig,
+    home: PathBuf,
+    identity_sum: [u64; 2],
+    block_bytes: usize,
+    block_size: usize,
+    owners: HashMap<Vec<u8>, u32>,
+    owner_names: Vec<Vec<u8>>,
+    /// Zero-alloc prefix bucket map: `block_hash(owner as u64, parent, tokens) -> Vec<RecId>`.
+    index: HashMap<u64, Vec<RecId>, PassThroughBuild>,
+    recs: HashMap<RecId, Rec>,
+    next_rec: RecId,
+    segments: HashMap<u64, Segment>,
+    current: Option<Current>,
+    cursors: HashMap<u64, Cursor>,
+    jobs: Option<Mutex<Sender<Job>>>,
+    acks: Mutex<Receiver<Ack>>,
+    writer: Option<JoinHandle<()>>,
+    spare: Vec<Vec<u8>>,
+    waiting: usize,
+    stopped: Option<String>,
+    stats: DiskStats,
 }
 
+/// Computes a fast 128-bit parallel file digest suitable for [`ModelIdentity::weights_revision`].
+pub fn file_digest(path: &Path) -> io::Result<String> {
+    const PART: u64 = 32 << 20;
+    let file = File::open(path)?;
+    let len = file.metadata()?.len();
+    let next = std::sync::atomic::AtomicU64::new(0);
+    let work = || -> io::Result<Vec<(u64, [u64; 2])>> {
+        let (mut buf, mut sums) = (vec![0u8; PIECE], Vec::new());
+        loop {
+            let part = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let (start, end) = (part * PART, ((part + 1) * PART).min(len));
+            if start >= end {
+                return Ok(sums);
+            }
+            let mut sum = Checksum::new(part);
+            for at in (start..end).step_by(PIECE) {
+                let piece = &mut buf[..PIECE.min((end - at) as usize)];
+                read_exact_at(&file, piece, at)?;
+                sum.update(piece);
+            }
+            sums.push((part, sum.finish()));
+        }
+    };
+    let mut parts = std::thread::scope(|s| {
+        let threads: Vec<_> = (0..4).map(|_| s.spawn(work)).collect();
+        let mut all = Vec::new();
+        for t in threads {
+            all.extend(
+                t.join()
+                    .map_err(|_| io::Error::other("digest thread panicked"))??,
+            );
+        }
+        io::Result::Ok(all)
+    })?;
+    parts.sort_unstable();
+    let bytes: Vec<u8> = parts
+        .iter()
+        .flat_map(|(_, s)| s)
+        .flat_map(|x| x.to_le_bytes())
+        .collect();
+    let [a, b] = sum_of(&bytes, len);
+    Ok(format!("{a:016x}{b:016x}"))
+}
+
+// ---- encoding helpers -----------------------------------------------------------------
+
+fn put(out: &mut Vec<u8>, field: &[u8]) {
+    out.extend_from_slice(&(field.len() as u64).to_le_bytes());
+    out.extend_from_slice(field);
+}
+
+fn identity_bytes(m: &ModelIdentity, arithmetic: &str, stored_as: &str, shape: [usize; 4]) -> Vec<u8> {
+    let mut out = MAGIC.to_vec();
+    // Include target endianness so cross-endian files never alias.
+    out.push(u8::from(cfg!(target_endian = "big")));
+    for x in shape {
+        out.extend_from_slice(&(x as u64).to_le_bytes());
+    }
+    put(&mut out, stored_as.as_bytes());
+    put(&mut out, arithmetic.as_bytes());
+    let ModelIdentity {
+        model,
+        weights_revision,
+        num_layers,
+        num_query_heads,
+        num_kv_heads,
+        head_dim,
+        kv_format,
+        position,
+        attention_window,
+        tokenizer,
+    } = m;
+    for s in [model, weights_revision, kv_format, tokenizer] {
+        put(&mut out, s.as_bytes());
+    }
+    for n in [num_layers, num_query_heads, num_kv_heads, head_dim] {
+        out.extend_from_slice(&n.to_le_bytes());
+    }
+    put(&mut out, format!("{attention_window:?}").as_bytes());
+    match position {
+        PositionEncoding::Rope {
+            theta_bits,
+            scaling,
+            rotary_dims,
+        } => {
+            out.push(1);
+            out.extend_from_slice(&theta_bits.to_le_bytes());
+            out.extend_from_slice(&rotary_dims.to_le_bytes());
+            put(&mut out, scaling.as_deref().unwrap_or("").as_bytes());
+            out.push(u8::from(scaling.is_some()));
+        }
+        PositionEncoding::None => out.push(0),
+        PositionEncoding::Other(s) => {
+            out.push(2);
+            put(&mut out, s.as_bytes());
+        }
+    }
+    out
+}
+
+fn owner_bytes(namespace: u64, req: Option<&RequestIdentity>) -> Vec<u8> {
+    let mut out = Vec::new();
+    match req {
+        Some(RequestIdentity {
+            tenant,
+            adapter,
+            salt,
+        }) => {
+            out.push(1);
+            put(&mut out, tenant.as_bytes());
+            out.push(u8::from(adapter.is_some()));
+            if let Some(a) = adapter {
+                put(&mut out, a.as_bytes());
+            }
+            put(&mut out, salt);
+        }
+        None => {
+            out.push(0);
+            out.extend_from_slice(&namespace.to_le_bytes());
+        }
+    }
+    out
+}
+
+fn sum_of(bytes: &[u8], seed: u64) -> [u64; 2] {
+    let mut c = Checksum::new(seed);
+    c.update(bytes);
+    c.finish()
+}
+
+fn seed_of(segment: u64, ordinal: u32) -> u64 {
+    finalize(segment ^ (ordinal as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+}
+
+fn chain_of(parent: u64, owner: &[u8], tokens: &[u32]) -> u64 {
+    finalize(parent ^ token_hash(tokens).rotate_left(17) ^ sum_of(owner, 1)[0])
+}
+
+/// `[length: u32][body][checksum: u64]`.
+fn frame(body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(body.len() + 12);
+    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    out.extend_from_slice(body);
+    out.extend_from_slice(&sum_of(body, 2)[0].to_le_bytes());
+    out
+}
+
+struct Fields<'a>(&'a [u8]);
+
+impl<'a> Fields<'a> {
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        let (a, b) = self.0.split_at_checked(n)?;
+        self.0 = b;
+        Some(a)
+    }
+    fn u32(&mut self) -> Option<u32> {
+        Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
+    }
+    fn u64(&mut self) -> Option<u64> {
+        Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?))
+    }
+    fn frame(&mut self) -> Option<Fields<'a>> {
+        let n = self.u32()? as usize;
+        let body = self.take(n)?;
+        (self.u64()? == sum_of(body, 2)[0]).then_some(Fields(body))
+    }
+}
+
+struct Found {
+    segment: u64,
+    ordinal: u32,
+    owner: u32,
+    depth: u32,
+    parent: (u64, u32),
+    chain: u64,
+    sum: [u64; 2],
+    tokens: Box<[u32]>,
+}
+
+#[cfg(unix)]
+fn read_exact_at(f: &File, buf: &mut [u8], at: u64) -> io::Result<()> {
+    std::os::unix::fs::FileExt::read_exact_at(f, buf, at)
+}
+
+#[cfg(windows)]
+fn read_exact_at(f: &File, mut buf: &mut [u8], mut at: u64) -> io::Result<()> {
+    while !buf.is_empty() {
+        match std::os::windows::fs::FileExt::seek_read(f, buf, at)? {
+            0 => return Err(io::ErrorKind::UnexpectedEof.into()),
+            n => (buf, at) = (&mut buf[n..], at + n as u64),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn read_exact_at(_: &File, _: &mut [u8], _: u64) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+fn create_private(path: &Path) -> io::Result<File> {
+    let mut o = OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    o.open(path)
+}
+
+fn create_private_dir(path: &Path) -> io::Result<()> {
+    let mut b = fs::DirBuilder::new();
+    b.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+    b.create(path)
+}
+
+fn random_id() -> u64 {
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u32(std::process::id());
+    h.finish().max(1)
+}
+
+fn disk_error(what: &str, path: &Path, e: impl std::fmt::Display) -> CacheError {
+    CacheError::Disk(format!("{what} {}: {e}", path.display()))
+}
+
+// ---- async writer thread --------------------------------------------------------------
+
+fn write_jobs(jobs: Receiver<Job>, acks: Sender<Ack>) {
+    let mut files: Result<(File, File), String> = Err("no segment".into());
+    for job in jobs {
+        match job {
+            Job::Begin(base, first) => {
+                files = create_private(&base.with_extension("kv"))
+                    .and_then(|kv| Ok((kv, create_private(&base.with_extension("idx"))?)))
+                    .and_then(|mut f| f.1.write_all(&first).map(|()| f))
+                    .map_err(|e| format!("{}: {e}", base.display()));
+            }
+            Job::Note(record) => {
+                if let Ok((_, idx)) = &mut files {
+                    if let Err(e) = idx.write_all(&record) {
+                        files = Err(e.to_string());
+                    }
+                }
+            }
+            Job::Block {
+                rec,
+                seed,
+                kv,
+                mut head,
+                tail,
+            } => {
+                let sum = match &mut files {
+                    Err(why) => Err(why.clone()),
+                    Ok((data, idx)) => {
+                        let sum = sum_of(&kv, seed);
+                        head.extend(sum.iter().flat_map(|s| s.to_le_bytes()));
+                        head.extend_from_slice(&tail);
+                        // Write K/V payload BEFORE its index record so any readable record points to data.
+                        let written = data.write_all(&kv).and_then(|()| idx.write_all(&frame(&head)));
+                        written.map(|()| sum).map_err(|e| e.to_string())
+                    }
+                };
+                if let Err(why) = &sum {
+                    files = Err(why.clone());
+                }
+                if acks.send(Ack { rec, kv, sum }).is_err() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+// ---- parallel verified readback source ------------------------------------------------
+
+struct Plan {
+    files: HashMap<u64, File>,
+    blocks: Vec<(u64, u32, [u64; 2])>,
+    block_bytes: usize,
+}
+
+impl BlockSource for Plan {
+    fn read_block(&self, index: usize, put: &mut dyn FnMut(&[u8])) -> bool {
+        let Some(&(segment, ordinal, want)) = self.blocks.get(index) else {
+            return false;
+        };
+        let Some(file) = self.files.get(&segment) else {
+            return false;
+        };
+        let base = ordinal as u64 * self.block_bytes as u64;
+        let mut buf = vec![0u8; PIECE.min(self.block_bytes)];
+        let mut csum = Checksum::new(seed_of(segment, ordinal));
+        let mut off = 0usize;
+        while off < self.block_bytes {
+            let n = buf.len().min(self.block_bytes - off);
+            if read_exact_at(file, &mut buf[..n], base + off as u64).is_err() {
+                return false;
+            }
+            csum.update(&buf[..n]);
+            put(&buf[..n]);
+            off += n;
+        }
+        csum.finish() == want
+    }
+}
+
+// ---- DiskTier implementation ----------------------------------------------------------
+
 impl DiskTier {
-    /// Opens or creates a disk tier directory, validating the manifest if one already exists
-    /// and scanning existing `.kvb` blocks to populate the cold-reloaded index.
-    fn open(dir: PathBuf, manifest: Manifest, capacity_blocks: usize) -> Result<Self, CacheError> {
-        fs::create_dir_all(&dir).map_err(|e| CacheError::Disk(format!("create dir: {e}")))?;
-        let manifest_path = dir.join("manifest.kvx");
-        if manifest_path.exists() {
-            let bytes =
-                fs::read(&manifest_path).map_err(|e| CacheError::Disk(format!("read manifest: {e}")))?;
-            let existing = Manifest::decode(&bytes).map_err(CacheError::Disk)?;
-            if existing != manifest {
+    fn open(
+        cfg: DiskConfig,
+        identity: Vec<u8>,
+        block_bytes: usize,
+        block_size: usize,
+    ) -> Result<Self, CacheError> {
+        if block_bytes == 0 || cfg.max_bytes < (block_bytes as u64).saturating_mul(4) {
+            return Err(CacheError::Disk(
+                "DiskConfig::max_bytes must hold at least four blocks".into(),
+            ));
+        }
+        create_private_dir(&cfg.dir).map_err(|e| disk_error("cannot create", &cfg.dir, e))?;
+        let identity_sum = sum_of(&identity, 0);
+        let dir_name = format!("{:016x}{:016x}", identity_sum[0], identity_sum[1]);
+        let home = cfg.dir.join(dir_name);
+        create_private_dir(&home).map_err(|e| disk_error("cannot create", &home, e))?;
+
+        let id_path = home.join("identity");
+        if id_path.exists() {
+            let existing = fs::read(&id_path).map_err(|e| disk_error("cannot read", &id_path, e))?;
+            if existing != identity {
                 return Err(CacheError::Disk(
-                    "disk tier manifest mismatch (model/weights/format/order/layout differs)".into(),
+                    "disk tier identity collision or mismatch".into(),
                 ));
             }
         } else {
-            let tmp = dir.join("manifest.kvx.tmp");
-            {
-                let mut f =
-                    File::create(&tmp).map_err(|e| CacheError::Disk(format!("create manifest: {e}")))?;
-                f.write_all(&manifest.encode())
-                    .map_err(|e| CacheError::Disk(format!("write manifest: {e}")))?;
-                f.sync_all()
-                    .map_err(|e| CacheError::Disk(format!("sync manifest: {e}")))?;
+            let tmp = home.join(format!("identity.{}.tmp", random_id()));
+            if let Ok(mut f) = create_private(&tmp) {
+                f.write_all(&identity)
+                    .map_err(|e| disk_error("cannot write", &tmp, e))?;
+                drop(f);
+                let _ = fs::rename(&tmp, &id_path);
+                let _ = fs::remove_file(&tmp);
             }
-            fs::rename(&tmp, &manifest_path)
-                .map_err(|e| CacheError::Disk(format!("rename manifest: {e}")))?;
         }
 
-        let mut tier = DiskTier {
-            dir,
-            manifest,
-            capacity_blocks,
-            index: HashMap::new(),
-            lru: BTreeMap::new(),
-            tick: 0,
-            total_bytes: 0,
-            hash_by_cid: HashMap::new(),
-            stats: DiskTierStats {
-                capacity_blocks,
-                ..DiskTierStats::default()
-            },
+        let (jobs, rx_jobs) = mpsc::channel();
+        let (tx_acks, acks) = mpsc::channel();
+        let writer = std::thread::Builder::new()
+            .name("kvx-disk-writer".into())
+            .spawn(move || write_jobs(rx_jobs, tx_acks))
+            .map_err(|e| CacheError::Disk(format!("cannot spawn disk writer: {e}")))?;
+
+        let mut t = DiskTier {
+            cfg,
+            home,
+            identity_sum,
+            block_bytes,
+            block_size,
+            owners: HashMap::new(),
+            owner_names: Vec::new(),
+            index: HashMap::default(),
+            recs: HashMap::new(),
+            next_rec: ROOT + 1,
+            segments: HashMap::new(),
+            current: None,
+            cursors: HashMap::new(),
+            jobs: Some(Mutex::new(jobs)),
+            acks: Mutex::new(acks),
+            writer: Some(writer),
+            spare: Vec::new(),
+            waiting: 0,
+            stopped: None,
+            stats: DiskStats::default(),
         };
-        tier.scan_existing()?;
-        Ok(tier)
+        t.load()?;
+        t.stats.loaded_blocks = t.recs.len() as u64;
+        Ok(t)
     }
 
-    fn scan_existing(&mut self) -> Result<(), CacheError> {
-        let rd = fs::read_dir(&self.dir).map_err(|e| CacheError::Disk(format!("read dir: {e}")))?;
-        for entry in rd {
-            let entry = entry.map_err(|e| CacheError::Disk(format!("dir entry: {e}")))?;
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("kvb") {
-                continue;
-            }
-            match read_header_only(&path, &self.manifest) {
-                Ok((hash, payload_bytes)) => {
-                    let expected_name = format!("{}.kvb", Sha256::to_hex(&hash));
-                    if path.file_name().and_then(|n| n.to_str()) != Some(expected_name.as_str()) {
-                        self.stats.corrupt_blocks += 1;
-                        continue;
-                    }
-                    self.tick += 1;
-                    self.total_bytes += payload_bytes as usize;
-                    self.lru.insert(self.tick, hash);
-                    self.index.insert(
-                        hash,
-                        DiskEntry {
-                            path,
-                            payload_bytes,
-                            tick: self.tick,
-                        },
-                    );
-                    self.stats.cold_reloaded_blocks += 1;
-                }
-                Err(_) => {
-                    self.stats.corrupt_blocks += 1;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Returns statistics and current occupancy.
-    pub fn stats(&self) -> DiskTierStats {
-        DiskTierStats {
-            entries: self.index.len(),
-            capacity_blocks: self.capacity_blocks,
+    /// Returns point-in-time counters and currently readable block count.
+    pub fn stats(&self) -> DiskStats {
+        DiskStats {
+            blocks: self.recs.values().filter(|r| r.sum.is_some()).count(),
             ..self.stats
         }
     }
 
-    /// Total payload+scale bytes currently stored on disk.
+    /// Estimated bytes currently held on disk for this identity's readable blocks.
     pub fn bytes(&self) -> usize {
-        self.total_bytes
+        self.recs.values().filter(|r| r.sum.is_some()).count() * self.block_bytes
     }
 
-    /// Directory backing this disk tier.
-    pub fn dir(&self) -> &Path {
-        &self.dir
+    /// Reason this process stopped writing after a write error, if any (reads keep working).
+    pub fn stopped(&self) -> Option<&str> {
+        self.stopped.as_deref()
     }
 
-    /// Records chain hashes for an entire sequence's published prefix.
-    pub(crate) fn record_sequence_hashes(
-        &mut self,
-        namespace: u64,
-        tokens: &[u32],
-        published_cids: &[u64],
-        block_size: usize,
-    ) {
-        let mut parent_hash = ZERO_HASH;
-        for (b, &cid) in published_cids.iter().enumerate() {
-            let chunk = &tokens[b * block_size..(b + 1) * block_size];
-            let h = chain_hash(&self.manifest.model_fp, namespace, &parent_hash, chunk);
-            self.hash_by_cid.insert(cid, h);
-            parent_hash = h;
-        }
+    /// Identity-scoped directory holding this cache's segments.
+    pub fn home(&self) -> &Path {
+        &self.home
     }
 
-    fn touch(&mut self, hash: &[u8; 32]) {
-        if let Some(e) = self.index.get_mut(hash) {
-            self.lru.remove(&e.tick);
-            self.tick += 1;
-            e.tick = self.tick;
-            self.lru.insert(self.tick, *hash);
+    fn owner(&mut self, bytes: Vec<u8>) -> u32 {
+        if let Some(&id) = self.owners.get(&bytes) {
+            return id;
         }
+        let id = self.owner_names.len() as u32;
+        self.owner_names.push(bytes.clone());
+        self.owners.insert(bytes, id);
+        id
     }
 
-    fn evict_lru_one(&mut self) {
-        let Some((&tick, &hash)) = self.lru.first_key_value() else {
-            return;
-        };
-        self.lru.remove(&tick);
-        if let Some(e) = self.index.remove(&hash) {
-            self.total_bytes = self.total_bytes.saturating_sub(e.payload_bytes as usize);
-            let _ = fs::remove_file(&e.path);
-            self.stats.evicted_blocks += 1;
-        }
+    #[inline]
+    fn insert_index(&mut self, owner: u32, parent: RecId, tokens: &[u32], rec: RecId) {
+        let h = block_hash(owner as u64, parent, tokens);
+        self.index.entry(h).or_default().push(rec);
     }
 
-    /// Writes a block atomically (`.tmp` -> `sync_all` -> `rename`).
-    pub fn put(
-        &mut self,
-        namespace: u64,
-        parent_hash: &[u8; 32],
-        tokens: &[u32],
-        payload: &[u8],
-        scales: &[u8],
-    ) -> Result<[u8; 32], CacheError> {
-        let t0 = Instant::now();
-        let hash = chain_hash(&self.manifest.model_fp, namespace, parent_hash, tokens);
-        if self.index.contains_key(&hash) {
-            self.touch(&hash);
-            self.stats.dedup_hits += 1;
-            return Ok(hash);
-        }
-        if self.capacity_blocks == 0 {
-            return Ok(hash);
-        }
-        while self.index.len() >= self.capacity_blocks {
-            self.evict_lru_one();
-        }
-        let hex = Sha256::to_hex(&hash);
-        let final_path = self.dir.join(format!("{hex}.kvb"));
-        let tmp_path = self.dir.join(format!("{hex}.tmp"));
-
-        let mut csum = Sha256::new();
-        csum.update(payload);
-        csum.update(scales);
-        let payload_sha = csum.finalize();
-
-        {
-            let mut f =
-                File::create(&tmp_path).map_err(|e| CacheError::Disk(format!("create block tmp: {e}")))?;
-            f.write_all(BLOCK_MAGIC)
-                .and_then(|()| f.write_all(&namespace.to_le_bytes()))
-                .and_then(|()| f.write_all(parent_hash))
-                .and_then(|()| f.write_all(&(tokens.len() as u32).to_le_bytes()))
-                .map_err(|e| CacheError::Disk(format!("write header: {e}")))?;
-            for &t in tokens {
-                f.write_all(&t.to_le_bytes())
-                    .map_err(|e| CacheError::Disk(format!("write token: {e}")))?;
+    /// Zero-allocation exact lookup of child record matching `(owner, parent, tokens)`.
+    #[inline]
+    fn child(&self, owner: u32, parent: RecId, tokens: &[u32]) -> Option<RecId> {
+        let h = block_hash(owner as u64, parent, tokens);
+        let bucket = self.index.get(&h)?;
+        for &id in bucket {
+            if let Some(r) = self.recs.get(&id) {
+                if r.owner == owner && r.parent == parent && &*r.tokens == tokens {
+                    return Some(id);
+                }
             }
-            f.write_all(&(payload.len() as u64).to_le_bytes())
-                .and_then(|()| f.write_all(&(scales.len() as u64).to_le_bytes()))
-                .and_then(|()| f.write_all(&payload_sha))
-                .and_then(|()| f.write_all(payload))
-                .and_then(|()| f.write_all(scales))
-                .map_err(|e| CacheError::Disk(format!("write payload: {e}")))?;
-            f.sync_all()
-                .map_err(|e| CacheError::Disk(format!("sync block: {e}")))?;
         }
-        fs::rename(&tmp_path, &final_path).map_err(|e| CacheError::Disk(format!("rename block: {e}")))?;
+        None
+    }
 
-        let stored_bytes = (payload.len() + scales.len()) as u64;
-        self.tick += 1;
-        self.total_bytes += stored_bytes as usize;
-        self.lru.insert(self.tick, hash);
-        self.index.insert(
-            hash,
-            DiskEntry {
-                path: final_path,
-                payload_bytes: stored_bytes,
-                tick: self.tick,
+    fn load(&mut self) -> Result<(), CacheError> {
+        let mut found = Vec::new();
+        let list = fs::read_dir(&self.home).map_err(|e| disk_error("cannot read", &self.home, e))?;
+        for path in list.filter_map(|e| Some(e.ok()?.path())) {
+            let id = segment_id(&path, "idx");
+            if let (Some(id), Ok(bytes), Ok(kv)) =
+                (id, fs::read(&path), fs::metadata(path.with_extension("kv")))
+            {
+                let used = fs::metadata(&path)
+                    .and_then(|m| m.modified())
+                    .unwrap_or(SystemTime::UNIX_EPOCH);
+                let whole = kv.len() / self.block_bytes as u64;
+                if self.parse(id, &bytes, whole, &mut found).is_some() {
+                    self.segments.insert(
+                        id,
+                        Segment {
+                            used,
+                            marked: used,
+                            waiting: 0,
+                        },
+                    );
+                }
+            }
+        }
+        found.sort_by_key(|f| f.depth);
+        let mut at: HashMap<(u64, u32), RecId> = HashMap::with_capacity(found.len());
+        for f in found {
+            let (parent, chain) = if f.depth == 0 {
+                (ROOT, 0)
+            } else {
+                match at.get(&f.parent) {
+                    Some(id) if self.recs[id].depth + 1 == f.depth => (*id, self.recs[id].chain),
+                    _ => continue,
+                }
+            };
+            if chain_of(chain, &self.owner_names[f.owner as usize], &f.tokens) != f.chain {
+                continue;
+            }
+            if let Some(existing) = self.child(f.owner, parent, &f.tokens) {
+                at.insert((f.segment, f.ordinal), existing);
+                continue;
+            }
+            let id = self.next_rec;
+            self.next_rec += 1;
+            at.insert((f.segment, f.ordinal), id);
+            self.insert_index(f.owner, parent, &f.tokens, id);
+            self.recs.insert(
+                id,
+                Rec {
+                    segment: f.segment,
+                    ordinal: f.ordinal,
+                    owner: f.owner,
+                    depth: f.depth,
+                    parent,
+                    tokens: f.tokens,
+                    chain: f.chain,
+                    sum: Some(f.sum),
+                    cid: None,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    fn parse(&mut self, id: u64, bytes: &[u8], whole: u64, found: &mut Vec<Found>) -> Option<()> {
+        let mut all = Fields(bytes);
+        let mut first = all.frame()?;
+        let fits = first.take(8)? == MAGIC
+            && first.u64()? == id
+            && [first.u64()?, first.u64()?] == self.identity_sum
+            && first.u64()? == self.block_bytes as u64
+            && first.u32()? as usize == self.block_size;
+        if !fits {
+            return None;
+        }
+        let mut owners = HashMap::new();
+        while let Some(mut f) = all.frame() {
+            let kind = f.take(1)?[0];
+            if kind == b'o' {
+                let n = f.u32()?;
+                owners.insert(n, self.owner(f.0.to_vec()));
+            } else if kind == b'b' {
+                let (ordinal, owner, depth) = (f.u32()?, f.u32()?, f.u32()?);
+                let parent = (f.u64()?, f.u32()?);
+                let (chain, sum) = (f.u64()?, [f.u64()?, f.u64()?]);
+                let tokens: Box<[u32]> =
+                    f.0.as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|b| u32::from_le_bytes(*b))
+                        .collect();
+                if let (Some(&owner), true) = (
+                    owners.get(&owner),
+                    tokens.len() == self.block_size && (ordinal as u64) < whole,
+                ) {
+                    found.push(Found {
+                        segment: id,
+                        ordinal,
+                        owner,
+                        depth,
+                        parent,
+                        chain,
+                        sum,
+                        tokens,
+                    });
+                }
+            }
+        }
+        Some(())
+    }
+
+    fn collect(&mut self, left: usize) {
+        while self.waiting > 0 {
+            let rx = self.acks.get_mut().unwrap_or_else(|e| e.into_inner());
+            let ack = if self.waiting > left {
+                rx.recv().ok()
+            } else {
+                rx.try_recv().ok()
+            };
+            let Some(Ack { rec, kv, sum }) = ack else {
+                if self.waiting > left {
+                    self.stop("the writing thread is gone".into());
+                    self.waiting = 0;
+                }
+                return;
+            };
+            self.waiting -= 1;
+            if self.spare.len() * self.block_bytes < self.cfg.queue_bytes / 4 {
+                self.spare.push(kv);
+            }
+            let Some(r) = self.recs.get_mut(&rec) else {
+                continue;
+            };
+            if let Some(s) = self.segments.get_mut(&r.segment) {
+                s.waiting = s.waiting.saturating_sub(1);
+            }
+            match sum {
+                Ok(sum) => {
+                    r.sum = Some(sum);
+                    self.stats.stored_blocks += 1;
+                    self.stats.stored_bytes += self.block_bytes as u64;
+                }
+                Err(why) => {
+                    self.forget(rec);
+                    self.stats.write_errors += 1;
+                    self.stop(why);
+                }
+            }
+        }
+    }
+
+    fn stop(&mut self, why: String) {
+        self.stopped.get_or_insert(why);
+        self.current = None;
+    }
+
+    fn rebuild_index_prune(&mut self) {
+        let recs = &self.recs;
+        self.index.retain(|_, bucket| {
+            bucket.retain(|id| recs.contains_key(id));
+            !bucket.is_empty()
+        });
+    }
+
+    fn forget(&mut self, rec: RecId) {
+        self.recs.remove(&rec);
+        self.forget_orphans();
+    }
+
+    fn forget_orphans(&mut self) {
+        let mut order: Vec<_> = self.recs.iter().map(|(&id, r)| (r.depth, id)).collect();
+        order.sort_unstable();
+        for (_, id) in order {
+            let parent = self.recs[&id].parent;
+            if parent != ROOT && !self.recs.contains_key(&parent) {
+                self.recs.remove(&id);
+            }
+        }
+        self.rebuild_index_prune();
+    }
+
+    fn forget_segment(&mut self, id: u64) {
+        if self.segments.remove(&id).is_some() {
+            self.recs.retain(|_, r| r.segment != id);
+            self.forget_orphans();
+        }
+        if self.current.as_ref().is_some_and(|c| c.id == id) {
+            self.current = None;
+        }
+    }
+
+    fn delete_segment(&mut self, id: u64) {
+        for ext in ["idx", "kv"] {
+            let _ = fs::remove_file(self.path(id, ext));
+        }
+        self.forget_segment(id);
+    }
+
+    fn find(&self, owner: u32, tokens: &[u32]) -> Vec<RecId> {
+        let (mut at, mut out) = (ROOT, Vec::new());
+        for block in tokens.chunks_exact(self.block_size) {
+            match self.child(owner, at, block) {
+                Some(id) if self.recs[&id].sum.is_some() => at = id,
+                _ => break,
+            }
+            out.push(at);
+        }
+        out
+    }
+
+    fn mark_used(&mut self, recs: &[RecId]) {
+        let now = SystemTime::now();
+        let ids: HashSet<u64> = recs.iter().map(|id| self.recs[id].segment).collect();
+        for id in ids {
+            let path = self.path(id, "idx");
+            if let Some(s) = self.segments.get_mut(&id) {
+                s.used = now;
+                if now.duration_since(s.marked).is_ok_and(|d| d > MARK_EVERY) {
+                    s.marked = now;
+                    let _ = OpenOptions::new()
+                        .append(true)
+                        .open(path)
+                        .and_then(|f| f.set_modified(now));
+                }
+            }
+        }
+    }
+
+    fn path(&self, id: u64, ext: &str) -> PathBuf {
+        self.home.join(format!("{id:016x}.{ext}"))
+    }
+
+    fn make_room(&mut self) -> bool {
+        let limit = self.cfg.max_bytes.saturating_sub(self.segment_bytes());
+        let (mut all, mut total) = (Vec::new(), 0u64);
+        let homes = fs::read_dir(&self.cfg.dir).into_iter().flatten().flatten();
+        for home in homes.map(|e| e.path()).filter(|p| p.join("identity").is_file()) {
+            for path in fs::read_dir(home)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|e| e.path())
+            {
+                let Some(id) = segment_id(&path, "kv") else {
+                    continue;
+                };
+                let idx = path.with_extension("idx");
+                let size = |p: &Path| fs::metadata(p).map_or(0, |m| m.len());
+                let bytes = size(&path) + size(&idx);
+                total += bytes;
+                let mut used = fs::metadata(&idx)
+                    .or_else(|_| fs::metadata(&path))
+                    .and_then(|m| m.modified())
+                    .unwrap_or(SystemTime::UNIX_EPOCH);
+                if let Some(s) = self.segments.get(&id) {
+                    if s.waiting > 0 {
+                        continue;
+                    }
+                    used = used.max(s.used);
+                }
+                all.push((used, idx, bytes, id));
+            }
+        }
+        all.sort();
+        for (_, idx, bytes, id) in all {
+            if total <= limit {
+                break;
+            }
+            let gone =
+                |p: &Path| fs::remove_file(p).map_or_else(|e| e.kind() == io::ErrorKind::NotFound, |()| true);
+            if gone(&idx) && gone(&idx.with_extension("kv")) {
+                total = total.saturating_sub(bytes);
+                self.stats.evicted_segments += 1;
+                self.forget_segment(id);
+            }
+        }
+        total <= limit
+    }
+
+    fn segment_bytes(&self) -> u64 {
+        self.cfg.segment_bytes.min(self.cfg.max_bytes / 4)
+    }
+
+    fn send(&mut self, job: Job) {
+        let sent = self
+            .jobs
+            .as_mut()
+            .is_some_and(|j| j.get_mut().unwrap_or_else(|e| e.into_inner()).send(job).is_ok());
+        if !sent {
+            self.stop("the writing thread is gone".into());
+        }
+    }
+
+    fn begin_segment(&mut self) -> bool {
+        let block = (self.block_bytes + 61 + 4 * self.block_size) as u64;
+        let per_segment = (self.segment_bytes().saturating_sub(1024) / block).max(1);
+        if self
+            .current
+            .as_ref()
+            .is_some_and(|c| (c.next as u64) < per_segment)
+        {
+            return true;
+        }
+        self.current = None;
+        if !self.make_room() {
+            return false;
+        }
+        let id = loop {
+            let candidate = random_id();
+            if !self.segments.contains_key(&candidate) {
+                break candidate;
+            }
+        };
+        let mut head = Vec::with_capacity(8 + 8 + 16 + 8 + 4);
+        head.extend_from_slice(MAGIC);
+        head.extend_from_slice(&id.to_le_bytes());
+        head.extend_from_slice(&self.identity_sum[0].to_le_bytes());
+        head.extend_from_slice(&self.identity_sum[1].to_le_bytes());
+        head.extend_from_slice(&(self.block_bytes as u64).to_le_bytes());
+        head.extend_from_slice(&(self.block_size as u32).to_le_bytes());
+        let base = self.home.join(format!("{id:016x}"));
+        let now = SystemTime::now();
+        self.segments.insert(
+            id,
+            Segment {
+                used: now,
+                marked: now,
+                waiting: 0,
             },
         );
-        self.stats.stored_blocks += 1;
-        self.stats.write_bytes += stored_bytes;
-        self.stats.write_ns += t0.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-        Ok(hash)
+        self.current = Some(Current {
+            id,
+            next: 0,
+            owners: HashSet::new(),
+        });
+        self.send(Job::Begin(base, frame(&head)));
+        true
     }
 
-    /// Reads and verifies a block from disk (exact tokens + SHA-256 payload digest).
-    /// Returns `Ok(None)` on miss or detected corruption (corrupt entry is removed cleanly).
-    #[allow(clippy::type_complexity)]
-    pub fn get(
-        &mut self,
-        namespace: u64,
-        parent_hash: &[u8; 32],
-        tokens: &[u32],
-    ) -> Result<Option<([u8; 32], Vec<u8>, Vec<u8>)>, CacheError> {
-        let t0 = Instant::now();
-        let hash = chain_hash(&self.manifest.model_fp, namespace, parent_hash, tokens);
-        let Some(entry) = self.index.get(&hash) else {
-            return Ok(None);
-        };
-        let path = entry.path.clone();
-        let res = read_and_verify_block(&path, namespace, parent_hash, tokens);
-        match res {
-            Ok((payload, scales)) => {
-                let bytes = (payload.len() + scales.len()) as u64;
-                self.touch(&hash);
-                self.stats.read_bytes += bytes;
-                self.stats.read_ns += t0.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-                Ok(Some((hash, payload, scales)))
-            }
-            Err(_) => {
-                // Reject corrupted/tampered file cleanly as a miss.
-                if let Some(removed) = self.index.remove(&hash) {
-                    self.lru.remove(&removed.tick);
-                    self.total_bytes = self.total_bytes.saturating_sub(removed.payload_bytes as usize);
-                }
-                let _ = fs::remove_file(&path);
-                self.stats.corrupt_blocks += 1;
-                Ok(None)
-            }
+    fn has_room(&self) -> bool {
+        self.waiting == 0 || (self.waiting + 1) * self.block_bytes <= self.cfg.queue_bytes
+    }
+
+    fn store(&mut self, owner: u32, parent: RecId, tokens: &[u32], kv: Vec<u8>) -> Option<RecId> {
+        if !self.begin_segment() {
+            return None;
         }
-    }
-
-    /// Persists an evicted entry given its `cid` chain metadata (if parent hash is known).
-    pub(crate) fn put_by_cid(
-        &mut self,
-        namespace: u64,
-        parent_cid: u64,
-        cid: u64,
-        tokens: &[u32],
-        payload: &[u8],
-        scales: &[u8],
-    ) -> Result<(), CacheError> {
-        let parent_hash = if parent_cid == ROOT_CID {
-            ZERO_HASH
-        } else if let Some(&ph) = self.hash_by_cid.get(&parent_cid) {
-            ph
+        let need_owner = !self.current.as_ref()?.owners.contains(&owner);
+        if need_owner {
+            let mut body = Vec::with_capacity(5 + self.owner_names[owner as usize].len());
+            body.push(b'o');
+            body.extend_from_slice(&owner.to_le_bytes());
+            body.extend_from_slice(&self.owner_names[owner as usize]);
+            self.send(Job::Note(frame(&body)));
+            self.current.as_mut()?.owners.insert(owner);
+        }
+        let (depth, parent_loc, parent_chain) = if parent == ROOT {
+            (0u32, (0u64, 0u32), 0u64)
         } else {
-            return Ok(());
+            let p = self.recs.get(&parent)?;
+            (p.depth + 1, (p.segment, p.ordinal), p.chain)
         };
-        let h = self.put(namespace, &parent_hash, tokens, payload, scales)?;
-        self.hash_by_cid.insert(cid, h);
-        Ok(())
-    }
-
-    /// Clears all entries from disk and memory.
-    pub fn clear(&mut self) {
-        for (_, entry) in self.index.drain() {
-            let _ = fs::remove_file(&entry.path);
-        }
-        self.lru.clear();
-        self.hash_by_cid.clear();
-        self.total_bytes = 0;
-    }
-
-    /// Returns the path of the `.kvb` file for `(namespace, parent_hash, tokens)` if present.
-    pub fn block_path(&self, namespace: u64, parent_hash: &[u8; 32], tokens: &[u32]) -> Option<&Path> {
-        let hash = chain_hash(&self.manifest.model_fp, namespace, parent_hash, tokens);
-        self.index.get(&hash).map(|e| e.path.as_path())
-    }
-
-    /// Returns this disk tier's model fingerprint.
-    pub fn model_fingerprint(&self) -> &[u8; 32] {
-        &self.manifest.model_fp
-    }
-}
-
-fn read_header_only(path: &Path, manifest: &Manifest) -> Result<([u8; 32], u64), String> {
-    let mut f = File::open(path).map_err(|e| e.to_string())?;
-    let mut magic = [0u8; 8];
-    f.read_exact(&mut magic).map_err(|e| e.to_string())?;
-    if &magic != BLOCK_MAGIC {
-        return Err("bad block magic".into());
-    }
-    let mut ns_b = [0u8; 8];
-    let mut parent_hash = [0u8; 32];
-    let mut tc_b = [0u8; 4];
-    f.read_exact(&mut ns_b).map_err(|e| e.to_string())?;
-    f.read_exact(&mut parent_hash).map_err(|e| e.to_string())?;
-    f.read_exact(&mut tc_b).map_err(|e| e.to_string())?;
-    let namespace = u64::from_le_bytes(ns_b);
-    let token_count = u32::from_le_bytes(tc_b);
-    if token_count != manifest.block_size {
-        return Err("block size mismatch".into());
-    }
-    let mut tok_bytes = vec![0u8; token_count as usize * 4];
-    f.read_exact(&mut tok_bytes).map_err(|e| e.to_string())?;
-    let tokens: Vec<u32> = tok_bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|&c| u32::from_le_bytes(c))
-        .collect();
-    let mut plen_b = [0u8; 8];
-    let mut slen_b = [0u8; 8];
-    f.read_exact(&mut plen_b).map_err(|e| e.to_string())?;
-    f.read_exact(&mut slen_b).map_err(|e| e.to_string())?;
-    let payload_len = u64::from_le_bytes(plen_b);
-    let scales_len = u64::from_le_bytes(slen_b);
-    let expected_size = 8 + 8 + 32 + 4 + (token_count as u64 * 4) + 8 + 8 + 32 + payload_len + scales_len;
-    let actual_size = f.metadata().map_err(|e| e.to_string())?.len();
-    if actual_size != expected_size {
-        return Err("truncated block file".into());
-    }
-    let hash = chain_hash(&manifest.model_fp, namespace, &parent_hash, &tokens);
-    Ok((hash, payload_len + scales_len))
-}
-
-fn read_and_verify_block(
-    path: &Path,
-    want_ns: u64,
-    want_parent: &[u8; 32],
-    want_tokens: &[u32],
-) -> Result<(Vec<u8>, Vec<u8>), String> {
-    let mut f = File::open(path).map_err(|e| e.to_string())?;
-    let mut magic = [0u8; 8];
-    f.read_exact(&mut magic).map_err(|e| e.to_string())?;
-    if &magic != BLOCK_MAGIC {
-        return Err("bad block magic".into());
-    }
-    let mut ns_b = [0u8; 8];
-    let mut parent_hash = [0u8; 32];
-    let mut tc_b = [0u8; 4];
-    f.read_exact(&mut ns_b).map_err(|e| e.to_string())?;
-    f.read_exact(&mut parent_hash).map_err(|e| e.to_string())?;
-    f.read_exact(&mut tc_b).map_err(|e| e.to_string())?;
-    if u64::from_le_bytes(ns_b) != want_ns || &parent_hash != want_parent {
-        return Err("key mismatch".into());
-    }
-    let token_count = u32::from_le_bytes(tc_b) as usize;
-    if token_count != want_tokens.len() {
-        return Err("token count mismatch".into());
-    }
-    let mut tok_bytes = vec![0u8; token_count * 4];
-    f.read_exact(&mut tok_bytes).map_err(|e| e.to_string())?;
-    for (&chunk, &want) in tok_bytes.as_chunks::<4>().0.iter().zip(want_tokens) {
-        if u32::from_le_bytes(chunk) != want {
-            return Err("token mismatch".into());
-        }
-    }
-    let mut plen_b = [0u8; 8];
-    let mut slen_b = [0u8; 8];
-    let mut want_sha = [0u8; 32];
-    f.read_exact(&mut plen_b).map_err(|e| e.to_string())?;
-    f.read_exact(&mut slen_b).map_err(|e| e.to_string())?;
-    f.read_exact(&mut want_sha).map_err(|e| e.to_string())?;
-    let plen = u64::from_le_bytes(plen_b) as usize;
-    let slen = u64::from_le_bytes(slen_b) as usize;
-    let mut payload = vec![0u8; plen];
-    let mut scales = vec![0u8; slen];
-    f.read_exact(&mut payload).map_err(|e| e.to_string())?;
-    f.read_exact(&mut scales).map_err(|e| e.to_string())?;
-    let mut csum = Sha256::new();
-    csum.update(&payload);
-    csum.update(&scales);
-    if csum.finalize() != want_sha {
-        return Err("SHA-256 checksum mismatch".into());
-    }
-    Ok((payload, scales))
-}
-
-impl PagedKvCache<CpuKvStorage> {
-    /// Attaches a persistent SHA-256 checksummed disk tier at `dir` with `capacity_blocks`.
-    ///
-    /// Reopening an existing directory validates the model/format/order manifest and reloads
-    /// previously persisted blocks into the index for instant bit-exact reuse after restarts.
-    pub fn enable_disk_tier(
-        &mut self,
-        dir: impl AsRef<Path>,
-        capacity_blocks: usize,
-    ) -> Result<(), CacheError> {
-        self.check_poison()?;
-        let layout = *self.storage.layout();
-        let format = self.storage.format();
-        let head_dim = self.storage.head_dim();
-        let order = self.storage.order();
-        let model_fp = model_fingerprint(
-            self.identity().map(|r| r.model()),
-            &layout,
-            format,
-            head_dim,
-            order,
+        let chain = chain_of(parent_chain, &self.owner_names[owner as usize], tokens);
+        let (segment, ordinal) = {
+            let cur = self.current.as_mut()?;
+            let ord = cur.next;
+            cur.next += 1;
+            (cur.id, ord)
+        };
+        let mut head = Vec::with_capacity(1 + 4 + 4 + 4 + 8 + 4 + 8 + 16 + tokens.len() * 4);
+        head.push(b'b');
+        head.extend_from_slice(&ordinal.to_le_bytes());
+        head.extend_from_slice(&owner.to_le_bytes());
+        head.extend_from_slice(&depth.to_le_bytes());
+        head.extend_from_slice(&parent_loc.0.to_le_bytes());
+        head.extend_from_slice(&parent_loc.1.to_le_bytes());
+        head.extend_from_slice(&chain.to_le_bytes());
+        let tail = tokens.iter().flat_map(|t| t.to_le_bytes()).collect();
+        let rec = self.next_rec;
+        self.next_rec += 1;
+        self.waiting += 1;
+        self.segments.get_mut(&segment)?.waiting += 1;
+        self.send(Job::Block {
+            rec,
+            seed: seed_of(segment, ordinal),
+            kv,
+            head,
+            tail,
+        });
+        let boxed: Box<[u32]> = tokens.into();
+        self.insert_index(owner, parent, &boxed, rec);
+        self.recs.insert(
+            rec,
+            Rec {
+                segment,
+                ordinal,
+                owner,
+                depth,
+                parent,
+                tokens: boxed,
+                chain,
+                sum: None,
+                cid: None,
+            },
         );
-        let manifest = Manifest {
-            model_fp,
-            layers: layout.layers as u32,
-            width: layout.width as u32,
-            block_size: layout.block_size as u32,
-            head_dim: head_dim as u32,
-            format_tag: format.tag(),
-            order_tag: order.tag(),
+        Some(rec)
+    }
+
+    pub(crate) fn released(&mut self, seq: SeqId) {
+        self.cursors.remove(&seq.raw());
+    }
+
+    /// Deletes all segments of this identity.
+    pub(crate) fn clear(&mut self) {
+        self.collect(0);
+        self.current = None;
+        for id in self.segments.keys().copied().collect::<Vec<_>>() {
+            self.delete_segment(id);
+        }
+        self.recs.clear();
+        self.index.clear();
+        self.cursors.clear();
+    }
+
+    /// Verifies internal disk-tier invariants (for tests).
+    pub fn check_invariants(&self) -> Result<(), String> {
+        let indexed: usize = self.index.values().map(Vec::len).sum();
+        if indexed != self.recs.len() {
+            return Err(format!("{indexed} keys for {} records", self.recs.len()));
+        }
+        for (&id, r) in &self.recs {
+            let depth = match self.recs.get(&r.parent) {
+                Some(p) => p.depth + 1,
+                None if r.parent == ROOT => 0,
+                None => return Err(format!("record {id} has lost its parent")),
+            };
+            if r.depth != depth || !self.segments.contains_key(&r.segment) {
+                return Err(format!("record {id} is inconsistent"));
+            }
+            if self.child(r.owner, r.parent, &r.tokens) != Some(id) {
+                return Err(format!("record {id} not found via zero-alloc index"));
+            }
+        }
+        let open = self.recs.values().filter(|r| r.sum.is_none()).count();
+        if open > self.waiting {
+            return Err(format!("{open} blocks wait, {} known to", self.waiting));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for DiskTier {
+    fn drop(&mut self) {
+        self.jobs = None;
+        if let Some(w) = self.writer.take() {
+            let _ = w.join();
+        }
+    }
+}
+
+fn segment_id(path: &Path, ext: &str) -> Option<u64> {
+    let stem = path.file_stem()?.to_str()?;
+    let ours = path.extension()?.to_str()? == ext && stem.len() == 16;
+    ours.then(|| u64::from_str_radix(stem, 16).ok()).flatten()
+}
+
+impl<S: KvStorage> PagedKvCache<S> {
+    /// Attaches the async segmented disk tier. Requires [`Self::set_identity`] and prefix caching.
+    pub fn enable_disk_tier(&mut self, cfg: DiskConfig) -> Result<(), CacheError> {
+        self.check_poison()?;
+        let bad = |why: &str| Err(CacheError::Disk(why.into()));
+        let Some(r) = self.identity() else {
+            return bad("a disk tier needs the identity of the model (call set_identity first)");
         };
-        let tier = DiskTier::open(dir.as_ref().to_path_buf(), manifest, capacity_blocks)?;
-        self.manager.set_record_evictions(true);
-        self.disk = Some(tier);
+        if cfg.arithmetic.is_empty() {
+            return bad("DiskConfig::arithmetic must name what else determines the bits of K/V");
+        }
+        let c = self.manager.config();
+        if !c.enable_prefix_caching {
+            return bad("a disk tier needs prefix caching");
+        }
+        let l = *self.storage.layout();
+        let shape = [l.layers, l.width, l.block_size, self.storage.block_bytes()];
+        let id = identity_bytes(r.model(), &cfg.arithmetic, self.storage.bytes_format(), shape);
+        self.disk = None;
+        self.disk = Some(DiskTier::open(cfg, id, shape[3], l.block_size)?);
         Ok(())
     }
 
-    /// Returns a reference to the persistent disk tier, if enabled.
+    /// Returns the attached disk tier, if any.
     pub fn disk_tier(&self) -> Option<&DiskTier> {
         self.disk.as_ref()
     }
 
-    /// Returns a mutable reference to the persistent disk tier, if enabled.
-    pub fn disk_tier_mut(&mut self) -> Option<&mut DiskTier> {
-        self.disk.as_mut()
+    fn disk_owner(&self, namespace: u64) -> Vec<u8> {
+        let registry = self.identity().filter(|_| namespace >= REGISTRY_NAMESPACE_BASE);
+        owner_bytes(namespace, registry.and_then(|r| r.request(namespace)))
     }
 
-    /// Flushes all currently cached blocks in primary (for live `seqs`) and host tier to disk.
-    /// Returns the number of blocks inspected/flushed.
-    pub fn flush_cached_to_disk(&mut self) -> Result<usize, CacheError> {
-        self.check_poison()?;
-        if self.disk.is_none() {
-            return Ok(0);
-        }
-        let mut flushed = 0usize;
-        // Flush any resident cached host-tier entries first.
-        if let Some(host) = self.host.as_ref() {
-            let entries = host.exportable_entries();
-            for (slot_idx, ns, parent_cid, cid, tokens) in entries {
-                let (payload, scales) = host
-                    .store_ref()
-                    .export_block_raw(crate::pool::BlockId::physical(slot_idx as u32))?;
-                if let Some(d) = self.disk.as_mut() {
-                    d.put_by_cid(ns, parent_cid, cid, &tokens, &payload, &scales)?;
-                    flushed += 1;
-                }
-            }
-        }
-        Ok(flushed)
+    /// Hands up to `at_most` full computed blocks of `seq` not yet on disk to the async writer
+    /// thread (non-blocking up to `queue_bytes`). Ideal to call between decode steps.
+    pub fn persist(&mut self, seq: SeqId, at_most: usize) -> Result<HandedOver, CacheError> {
+        self.hand_over(seq, at_most, false)
     }
 
-    /// Persists a single published sequence's full computed blocks directly to disk (ideal before
-    /// shutdown or checkpointing).
-    pub fn persist_sequence_to_disk(&mut self, seq: SeqId) -> Result<usize, CacheError> {
+    /// Hands over every full computed block of `seq` not yet on disk, waiting on the queue when full.
+    pub fn persist_all(&mut self, seq: SeqId) -> Result<HandedOver, CacheError> {
+        self.hand_over(seq, usize::MAX, true)
+    }
+
+    fn hand_over(&mut self, seq: SeqId, at_most: usize, wait: bool) -> Result<HandedOver, CacheError> {
         self.check_poison()?;
         if self.disk.is_none() {
-            return Ok(0);
+            return Ok(HandedOver::default());
         }
         let bs = self.manager.config().block_size as usize;
+        let full = self.manager.computed(seq)? / bs;
         let ns = self.manager.namespace(seq)?;
-        let blocks: Vec<_> = self.manager.block_table(seq)?.to_vec();
-        let computed = self.manager.computed(seq)?;
-        let tokens: Vec<u32> = self.manager.tokens(seq)?.to_vec();
-        let full = computed / bs;
-        let mut parent_hash = ZERO_HASH;
-        let mut count = 0usize;
-        for (b, &bid) in blocks.iter().enumerate().take(full) {
-            let chunk = &tokens[b * bs..(b + 1) * bs];
-            let (payload, scales) = self.storage.export_block_raw(bid)?;
-            let d = self.disk.as_mut().expect("checked");
-            let h = d.put(ns, &parent_hash, chunk, &payload, &scales)?;
-            if let Some(cid) = self.manager.pool().cached_cid(bid.index()) {
-                d.hash_by_cid.insert(cid, h);
-            }
-            parent_hash = h;
-            count += 1;
-        }
-        Ok(count)
-    }
-}
-
-impl<S: KvStorage> PagedKvCache<S> {
-    /// After primary and host lookup, restores consecutive full prompt blocks from the disk tier.
-    pub(crate) fn restore_from_disk(&mut self, adm: &Admission, namespace: u64) -> Result<usize, CacheError> {
-        if self.disk.is_none() || !self.manager.config().enable_prefix_caching {
-            return Ok(0);
-        }
-        let seq = adm.seq;
-        let bs = self.manager.config().block_size as usize;
-        let len = self.manager.len(seq)?;
-        let (_, published) = self.manager.prefix_chain(seq)?;
-        if published * bs != adm.cached_tokens {
-            return Ok(0);
-        }
-        // Compute parent_hash up to `published` from the sequence's own tokens.
-        let tokens = self.manager.tokens(seq)?.to_vec();
-        let model_fp = self.disk.as_ref().expect("checked").manifest.model_fp;
-        let mut parent_hash = ZERO_HASH;
-        for b in 0..published {
-            parent_hash = chain_hash(&model_fp, namespace, &parent_hash, &tokens[b * bs..(b + 1) * bs]);
-        }
-
-        let mut restored = 0usize;
-        let mut b = published;
-        while (b + 1) * bs <= len {
-            let chunk = &tokens[b * bs..(b + 1) * bs];
-            let found = self
-                .disk
-                .as_mut()
-                .expect("checked")
-                .get(namespace, &parent_hash, chunk)?;
-            let Some((h, payload, scales)) = found else {
-                break;
-            };
-            let (block, _) = self.manager.writable_slot(seq, b * bs)?;
-            if let Err(e) = self
-                .storage_mut()
-                .import_block_raw_for_disk(block, &payload, &scales)
-            {
-                if e.is_fatal() {
-                    self.storage_result::<()>(Err(e))?;
-                }
-                break;
-            }
-            parent_hash = h;
-            restored += 1;
-            b += 1;
-        }
-        if restored == 0 {
-            return Ok(0);
-        }
-        self.manager.publish_restored_fresh(seq, restored)?;
-        let cids = self.manager.published_cids(seq)?.to_vec();
+        let owner_bytes = self.disk_owner(ns);
         let d = self.disk.as_mut().expect("checked");
-        d.record_sequence_hashes(namespace, &tokens, &cids, bs);
-        d.stats.restored_blocks += restored as u64;
-        d.stats.restored_tokens += (restored * bs) as u64;
-        Ok(restored * bs)
+        d.collect(usize::MAX);
+        if d.stopped.is_some() {
+            return Ok(HandedOver::default());
+        }
+        let owner = d.owner(owner_bytes);
+        let root = Cursor { blocks: 0, rec: ROOT };
+        let start = d.cursors.get(&seq.raw()).copied();
+        let mut c = start
+            .filter(|c| c.rec == ROOT || d.recs.contains_key(&c.rec))
+            .unwrap_or(root);
+        let tokens = self.manager.tokens(seq)?;
+        let table = self.manager.block_table(seq)?;
+        let mut copied = 0usize;
+        while c.blocks < full && d.stopped.is_none() {
+            let toks = &tokens[c.blocks * bs..(c.blocks + 1) * bs];
+            let rec = match d.child(owner, c.rec, toks) {
+                Some(rec) => {
+                    d.stats.known_blocks += 1;
+                    rec
+                }
+                None => {
+                    if wait && !d.has_room() {
+                        d.collect(d.waiting.saturating_sub(1));
+                    }
+                    if copied == at_most || !d.has_room() {
+                        break;
+                    }
+                    copied += 1;
+                    let mut kv = d.spare.pop().unwrap_or_default();
+                    self.storage.block_to_bytes(table[c.blocks], &mut kv)?;
+                    match d.store(owner, c.rec, toks, kv) {
+                        Some(rec) => rec,
+                        None => break,
+                    }
+                }
+            };
+            c = Cursor {
+                blocks: c.blocks + 1,
+                rec,
+            };
+        }
+        d.cursors.insert(seq.raw(), c);
+        let left = if d.stopped.is_some() { 0 } else { full - c.blocks };
+        Ok(HandedOver { copied, left })
+    }
+
+    /// Waits until all blocks handed over to the async writer have been written to segment files.
+    pub fn flush_disk(&mut self) {
+        if let Some(d) = &mut self.disk {
+            d.collect(0);
+        }
+    }
+
+    /// After admission: restores consecutive full prompt blocks missing from primary & host
+    /// tiers in parallel across `DiskConfig::threads`. Returns tokens restored.
+    pub(crate) fn restore_from_disk(&mut self, seq: SeqId, namespace: u64) -> Result<usize, CacheError> {
+        let bs = self.manager.config().block_size as usize;
+        let (_, have) = self.manager.prefix_chain(seq)?;
+        if self.disk.is_none() || self.manager.computed(seq)? != have * bs {
+            return Ok(0);
+        }
+        let t0 = Instant::now();
+        let name = self.disk_owner(namespace);
+        let d = self.disk.as_mut().expect("checked");
+        d.collect(usize::MAX);
+        let owner = d.owner(name);
+        let recs = d.find(owner, self.manager.tokens(seq)?);
+        d.mark_used(&recs);
+        if recs.len() <= have {
+            return Ok(0);
+        }
+        let recs = &recs[have..];
+        let mut plan = Plan {
+            files: HashMap::new(),
+            blocks: Vec::with_capacity(recs.len()),
+            block_bytes: d.block_bytes,
+        };
+        for id in recs {
+            let r = &d.recs[id];
+            if let std::collections::hash_map::Entry::Vacant(e) = plan.files.entry(r.segment) {
+                if let Ok(f) = File::open(d.home.join(format!("{:016x}.kv", r.segment))) {
+                    e.insert(f);
+                }
+            }
+            plan.blocks.push((r.segment, r.ordinal, r.sum.expect("found")));
+        }
+        let table = self.manager.block_table(seq)?;
+        let to = table[have..have + recs.len()].to_vec();
+        let threads = d.cfg.threads;
+        let read = self.storage_mut().blocks_from_bytes(&to, &plan, threads);
+        let good = self.storage_result(read)?;
+        let d = self.disk.as_mut().expect("checked");
+        if let Some(&bad) = recs.get(good) {
+            d.stats.bad_blocks += 1;
+            let segment = d.recs[&bad].segment;
+            if plan.files.contains_key(&segment) {
+                d.delete_segment(segment);
+            } else {
+                d.forget_segment(segment);
+            }
+        }
+        let cids: Vec<u64> = recs[..good]
+            .iter()
+            .map(|id| {
+                let known = d.recs.get(id).and_then(|r| r.cid);
+                known.unwrap_or_else(|| self.manager.issue_cid())
+            })
+            .collect();
+        for (id, cid) in recs.iter().zip(&cids) {
+            if let Some(r) = d.recs.get_mut(id) {
+                r.cid = Some(*cid);
+            }
+        }
+        d.stats.restored_blocks += good as u64;
+        d.stats.restored_bytes += (good * d.block_bytes) as u64;
+        self.manager.publish_restored(seq, &cids)?;
+        d.stats.restore_ns += t0.elapsed().as_nanos() as u64;
+        Ok(good * bs)
     }
 }

@@ -41,6 +41,9 @@ use crate::hash::{block_hash, PassThroughBuild};
 
 const NIL: u32 = u32::MAX;
 
+/// Maximum sibling blocks compared by [`BlockPool::longest_start`] for sub-block prefix reuse.
+const MAX_SIBLINGS: usize = 64;
+
 const FLAG_CACHED: u8 = 1 << 0;
 const FLAG_IN_FREE: u8 = 1 << 1;
 const FLAG_IN_CLEAN: u8 = 1 << 2;
@@ -105,6 +108,9 @@ struct ColdMeta {
     next: u32,
     /// Next block in the same prefix-index bucket.
     bucket_next: u32,
+    /// Doubly linked list of siblings sharing `(namespace, parent_cid, first_token)`, newest first.
+    sibling_prev: u32,
+    sibling_next: u32,
     /// Resident parent block index (`NIL` if root or parent not linked).
     parent_block: u32,
     /// Generation of `parent_block` at link time (detects eviction + reuse).
@@ -167,6 +173,9 @@ pub struct BlockPool {
     free_len: u32,
     cached_free: u32,
     index: HashMap<u64, u32, PassThroughBuild>,
+    /// Hash of `(namespace, parent_cid, first_token)` to the newest registered sibling block.
+    /// Indexing by the first token makes misses O(1) and keeps `MAX_SIBLINGS` focused on real matches.
+    children: HashMap<u64, u32, PassThroughBuild>,
     /// Canonical `cid -> block_index` map for O(1) parent-child linking and orphan reclamation.
     cid_to_block: HashMap<u64, u32, PassThroughBuild>,
     registered: u32,
@@ -200,6 +209,8 @@ impl BlockPool {
                 prev: NIL,
                 next: NIL,
                 bucket_next: NIL,
+                sibling_prev: NIL,
+                sibling_next: NIL,
                 parent_block: NIL,
                 parent_gen: 0,
                 child_count: 0,
@@ -223,6 +234,7 @@ impl BlockPool {
             free_len: num_blocks,
             cached_free: 0,
             index: HashMap::default(),
+            children: HashMap::default(),
             cid_to_block: HashMap::default(),
             registered: 0,
             next_cid: ROOT_CID + 1,
@@ -967,6 +979,64 @@ impl BlockPool {
         self.cold[index as usize].cached.map(|_| self.block_tokens(index))
     }
 
+    /// Issues a fresh content id that has never been used by this pool.
+    #[inline]
+    pub(crate) fn issue_cid(&mut self) -> u64 {
+        let cid = self.next_cid;
+        self.next_cid += 1;
+        cid
+    }
+
+    /// Finds the registered block after prefix `parent_cid` that shares the longest leading
+    /// token prefix (`>= 1`) with `tokens`. Checks at most [`MAX_SIBLINGS`] newest siblings
+    /// sharing `(namespace, parent_cid, tokens[0])`. Touches a free cached winner in the
+    /// active eviction policy queue.
+    pub(crate) fn longest_start(
+        &mut self,
+        namespace: u64,
+        parent_cid: u64,
+        tokens: &[u32],
+    ) -> Option<(BlockId, usize)> {
+        if self.registered == 0 || tokens.is_empty() {
+            return None;
+        }
+        let family = block_hash(namespace, parent_cid, &tokens[..1]);
+        let mut cur = *self.children.get(&family)?;
+        let (mut best, mut seen) = (None, 0usize);
+        while cur != NIL && seen < MAX_SIBLINGS {
+            let c = &self.cold[cur as usize];
+            let tag = c.cached.expect("sibling in children must be registered");
+            if tag.namespace == namespace && tag.parent_cid == parent_cid {
+                let n = self
+                    .block_tokens(cur)
+                    .iter()
+                    .zip(tokens)
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                if n > 0 {
+                    seen += 1;
+                    if n > best.map_or(0, |(_, bn)| bn) {
+                        best = Some((cur, n));
+                        if n == tokens.len() {
+                            break;
+                        }
+                    }
+                }
+            }
+            cur = c.sibling_next;
+        }
+        let (i, n) = best?;
+        let iu = i as usize;
+        if self.policy == EvictionPolicy::ScanResistant {
+            self.cold[iu].access_count = self.cold[iu].access_count.saturating_add(1);
+        }
+        if self.flags[iu] & FLAG_IN_FREE != 0 {
+            self.unlink_cached(i);
+            self.push_cached_back(i);
+        }
+        Some((self.id_of(i), n))
+    }
+
     /// Finds a registered block whose content is exactly `(namespace, parent_cid, tokens)`.
     /// Returns `(index, cid)`.
     #[inline]
@@ -1084,6 +1154,14 @@ impl BlockPool {
         c.parent_gen = parent_gen;
         c.child_count = 0;
         c.access_count = c.access_count.saturating_add(1);
+        // Link into `(namespace, parent_cid, first_token)` sibling list for O(1) sub-block reuse.
+        let family = block_hash(namespace, parent_cid, &tokens[..1]);
+        let older = self.children.insert(family, index).unwrap_or(NIL);
+        self.cold[iu].sibling_prev = NIL;
+        self.cold[iu].sibling_next = older;
+        if older != NIL {
+            self.cold[older as usize].sibling_prev = index;
+        }
         self.flags[iu] |= FLAG_CACHED;
         self.cid_to_block.entry(cid).or_insert(index);
         if parent_block != NIL {
@@ -1133,6 +1211,23 @@ impl BlockPool {
                     break;
                 }
                 cur = n;
+            }
+        }
+        // Unlink from `(namespace, parent_cid, first_token)` sibling list.
+        let first_tok = self.block_tokens(index)[0];
+        let before = std::mem::replace(&mut self.cold[iu].sibling_prev, NIL);
+        let after = std::mem::replace(&mut self.cold[iu].sibling_next, NIL);
+        if after != NIL {
+            self.cold[after as usize].sibling_prev = before;
+        }
+        if before != NIL {
+            self.cold[before as usize].sibling_next = after;
+        } else {
+            let family = block_hash(tag.namespace, tag.parent_cid, &[first_tok]);
+            if after == NIL {
+                self.children.remove(&family);
+            } else {
+                self.children.insert(family, after);
             }
         }
         self.registered -= 1;
@@ -1348,6 +1443,32 @@ impl BlockPool {
         }
         if indexed != registered {
             return Err(format!("index holds {indexed} entries, {registered} registered"));
+        }
+        let mut sib_count = 0u32;
+        for (&fam, &head) in &self.children {
+            let mut prev = NIL;
+            let mut cur = head;
+            while cur != NIL {
+                let c = &self.cold[cur as usize];
+                let tag = c
+                    .cached
+                    .ok_or(format!("children entry points at uncached block {cur}"))?;
+                let want = block_hash(tag.namespace, tag.parent_cid, &self.block_tokens(cur)[..1]);
+                if want != fam {
+                    return Err(format!("block {cur} in wrong children bucket"));
+                }
+                if c.sibling_prev != prev {
+                    return Err(format!("block {cur} has broken sibling_prev link"));
+                }
+                sib_count += 1;
+                prev = cur;
+                cur = c.sibling_next;
+            }
+        }
+        if sib_count != registered {
+            return Err(format!(
+                "children holds {sib_count} entries, {registered} registered"
+            ));
         }
         for (&cid, &idx) in &self.cid_to_block {
             if self.cold[idx as usize].cached.is_none_or(|t| t.cid != cid) {

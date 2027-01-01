@@ -71,7 +71,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let sw = cache.swap_out(a.seq)?;
     let restored = cache.swap_in(sw)?;
 
-    // 5. Fast attention with StreamingLLM sinks + Gemma softcap.
+    // 5. Fast attention with StreamingLLM sinks + Gemma softcap + H2O/SnapKV block scoring.
     let p = AttentionParams {
         window: Some(8),
         ..AttentionParams::for_geometry(&geom)
@@ -85,7 +85,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut out = vec![0.0f32; q.len()];
     let mut scratch = AttendScratch::new();
     cache.attend_fast(restored, 0, 17, &q, &mut out, &opts, &mut scratch)?;
-    println!("attend_fast out[0]={:.4} (sink+window+softcap)", out[0]);
+    let scores = cache.score_blocks(restored, 0, 17, &q, &opts)?;
+    println!(
+        "attend_fast out[0]={:.4} (sink+window+softcap), H2O block scores={:?}",
+        out[0], scores
+    );
+
+    // 5b. Sub-block prefix reuse: prompt diverging mid-block still reuses leading tokens.
+    let mut divergent = prompt.clone();
+    divergent[14] = 999;
+    let sub = cache.create_sequence(0, &divergent)?;
+    println!(
+        "Sub-block reuse: {}/{} cached tokens (partial_hit_tokens={})",
+        sub.cached_tokens,
+        divergent.len(),
+        cache.manager().counters().partial_hit_tokens
+    );
 
     // 6. FlashInfer CSR + vLLM dense batch plan.
     let plan = PagedBatchPlan::build(cache.manager(), &[(restored, 1)])?;
@@ -94,8 +109,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         plan.kv_indptr, plan.kv_last_page_len
     );
 
-    // 7. Fine-grained ConcurrentPagedKvCache.
-    let conc = ConcurrentPagedKvCache::with_options(&geom, cfg, StorageFormat::Int4, BlockOrder::Hnd)?;
+    // 7. Fine-grained ConcurrentPagedKvCache with QuaRot/TurboQuant TurboInt4 (7.53x compression).
+    let conc = ConcurrentPagedKvCache::with_options(&geom, cfg, StorageFormat::TurboInt4, BlockOrder::Hnd)?;
     let c0 = conc.create_sequence(0, &[1, 2, 3, 4])?;
     conc.mark_computed(c0.seq, 4)?;
     conc.check_invariants()?;

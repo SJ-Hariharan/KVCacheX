@@ -251,6 +251,9 @@ fn live_swap_out_and_swap_in_bit_exact_all_formats() {
 
 #[test]
 fn disk_tier_cold_restart_manifest_and_tamper_detection() {
+    use kvcachex::identity::{ModelIdentity, PositionEncoding, RequestIdentity};
+    use kvcachex::DiskConfig;
+
     let dir = TempDir::new("disk");
     let g = tiny();
     let w = g.kv_elems_per_token_per_layer() as usize;
@@ -259,43 +262,97 @@ fn disk_tier_cold_restart_manifest_and_tamper_detection() {
         num_blocks: 8,
         enable_prefix_caching: true,
     };
+    let make_id = |fmt: &str| ModelIdentity {
+        model: "tiny-test".into(),
+        weights_revision: "sha256:test".into(),
+        num_layers: g.num_layers,
+        num_query_heads: g.num_query_heads,
+        num_kv_heads: g.num_kv_heads,
+        head_dim: g.head_dim,
+        kv_format: fmt.into(),
+        position: PositionEncoding::rope(10_000.0, g.head_dim),
+        attention_window: None,
+        tokenizer: "tok-v1".into(),
+    };
+    let tenant_a = RequestIdentity {
+        tenant: "alice".into(),
+        adapter: None,
+        salt: Vec::new(),
+    };
+    let tenant_b = RequestIdentity {
+        tenant: "bob".into(),
+        adapter: None,
+        salt: Vec::new(),
+    };
     let prompt: Vec<u32> = (10..26).collect();
     let k = pseudo(3, prompt.len() * w);
     let v = pseudo(4, prompt.len() * w);
     let (mut exp_k, mut exp_v) = (vec![0.0; prompt.len() * w], vec![0.0; prompt.len() * w]);
 
+    let home_dir;
     {
         let mut c =
-            PagedKvCache::new_cpu_with_options(&g, cfg, StorageFormat::Int4, BlockOrder::Hnd).unwrap();
-        c.enable_host_tier(2).unwrap();
-        c.enable_disk_tier(&dir.0, 16).unwrap();
-        let a = c.create_sequence(0, &prompt).unwrap();
+            PagedKvCache::new_cpu_with_options(&g, cfg, StorageFormat::TurboInt4, BlockOrder::Hnd).unwrap();
+        c.set_identity(make_id("turbo-int4")).unwrap();
+        c.enable_disk_tier(DiskConfig::new(&dir.0, "cpu-v2-test"))
+            .unwrap();
+        let a = c.create_sequence_as(&tenant_a, &prompt).unwrap();
         for l in 0..g.num_layers {
             c.write_range(a.seq, 0, l, &k, &v).unwrap();
         }
         c.mark_computed(a.seq, prompt.len()).unwrap();
         c.read_range_into(a.seq, 0, 0, &mut exp_k, &mut exp_v).unwrap();
-        c.persist_sequence_to_disk(a.seq).unwrap();
-        assert_eq!(c.disk_tier().unwrap().stats().entries, 4);
+        let handed = c.persist_all(a.seq).unwrap();
+        assert_eq!(handed.copied, 4);
+        assert_eq!(handed.left, 0);
+        c.flush_disk();
+        assert_eq!(c.disk_tier().unwrap().stats().blocks, 4);
+        home_dir = c.disk_tier().unwrap().home().to_path_buf();
     }
 
-    // Wrong format manifest must be rejected!
+    // Different arithmetic string must NOT share segments!
     {
         let mut bad =
-            PagedKvCache::new_cpu_with_options(&g, cfg, StorageFormat::F16, BlockOrder::Hnd).unwrap();
-        assert!(bad.enable_disk_tier(&dir.0, 16).is_err());
+            PagedKvCache::new_cpu_with_options(&g, cfg, StorageFormat::TurboInt4, BlockOrder::Hnd).unwrap();
+        bad.set_identity(make_id("turbo-int4")).unwrap();
+        bad.enable_disk_tier(DiskConfig::new(&dir.0, "other-kernel"))
+            .unwrap();
+        assert_eq!(bad.disk_tier().unwrap().stats().loaded_blocks, 0);
+        assert_eq!(
+            bad.create_sequence_as(&tenant_a, &prompt).unwrap().cached_tokens,
+            0
+        );
     }
 
-    // Fresh cache instance cold-reloads from disk and restores bit-exact KV!
+    // Different block order (Nhd vs Hnd) must NOT share segments!
+    {
+        let mut nhd =
+            PagedKvCache::new_cpu_with_options(&g, cfg, StorageFormat::TurboInt4, BlockOrder::Nhd).unwrap();
+        nhd.set_identity(make_id("turbo-int4")).unwrap();
+        nhd.enable_disk_tier(DiskConfig::new(&dir.0, "cpu-v2-test"))
+            .unwrap();
+        assert_eq!(nhd.disk_tier().unwrap().stats().loaded_blocks, 0);
+    }
+
+    // Fresh cache after restart: register tenant B FIRST so tenant B gets tenant A's old
+    // process-local namespace number -> MUST NOT leak tenant A's KV!
     {
         let mut c2 =
-            PagedKvCache::new_cpu_with_options(&g, cfg, StorageFormat::Int4, BlockOrder::Hnd).unwrap();
-        c2.enable_disk_tier(&dir.0, 16).unwrap();
-        assert_eq!(c2.disk_tier().unwrap().stats().cold_reloaded_blocks, 4);
-        let b = c2.create_sequence(0, &prompt).unwrap();
-        assert_eq!(b.cached_tokens, prompt.len());
+            PagedKvCache::new_cpu_with_options(&g, cfg, StorageFormat::TurboInt4, BlockOrder::Hnd).unwrap();
+        c2.set_identity(make_id("turbo-int4")).unwrap();
+        c2.enable_disk_tier(DiskConfig::new(&dir.0, "cpu-v2-test"))
+            .unwrap();
+        assert_eq!(c2.disk_tier().unwrap().stats().loaded_blocks, 4);
+        // Tenant B gets namespace REGISTRY_NAMESPACE_BASE (what Alice had before restart): 0 hits!
+        let bob = c2.create_sequence_as(&tenant_b, &prompt).unwrap();
+        assert_eq!(bob.cached_tokens, 0);
+        c2.release(bob.seq).unwrap();
+        // Tenant A gets a different namespace number now, yet STILL restores 100% bit-exact KV!
+        let alice = c2.create_sequence_as(&tenant_a, &prompt).unwrap();
+        assert_eq!(alice.cached_tokens, prompt.len());
         let (mut got_k, mut got_v) = (vec![0.0; prompt.len() * w], vec![0.0; prompt.len() * w]);
-        c2.read_range_into(b.seq, 0, 0, &mut got_k, &mut got_v).unwrap();
+        c2.read_range_into(alice.seq, 0, 0, &mut got_k, &mut got_v)
+            .unwrap();
         assert_eq!(
             exp_k.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
             got_k.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
@@ -304,24 +361,31 @@ fn disk_tier_cold_restart_manifest_and_tamper_detection() {
             exp_v.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
             got_v.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
         );
+        c2.disk_tier().unwrap().check_invariants().unwrap();
     }
 
-    // Flip 1 byte in one `.kvb` file -> SHA-256 detects corruption cleanly as a miss!
-    let kvb = fs::read_dir(&dir.0)
+    // Flip 1 byte in `.kv` segment -> checksum detects corruption and deletes the damaged segment!
+    let kv_seg = fs::read_dir(&home_dir)
         .unwrap()
         .map(|e| e.unwrap().path())
-        .find(|p| p.extension().and_then(|e| e.to_str()) == Some("kvb"))
+        .find(|p| p.extension().and_then(|e| e.to_str()) == Some("kv"))
         .unwrap();
-    let mut bytes = fs::read(&kvb).unwrap();
-    let last = bytes.len() - 1;
-    bytes[last] ^= 0xff;
-    fs::write(&kvb, &bytes).unwrap();
+    let mut bytes = fs::read(&kv_seg).unwrap();
+    let digest_before = kvcachex::file_digest(&kv_seg).unwrap();
+    bytes[0] ^= 0xff;
+    fs::write(&kv_seg, &bytes).unwrap();
+    let digest_after = kvcachex::file_digest(&kv_seg).unwrap();
+    assert_ne!(digest_before, digest_after);
 
-    let mut c3 = PagedKvCache::new_cpu_with_options(&g, cfg, StorageFormat::Int4, BlockOrder::Hnd).unwrap();
-    c3.enable_disk_tier(&dir.0, 16).unwrap();
-    let d = c3.create_sequence(0, &prompt).unwrap();
-    assert!(d.cached_tokens < prompt.len());
-    assert!(c3.disk_tier().unwrap().stats().corrupt_blocks >= 1);
+    let mut c3 =
+        PagedKvCache::new_cpu_with_options(&g, cfg, StorageFormat::TurboInt4, BlockOrder::Hnd).unwrap();
+    c3.set_identity(make_id("turbo-int4")).unwrap();
+    c3.enable_disk_tier(DiskConfig::new(&dir.0, "cpu-v2-test"))
+        .unwrap();
+    let d = c3.create_sequence_as(&tenant_a, &prompt).unwrap();
+    assert_eq!(d.cached_tokens, 0);
+    assert!(c3.disk_tier().unwrap().stats().bad_blocks >= 1);
+    assert!(!kv_seg.exists(), "damaged segment must be removed");
 }
 
 #[test]
@@ -489,4 +553,126 @@ fn hybrid_model_geometry_savings() {
     assert!(ds.savings_vs_full(8192) > 0.95);
     let scout = HybridModelGeometry::preset("llama-4-scout").unwrap();
     assert!(scout.savings_vs_full(65_536) > 0.60);
+}
+
+#[test]
+fn h2o_snapkv_score_blocks_and_compact_heavy_hitter() {
+    let g = ModelGeometry {
+        name: "h2o-test".into(),
+        num_layers: 1,
+        num_query_heads: 4,
+        num_kv_heads: 2,
+        head_dim: 16,
+        dtype: DType::F32,
+    };
+    let cfg = CacheConfig {
+        block_size: 4,
+        num_blocks: 32,
+        enable_prefix_caching: true,
+    };
+    let mut c = PagedKvCache::new_cpu_with_options(&g, cfg, StorageFormat::F32, BlockOrder::Hnd).unwrap();
+    let w = g.kv_elems_per_token_per_layer() as usize;
+    let len = 32usize; // 8 blocks
+    let prompt: Vec<u32> = (0..len as u32).collect();
+    let a = c.create_sequence(0, &prompt).unwrap();
+    // Craft K so block 3 (positions 12..16) aligns strongly with query `q = +1.0` -> heavy hitter!
+    let mut k = vec![0.0f32; len * w];
+    for pos in 12..16 {
+        for j in 0..w {
+            k[pos * w + j] = 2.0;
+        }
+    }
+    let v = pseudo(55, len * w);
+    c.write_range(a.seq, 0, 0, &k, &v).unwrap();
+    c.mark_computed(a.seq, len).unwrap();
+
+    let p = AttentionParams::for_geometry(&g);
+    let opts = AttentionOptions::from_params(p);
+    let q = vec![1.0f32; p.num_heads * p.head_dim];
+    let scores = c.score_blocks(a.seq, 0, len - 1, &q, &opts).unwrap();
+    assert_eq!(scores.len(), 8);
+    let sum: f32 = scores.iter().sum();
+    assert!(
+        (sum - 1.0).abs() < 1e-4,
+        "block scores should sum to 1, got {sum}"
+    );
+    // Block 3 must dominate!
+    let best_block = scores
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .unwrap()
+        .0;
+    assert_eq!(best_block, 3);
+
+    // Compact: keep 1 sink (block 0), 1 heavy hitter (block 3!), and 2 window blocks (blocks 6, 7).
+    let dropped = c.compact_heavy_hitter(a.seq, 1, 1, 2, &scores).unwrap();
+    assert_eq!(dropped, 4);
+    assert_eq!(c.manager().len(a.seq).unwrap(), 16);
+    let kept = c.manager().tokens(a.seq).unwrap();
+    assert_eq!(&kept[0..4], &[0, 1, 2, 3]); // sink block 0
+    assert_eq!(&kept[4..8], &[12, 13, 14, 15]); // heavy-hitter block 3!
+    assert_eq!(&kept[8..16], &[24, 25, 26, 27, 28, 29, 30, 31]); // window blocks 6..8
+    c.manager().check_invariants().unwrap();
+}
+
+#[test]
+fn turbo_int4_beats_int4_on_outlier_llm_attention() {
+    let g = ModelGeometry {
+        name: "outlier-gqa".into(),
+        num_layers: 1,
+        num_query_heads: 16,
+        num_kv_heads: 4,
+        head_dim: 128,
+        dtype: DType::Int4,
+    };
+    let cfg = CacheConfig {
+        block_size: 16,
+        num_blocks: 32,
+        enable_prefix_caching: false,
+    };
+    let len = 128usize;
+    let w = g.kv_elems_per_token_per_layer() as usize;
+    let mut k = pseudo(101, len * w);
+    let mut v = pseudo(202, len * w);
+    // Inject realistic LLM KV outlier channels (20x magnitude in 2 fixed channels per head).
+    for tok in 0..len {
+        for h in 0..g.num_kv_heads as usize {
+            let base = tok * w + h * 128;
+            k[base + 5] = 18.0;
+            k[base + 63] = -16.0;
+            v[base + 11] = 15.0;
+        }
+    }
+    let p = AttentionParams::for_geometry(&g);
+    let opts = AttentionOptions::from_params(p);
+    let q = pseudo(303, p.num_heads * p.head_dim);
+    let ref_out = dense_reference_with_options(&opts, len - 1, &q, &k, &v);
+    let prompt: Vec<u32> = (0..len as u32).collect();
+
+    let eval = |fmt: StorageFormat| -> f64 {
+        let mut c = PagedKvCache::new_cpu_with_options(&g, cfg, fmt, BlockOrder::Hnd).unwrap();
+        let a = c.create_sequence(0, &prompt).unwrap();
+        c.write_range(a.seq, 0, 0, &k, &v).unwrap();
+        let mut got = vec![0.0f32; q.len()];
+        let mut scratch = AttendScratch::new();
+        c.attend_fast(a.seq, 0, len - 1, &q, &mut got, &opts, &mut scratch)
+            .unwrap();
+        let sq: f64 = ref_out
+            .iter()
+            .zip(&got)
+            .map(|(&r, &g)| {
+                let d = (r - g) as f64;
+                d * d
+            })
+            .sum();
+        (sq / got.len() as f64).sqrt()
+    };
+
+    let rmse_int4 = eval(StorageFormat::Int4);
+    let rmse_turbo = eval(StorageFormat::TurboInt4);
+    assert!(
+        rmse_turbo * 2.5 < rmse_int4,
+        "TurboInt4 should crush outlier attention RMSE vs Int4: turbo={rmse_turbo:.6} vs int4={rmse_int4:.6}"
+    );
 }

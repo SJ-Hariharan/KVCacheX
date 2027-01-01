@@ -713,57 +713,49 @@ impl CacheManager {
         Ok(())
     }
 
-    /// Marks the next `count` full blocks of `seq` as computed and publishes them with fresh
-    /// content ids (used when restoring from the content-addressed persistent disk tier).
-    pub(crate) fn publish_restored_fresh(&mut self, seq: SeqId, count: usize) -> Result<(), CacheError> {
+    /// Issues a fresh content id from the pool (used when restoring blocks from disk).
+    #[inline]
+    pub(crate) fn issue_cid(&mut self) -> u64 {
+        self.pool.issue_cid()
+    }
+
+    /// After admission: finds a cached block whose leading tokens match the next uncomputed
+    /// block of `seq`, returning a [`BlockCopy`] into `seq`'s own block (`slots` in `1..bs`).
+    /// Call [`Self::adopt_start`] immediately after executing the copy.
+    pub(crate) fn start_of_next_block(&mut self, seq: SeqId) -> Result<Option<BlockCopy>, CacheError> {
         let bs = self.bs();
-        let enable_prefix = self.cfg.enable_prefix_caching;
         let idx_slot = self.seq_slot_idx(seq)?;
-        let s = match &self.slots[idx_slot] {
-            SeqSlot::Occupied { seq: s, .. } => s,
-            _ => unreachable!("validated"),
-        };
-        let first = s.published_blocks;
-        let end = (first + count) * bs;
-        if !enable_prefix || s.computed != first * bs || end > s.tokens.len() {
-            return Err(CacheError::InvalidComputed {
-                seq,
-                requested: end,
-                computed: s.computed,
-                len: s.tokens.len(),
-            });
-        }
-        let pool = &mut self.pool;
-        let counters = &mut self.counters;
-        let SeqSlot::Occupied { seq: s, .. } = &mut self.slots[idx_slot] else {
+        let SeqSlot::Occupied { seq: s, .. } = &self.slots[idx_slot] else {
             unreachable!("validated");
         };
+        let at = s.published_blocks * bs;
+        if !self.cfg.enable_prefix_caching || s.computed != at || at >= s.tokens.len() {
+            return Ok(None);
+        }
         let tokens = s.tokens.as_slice();
-        let blocks = s.blocks.as_slice();
-        let pub_cids = s.published_cids.make_mut();
-        for i in 0..count {
-            let b = first + i;
-            let idx = blocks[b].index();
-            debug_assert_eq!(pool.ref_count(idx), 1, "restore target must be exclusive");
-            let toks = &tokens[b * bs..(b + 1) * bs];
-            let was_cached = pool.is_cached(idx);
-            let got = pool.register(idx, s.namespace, s.last_cid, toks);
-            if !was_cached && pool.is_cached(idx) {
-                counters.blocks_registered += 1;
-            }
-            s.last_cid = got;
-            pub_cids.push(got);
-            s.published_blocks += 1;
-        }
-        s.computed = end;
-        if s.published_blocks >= 2 {
-            pool.record_prefix_run_from_block_ids(
-                s.namespace,
-                &blocks[..s.published_blocks],
-                pub_cids,
-                &tokens[..s.published_blocks * bs],
-            );
-        }
+        let next = &tokens[at..tokens.len().min(at + bs)];
+        let ns = s.namespace;
+        let last_cid = s.last_cid;
+        let dst = s.blocks.as_slice()[s.published_blocks];
+        debug_assert_eq!(
+            self.pool.ref_count(dst.index()),
+            1,
+            "a newly admitted block has one owner"
+        );
+        let found = self.pool.longest_start(ns, last_cid, next);
+        Ok(found.map(|(src, n)| BlockCopy {
+            src,
+            dst,
+            slots: n as u32,
+        }))
+    }
+
+    /// Marks the `slots` copied by [`Self::start_of_next_block`] as computed and records the
+    /// `partial_hit_tokens` counter.
+    pub(crate) fn adopt_start(&mut self, seq: SeqId, slots: u32) -> Result<(), CacheError> {
+        let computed = self.seq(seq)?.computed + slots as usize;
+        self.mark_computed(seq, computed)?;
+        self.counters.partial_hit_tokens += slots as u64;
         Ok(())
     }
 
@@ -846,7 +838,13 @@ impl CacheManager {
     ) -> Result<Admission, CacheError> {
         let bs = self.bs();
         let total = prompt.len().div_ceil(bs);
-        let mut blocks = self.recycled_blocks.pop().unwrap_or_default();
+        let mut blocks = self
+            .recycled_blocks
+            .pop()
+            .unwrap_or_else(|| Vec::with_capacity(total));
+        if blocks.capacity() < total {
+            blocks.reserve(total);
+        }
         let mut cids_buf = self.recycled_cids.pop().unwrap_or_default();
         let (hit_len, last_cid, revive, shared_cids) = if self.cfg.enable_prefix_caching {
             self.pool
@@ -1284,6 +1282,104 @@ impl CacheManager {
         pub_cids.truncate(s.published_blocks);
         s.last_cid = pub_cids.last().copied().unwrap_or(ROOT_CID);
         Ok(dropped_blocks)
+    }
+
+    /// H2O (NeurIPS 2023) / SnapKV (NeurIPS 2024) attention-score-guided heavy-hitter compaction:
+    /// retains `0..sink_blocks`, the top `heavy_blocks` highest-importance middle blocks (in exact
+    /// original causal order), and the trailing `window_blocks` recent blocks, releasing all
+    /// low-importance middle blocks with zero KV copies.
+    ///
+    /// `block_scores` must contain at least `block_table(seq).len()` importance scores (e.g., from
+    /// [`crate::PagedKvCache::score_blocks`]). Requires `seq` to be fully computed.
+    pub fn compact_heavy_hitter(
+        &mut self,
+        seq: SeqId,
+        sink_blocks: usize,
+        heavy_blocks: usize,
+        window_blocks: usize,
+        block_scores: &[f32],
+    ) -> Result<usize, CacheError> {
+        let bs = self.bs();
+        let (old_blocks, old_len, old_computed) = {
+            let s = self.seq(seq)?;
+            (s.blocks.len(), s.tokens.len(), s.computed)
+        };
+        if old_computed != old_len {
+            return Err(CacheError::NotFullyComputed {
+                seq,
+                computed: old_computed,
+                len: old_len,
+            });
+        }
+        if block_scores.len() < old_blocks {
+            return Err(CacheError::Storage(crate::storage::StorageError::ShapeMismatch {
+                what: "block_scores (must cover every block of seq)",
+                expected: old_blocks,
+                got: block_scores.len(),
+            }));
+        }
+        let budget = sink_blocks
+            .saturating_add(heavy_blocks)
+            .saturating_add(window_blocks);
+        if old_blocks <= budget {
+            return Ok(0);
+        }
+        let mid_lo = sink_blocks.min(old_blocks);
+        let mid_hi = old_blocks.saturating_sub(window_blocks).max(mid_lo);
+        let mut keep = vec![false; old_blocks];
+        for k in keep.iter_mut().take(mid_lo) {
+            *k = true;
+        }
+        for k in keep.iter_mut().skip(mid_hi) {
+            *k = true;
+        }
+        if heavy_blocks > 0 && mid_hi > mid_lo {
+            let mut candidates: Vec<(usize, f32)> = (mid_lo..mid_hi)
+                .map(|b| {
+                    let s = block_scores[b];
+                    (b, if s.is_finite() { s } else { f32::NEG_INFINITY })
+                })
+                .collect();
+            candidates.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            for &(b, _) in candidates.iter().take(heavy_blocks) {
+                keep[b] = true;
+            }
+        }
+
+        let idx_slot = self.seq_slot_idx(seq).expect("checked");
+        let pool = &mut self.pool;
+        let SeqSlot::Occupied { seq: s, .. } = &mut self.slots[idx_slot] else {
+            unreachable!("validated");
+        };
+        let blocks = s.blocks.make_mut();
+        let tokens = s.tokens.make_mut();
+        // Release dropped blocks tail-first.
+        let mut dropped = 0usize;
+        for b in (0..old_blocks).rev() {
+            if !keep[b] {
+                pool.decref(blocks[b]);
+                dropped += 1;
+            }
+        }
+        // Compact blocks and token slices in causal order.
+        let mut new_blocks = Vec::with_capacity(old_blocks - dropped);
+        let mut new_tokens = Vec::with_capacity(old_len - dropped * bs);
+        for (b, &bid) in blocks.iter().enumerate() {
+            if keep[b] {
+                new_blocks.push(bid);
+                let lo = b * bs;
+                let hi = (lo + bs).min(old_len);
+                new_tokens.extend_from_slice(&tokens[lo..hi]);
+            }
+        }
+        *blocks = new_blocks;
+        *tokens = new_tokens;
+        s.computed = tokens.len();
+        s.published_blocks = s.published_blocks.min(mid_lo);
+        let pub_cids = s.published_cids.make_mut();
+        pub_cids.truncate(s.published_blocks);
+        s.last_cid = pub_cids.last().copied().unwrap_or(ROOT_CID);
+        Ok(dropped)
     }
 
     /// Releases the sequence. Blocks are released tail-first so that, among blocks of the

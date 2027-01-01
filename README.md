@@ -1,6 +1,8 @@
-# KVCacheX v2.1
+# KVCacheX v2 (Experimental)
 
-**Bit-exact, zero-`unsafe` by default (opt-in `--features simd` for NEON/`fcvtl`/AVX2), multi-tier paged KV-cache storage for Rust LLM engines — up to 17.3x faster CPU paged attention, 8.5x faster prefix hits, 59M ops/s sharded metadata, 7.5x KV compression, and SHA-256 cold-restart persistence.**
+**Bit-exact, zero-`unsafe` by default (opt-in `--features simd` for NEON/`fcvtl`/AVX2), multi-tier paged KV-cache storage for Rust LLM engines — up to 16.4x faster prefix hits, 30.9x faster Hadamard-space CPU attention, 3.96 GiB/s segmented disk restore, O(1) sub-block prefix reuse, QuaRot/TurboQuant `TurboInt4`, and H2O/SnapKV heavy-hitter compaction.**
+
+Made by [Hariharan S J](https://hariharansj.com).
 
 Zero runtime dependencies on CPU. Default builds enforce `#![forbid(unsafe_code)]`; optional `--features simd` isolates `core::arch` NEON/`fcvtl`/`fcvtn` (aarch64) and runtime-dispatched AVX2+FMA (x86_64) in one module with zero external dependencies. Every stored bit is converted **once** on write and verified under forced hash collisions (`--features degenerate-hash`).
 
@@ -8,95 +10,100 @@ Zero runtime dependencies on CPU. Default builds enforce `#![forbid(unsafe_code)
 
 | capability | vLLM | SGLang | TensorRT-LLM | LMCache | llama.cpp | **KVCacheX v2** |
 |---|:---:|:---:|:---:|:---:|:---:|:---:|
-| Convert-once bit-exact storage (tested) | no | no | no | no | no | **yes (all 6 formats)** |
-| Hash-collision-proof exact prefix matching | SHA-256 | radix | radix | hash | none | **exact token + cid (`degenerate-hash` CI)** |
+| Convert-once bit-exact storage (tested) | no | no | no | no | no | **yes (all 7 formats)** |
+| Hash-collision-proof exact prefix + O(1) sub-block reuse | SHA-256 | radix | radix | hash | none | **exact block + first-token sub-block (`degenerate-hash` CI)** |
+| QuaRot / TurboQuant Hadamard-space `TurboInt4` | no | no | no | no | no | **yes (7.53x comp., 4.1x lower outlier RMSE, zero-inv attention)** |
 | 4-bit exact-idempotent KV (`Int4`) | no | no | FP8/INT8 | no | lossy | **yes (exhaustive `2^23` proof)** |
 | OCP FP8 E4M3FN KV | yes | yes | yes | no | no | **yes (1 KiB LUT, checked)** |
 | `Nhd` + `Hnd` block orders | yes | yes | yes | yes | flat | **yes** |
+| H2O / SnapKV heavy-hitter + StreamingLLM compaction | no | no | no | no | shift | **yes (`score_blocks` + `compact_heavy_hitter`)** |
 | Leaf-first / priority / scan-resistant eviction | LRU | LRU | priority | LRU | shift | **all 4 policies + orphan GC** |
 | Speculative draft rollback & branch trees | yes | yes | yes | no | limited | **yes (COW-safe)** |
 | Live sequence `swap_out` / `swap_in` | yes | yes | no | no | no | **yes (partial tails + dedup)** |
-| Persistent SHA-256 disk tier w/ cold restart | no | no | yes | yes | file | **yes (manifest + tamper check)** |
-| Zero-copy fast & Split-K CPU attention | GPU only | GPU only | GPU only | no | GGML | **yes (safe Rust, sinks + softcap)** |
-| Fine-grained concurrent CPU cache | Python | Python | C++ | Python | single | **yes (`RwLock` + per-block)** |
+| Async segmented identity-safe disk tier | no | no | yes | yes | file | **yes (3.2-3.9 GiB/s, tenant-safe, `0600`, multi-proc)** |
+| Zero-copy SIMD & persistent-pool Split-K CPU attention | GPU only | GPU only | GPU only | no | GGML | **yes (`AttendPool` + opt-in NEON/`fcvtl`/AVX2)** |
+| Fine-grained concurrent cache + sharded manager | Python | Python | C++ | Python | single | **yes (`ConcurrentPagedKvCache` + `ShardedCacheManager`)** |
 | FlashInfer CSR + vLLM dense batch plans | vLLM | custom | TRT | no | no | **yes (`PagedBatchPlan`)** |
-| Rust zero-dep, `unsafe_code = "forbid"` | no | no | no | no | no | **yes** |
+| Rust zero-dep, `forbid(unsafe_code)` default | no | no | no | no | no | **yes** |
 
 ## Real Measured Speedups (Apple M1, `--release`)
 
 ### 1. Metadata Latency vs v0.5 (`kvx bench --reps 10 --warmup 2`)
 
-Powered by a Structure-of-Arrays (SoA) `BlockPool`, batch clean-stack allocation (zero cold cache misses), generational `SeqSlot` slab, `CowVec<T>` copy-on-write buffers with recycling, zero-alloc `mark_computed` / `append_tokens`, and a direct-indexed epoch-validated `PrefixRun` radix cache:
+Powered by a Structure-of-Arrays (SoA) `BlockPool`, batch clean-stack allocation (zero cold cache misses), generational `SeqSlot` slab, `CowVec<T>` copy-on-write buffers with recycling, zero-alloc `mark_computed` / `append_tokens`, direct-indexed epoch-validated `PrefixRun` radix cache, and O(1) first-token sub-block reuse:
 
-| operation | v0.5 p50 | v2.1 p50 | v0.5 mean | v2.1 mean | **speedup (mean)** |
+| operation | v0.5 p50 | v2 p50 | v0.5 mean | v2 mean | **speedup (mean)** |
 |---|---:|---:|---:|---:|---:|
-| `create_1088_hit1024` (64-block prefix hit) | 6,916 ns | **792 ns** | 7,439 ns | **877 ns** | **8.48x** |
-| `fork_1024` (64 block refs, zero-copy `CowVec`) | 541 ns | **83 ns** | 718 ns | **119 ns** | **6.03x** |
-| `decode_append_1` (append + `mark_computed`) | 209 ns | **41 ns** | 246 ns | **49 ns** | **5.02x** |
-| `release_512+prefix` | 542 ns | **167 ns** | 646 ns | **187 ns** | **3.45x** |
-| `create_512_miss+prefix` | 750 ns | **250 ns** | 910 ns | **389 ns** | **2.34x** |
-| `create_512` (recycled slab, no cold misses) | — | **166 ns** | 583 ns | **182 ns** | **3.20x** |
-| `release_512` | — | **83 ns** | — | **89 ns** | — |
-| `SharedCacheManager` 1t batched | — | — | 2.99M ops/s | **29.32M ops/s** | **9.81x** |
-| `SharedCacheManager` 1t per-op | — | — | 4.91M ops/s | **22.41M ops/s** | **4.56x** |
-| `SharedCacheManager` 8t batched | — | — | 1.43M ops/s | **5.91M ops/s** | **4.13x** |
+| `create_1088_hit1024` (64-block prefix hit) | 6,916 ns | **417 ns** | 7,439 ns | **455 ns** | **16.35x** |
+| `fork_1024` (64 block refs, zero-copy `CowVec`) | 541 ns | **42 ns** | 718 ns | **60 ns** | **11.97x** |
+| `decode_append_1` (append + `mark_computed`) | 209 ns | **41 ns** | 246 ns | **48 ns** | **5.13x** |
+| `create_512_miss+prefix` | 750 ns | **292 ns** | 910 ns | **331 ns** | **2.75x** |
+| `release_512+prefix` | 542 ns | **208 ns** | 646 ns | **236 ns** | **2.74x** |
+| `create_512` (batch clean stack, zero cold misses) | — | **292 ns** | 583 ns | **344 ns** | **1.69x** |
+| `SharedCacheManager` 1t batched | — | — | 2.99M ops/s | **32.35M ops/s** | **10.82x** |
+| `SharedCacheManager` 1t per-op | — | — | 4.91M ops/s | **27.22M ops/s** | **5.54x** |
+| `SharedCacheManager` 8t batched | — | — | 1.43M ops/s | **7.60M ops/s** | **5.31x** |
 
 #### Namespace-Sharded Metadata Scaling (`ShardedCacheManager`, 8 shards, `kvx bench-v2`)
 
 | threads | `SharedCacheManager` (Mutex) ops/s | `ShardedCacheManager` (8 shards) ops/s | **speedup vs Mutex** |
 |---:|---:|---:|---:|
-| 1 | 30.25M | **32.37M** | 1.07x |
-| 2 | 23.86M | **58.22M** | **2.44x** |
-| 4 | 8.48M | **41.63M** | **4.91x** |
-| 8 | 8.01M | **16.01M** | **2.00x** |
+| 1 | 29.83M | **31.93M** | 1.07x |
+| 2 | 23.21M | **54.14M** | **2.33x** |
+| 4 | 6.90M | **37.47M** | **5.43x** |
+| 8 | 7.17M | **15.79M** | **2.20x** |
 
 ### 2. CPU Paged Attention (`kvx bench-v2`, GQA 32q/8kv, `head_dim=128`, 1-token decode)
 
-Using KV-head-outer L1 tiling, 4-head GQA fused register-tiled dot/axpy, branchless Cody-Waite `fast_exp4`, zero-stack-init scratch buffers, const-generic softcap hoisting, persistent zero-`unsafe` `AttendPool` workers, and optional `--features simd` hardware NEON/`fcvtl`/`fcvtn` fused kernels:
+Using KV-head-outer L1 tiling, 4-head GQA fused register-tiled dot/axpy, branchless Cody-Waite `fast_exp4`, zero-stack-init scratch buffers, const-generic softcap hoisting, zero-inverse-transform Hadamard-space `TurboInt4`, persistent zero-`unsafe` `AttendPool` workers, and optional `--features simd` hardware NEON/`fcvtl`/`fcvtn` fused kernels:
 
 #### Default Safe Rust (`#![forbid(unsafe_code)]`, ctx=2048)
 
 | format | scalar `attend` | `attend_fast(Hnd)` | `par(4t)` | `pool(4t)` | **speedup (`pool`)** |
 |---|---:|---:|---:|---:|---:|
-| `f32` | 5,398.5 us | 2,839.4 us | 909.3 us | **867.0 us** | **6.23x** |
-| `bf16` | 5,309.4 us | 2,976.3 us | 975.0 us | **857.8 us** | **6.19x** |
-| `int8` | 5,288.7 us | 3,049.5 us | 1,520.8 us | **859.2 us** | **6.16x** |
-| `int4` | 5,424.5 us | 3,083.8 us | 910.1 us | **896.7 us** | **6.05x** |
-| `fp8-e4m3` | 6,036.2 us | 3,853.2 us | 1,088.2 us | **1,098.9 us** | **5.49x** |
-| `f16` | 6,969.5 us | 4,655.3 us | 1,357.4 us | **1,378.2 us** | **5.06x** |
+| `turbo-int4` | 11,132.3 us | 3,066.9 us | 919.1 us | **875.0 us** | **12.72x** |
+| `bf16` | 5,322.4 us | 2,939.1 us | 869.7 us | **784.4 us** | **6.79x** |
+| `int8` | 5,354.2 us | 2,992.6 us | 868.0 us | **863.5 us** | **6.20x** |
+| `int4` | 5,441.6 us | 3,076.7 us | 939.1 us | **877.3 us** | **6.20x** |
+| `f32` | 5,379.4 us | 2,825.3 us | 860.4 us | **880.5 us** | **6.11x** |
+| `fp8-e4m3` | 6,061.2 us | 3,748.2 us | 1,085.8 us | **1,064.2 us** | **5.70x** |
+| `f16` | 6,985.2 us | 4,681.3 us | 1,385.4 us | **1,292.1 us** | **5.41x** |
 
 #### With `--features simd` (ARM64 NEON + hardware `fcvtl`/`fcvtn`, zero external deps)
 
 | format | ctx | scalar `attend` | `attend_fast(Hnd)` | `par(4t)` | `pool(4t)` | **speedup (`pool`)** |
 |---|---:|---:|---:|---:|---:|---:|
-| `f32` | 512 | 1,464.4 us | **291.0 us** (5.03x) | 150.4 us | **84.8 us** | **17.26x** |
-| `f16` | 512 | 1,326.4 us | **275.6 us** (4.81x) | 140.9 us | **88.9 us** | **14.92x** |
-| `int8` | 512 | 1,347.1 us | 511.2 us (2.64x) | 145.0 us | **91.8 us** | **14.68x** |
-| `bf16` | 512 | 1,324.2 us | **274.6 us** (4.82x) | 142.1 us | **91.8 us** | **14.43x** |
-| `int4` | 512 | 1,360.5 us | **313.0 us** (4.35x) | 159.1 us | **95.5 us** | **14.25x** |
-| `fp8-e4m3` | 512 | 1,535.0 us | 535.7 us (2.87x) | 213.3 us | **156.3 us** | **9.82x** |
-| `bf16` | 2048 | 5,356.3 us | **1,092.1 us** (4.90x) | 378.1 us | **323.6 us** | **16.55x** |
-| `f16` | 2048 | 5,331.9 us | **1,123.6 us** (4.75x) | 381.2 us | **334.7 us** | **15.93x** |
-| `int4` | 2048 | 5,414.9 us | **1,249.0 us** (4.34x) | 410.5 us | **356.4 us** | **15.19x** |
-| `int8` | 2048 | 5,283.6 us | **1,152.9 us** (4.58x) | 392.1 us | **381.9 us** | **13.83x** |
-| `f32` | 2048 | 5,402.6 us | **1,319.4 us** (4.09x) | 574.4 us | **442.2 us** | **12.22x** |
-| `fp8-e4m3` | 2048 | 6,142.9 us | 2,141.2 us (2.87x) | 646.1 us | **641.5 us** | **9.58x** |
+| `turbo-int4` | 512 | 2,806.8 us | **324.2 us** (8.66x) | 174.0 us | **133.9 us** | **20.96x** |
+| `f32` | 512 | 1,463.8 us | **298.0 us** (4.91x) | 161.6 us | **86.6 us** | **16.91x** |
+| `bf16` | 512 | 1,331.8 us | **273.9 us** (4.86x) | 152.8 us | **83.0 us** | **16.05x** |
+| `int8` | 512 | 1,348.0 us | **290.1 us** (4.65x) | 150.7 us | **86.9 us** | **15.51x** |
+| `f16` | 512 | 1,328.2 us | **275.3 us** (4.82x) | 150.8 us | **88.1 us** | **15.08x** |
+| `int4` | 512 | 1,358.2 us | **312.1 us** (4.35x) | 159.6 us | **99.3 us** | **13.67x** |
+| `turbo-int4` | 2048 | 11,240.8 us | **1,259.9 us** (8.92x) | 422.5 us | **364.4 us** | **30.85x** |
+| `int8` | 2048 | 5,284.6 us | **1,149.4 us** (4.60x) | 391.8 us | **313.2 us** | **16.87x** |
+| `f16` | 2048 | 5,332.4 us | **1,143.8 us** (4.66x) | 382.8 us | **322.7 us** | **16.52x** |
+| `bf16` | 2048 | 5,317.2 us | **1,097.5 us** (4.84x) | 371.6 us | **322.7 us** | **16.48x** |
+| `int4` | 2048 | 5,436.7 us | **1,253.9 us** (4.34x) | 414.3 us | **350.5 us** | **15.51x** |
+| `f32` | 2048 | 5,419.9 us | **1,361.7 us** (3.98x) | 596.5 us | **450.5 us** | **12.03x** |
+| `fp8-e4m3` | 2048 | 6,031.9 us | 2,150.3 us (2.81x) | 644.5 us | **600.7 us** | **10.04x** |
 
-### 3. Multi-Thread Scaling (`ConcurrentPagedKvCache` vs coarse `Mutex`)
+### 3. Segmented Async Disk Tier Throughput (Append-Only Segments, Parallel 4t Restore)
 
-| threads | coarse `Mutex` ops/s | `ConcurrentPagedKvCache` ops/s | **speedup** |
-|---:|---:|---:|---:|
-| 1 | 34,466 | 30,259 | 0.88x |
-| 2 | 35,713 | **59,091** | **1.65x** |
-| 4 | 34,900 | **114,659** | **3.29x** |
-| 8 | 35,188 | **104,863** | **2.98x** |
+Upgraded from `kvx/v0.6-persist` (ADR-0009) with zero-allocation bucket lookups, `Send + Sync` channels, all 7 formats, and `Nhd`/`Hnd` layout isolation:
 
-### 4. 3-Tier Persistence Throughput (Primary → Host → SHA-256 Disk → Cold Restart)
+- Persisted **32 blocks** (32.00 MiB) in **9.91 ms** (**3,227.9 MiB/s**, async segmented + 128-bit checksum)
+- Cold restart reloaded **32 blocks** and restored **512 / 512 tokens** in **8.07 ms** (**3,963.5 MiB/s**, parallel 4t verified)
 
-- Persisted **32 blocks** (4.00 MiB) in **177.21 ms** (**22.6 MiB/s**, atomic `.tmp` → `sync_all` → `rename` + SHA-256)
-- Cold restart reloaded **32 blocks** and restored **512 / 512 tokens** in **33.59 ms** (**119.1 MiB/s**, SHA-256 verified)
+### 4. Outlier-Heavy LLM KV Accuracy (20x Channel Outliers: `Int4` vs QuaRot/TurboQuant `TurboInt4`)
 
-### 5. Storage Formats, Compression & Attention Accuracy (`head_dim=128`, vs F32 reference)
+| format | bytes / head-vec | compression vs F32 | max abs err | RMSE | cosine similarity |
+|---|---:|---:|---:|---:|---:|
+| `fp8-e4m3` | 128 | 4.00x | 0.003164 | 0.000958 | 0.99999977 |
+| `int8` | 132 | 3.88x | 0.010286 | 0.002559 | 0.99999836 |
+| `int4` | 68 | **7.53x** | 0.130610 | 0.036710 | 0.99966327 |
+| **`turbo-int4`** | 68 | **7.53x** | **0.029913 (4.4x better)** | **0.009071 (4.1x better)** | **0.99997946** |
+
+### 5. Uniform KV Compression & Attention Accuracy (`head_dim=128`, vs F32 reference)
 
 | format | bytes / head-vec | compression vs F32 | max abs err | RMSE | cosine similarity | CPU | CUDA |
 |---|---:|---:|---:|---:|---:|:---:|:---:|
@@ -106,6 +113,11 @@ Using KV-head-outer L1 tiling, 4-head GQA fused register-tiled dot/axpy, branchl
 | `fp8-e4m3` | 128 | 4.00x | 0.003097 | 0.001019 | 0.99960785 | yes | no |
 | `int8` | 132 | 3.88x | 0.000503 | 0.000159 | 0.99999047 | yes | yes |
 | `int4` | 68 | **7.53x** | 0.010640 | 0.003036 | 0.99657594 | yes | no |
+| `turbo-int4` | 68 | **7.53x** | 0.014922 | 0.004342 | 0.99299064 | yes | no |
+
+### 6. Kaggle / Google Colab GPU + SIMD Notebook
+
+Run the full CPU + SIMD + CUDA GPU validation & benchmark suite on any free Kaggle or Colab GPU with [`notebooks/kvcachex_v2_kaggle_colab.ipynb`](notebooks/kvcachex_v2_kaggle_colab.ipynb).
 
 ### 6. Hybrid & MLA Model Geometry (`kvx estimate --hybrid`)
 

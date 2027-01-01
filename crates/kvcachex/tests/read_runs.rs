@@ -112,6 +112,7 @@ fn runs_equal_the_copying_read_in_every_format() {
             StorageFormat::Int8 => 8e-3,
             StorageFormat::Fp8E4M3 => 7e-2,
             StorageFormat::Int4 => 0.16,
+            StorageFormat::TurboInt4 => 0.25,
         };
         let tol = max_abs * rel;
         for (g, x) in got.iter().zip(&want) {

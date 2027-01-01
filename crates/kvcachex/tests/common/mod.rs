@@ -249,6 +249,17 @@ fn find_writes<S: KvStorage>(
                 .expect("hit on a block that nobody wrote like this"),
         );
     }
+    let (start, n) = (writes.len(), cached % BS as usize);
+    if n > 0 {
+        let starts_like = |k: &(u64, Vec<u32>)| {
+            k.0 == at.1 && k.1.len() == start + BS as usize && k.1[..cached] == toks[..cached]
+        };
+        let mut copies = (model.blocks.iter())
+            .filter(|(k, _)| starts_like(k))
+            .flat_map(|(_, c)| c);
+        let held = copies.find(|w| (0..n).all(|i| holds(c, layers, at, start + i, w[i], large_scale, check)));
+        writes.extend(&held.expect("copied the start of a block that nobody wrote like this")[..n]);
+    }
     writes
 }
 
@@ -331,6 +342,7 @@ where
         history: Vec::new(),
     };
 
+    let mut partial = 0u64;
     for op in ops {
         let pick = |who: usize, m: &Model| (!m.seqs.is_empty()).then(|| who % m.seqs.len());
         let prompt = match &op {
@@ -347,7 +359,7 @@ where
                 let need = c.manager().blocks_needed(ns, &prompt);
                 match c.create_sequence(ns, &prompt) {
                     Ok(a) => {
-                        assert_eq!(a.cached_tokens % BS as usize, 0);
+                        partial += u64::from(a.cached_tokens % BS as usize != 0);
                         assert!(a.cached_tokens <= prompt.len());
                         assert_eq!(free_before - c.manager().num_free_blocks(), need);
                         let writes =
@@ -460,6 +472,7 @@ where
     for s in m.seqs.drain(..) {
         c.release(s.id).unwrap();
     }
+    assert!(partial == 0 || c.manager().counters().partial_hit_tokens > 0);
     let s = c.manager().stats();
     assert_eq!(s.used_blocks, 0, "all blocks returned after releasing everything");
     assert_eq!(s.free_blocks, num_blocks);

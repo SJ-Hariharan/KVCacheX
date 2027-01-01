@@ -2,8 +2,11 @@
 //! in either `Nhd` (`[slot][kv_head][head_dim]`) or `Hnd` (`[kv_head][slot][head_dim]`)
 //! within each `(block, layer, K|V)` plane.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+
 use super::format::{self, StorageFormat};
-use super::{BlockLayout, KvStorage, Residency, StorageError};
+use super::{BlockLayout, BlockSource, KvStorage, Residency, StorageError};
 use crate::geometry::ModelGeometry;
 use crate::manager::BlockCopy;
 use crate::pool::BlockId;
@@ -51,6 +54,11 @@ enum Buf {
     },
     /// Two symmetric 4-bit nibbles per byte (`lo | (hi << 4)`), one `f32` scale per `head_dim`.
     Int4 {
+        packed: Vec<u8>,
+        scales: Vec<f32>,
+    },
+    /// Hadamard-rotated packed 4-bit nibbles (`lo | (hi << 4)`), one `f32` scale per `head_dim`.
+    TurboInt4 {
         packed: Vec<u8>,
         scales: Vec<f32>,
     },
@@ -154,6 +162,18 @@ impl CpuKvStorage {
                     scales: vec![0.0; len / head_dim],
                 }
             }
+            StorageFormat::TurboInt4 => {
+                if head_dim < 2 || !head_dim.is_power_of_two() || !layout.width.is_multiple_of(head_dim) {
+                    return Err(StorageError::Unsupported(format!(
+                        "turbo-int4 storage requires power-of-two head_dim >= 2 dividing token width (got head_dim={head_dim}, width={})",
+                        layout.width
+                    )));
+                }
+                Buf::TurboInt4 {
+                    packed: vec![0x77; len / 2],
+                    scales: vec![0.0; len / head_dim],
+                }
+            }
         };
         Ok(CpuKvStorage {
             data,
@@ -187,7 +207,9 @@ impl CpuKvStorage {
             Buf::F16(d) | Buf::BF16(d) => d.len() * 2,
             Buf::Fp8E4M3(d) => d.len(),
             Buf::Int8 { q, scales } => q.len() + scales.len() * 4,
-            Buf::Int4 { packed, scales } => packed.len() + scales.len() * 4,
+            Buf::Int4 { packed, scales } | Buf::TurboInt4 { packed, scales } => {
+                packed.len() + scales.len() * 4
+            }
         }
     }
 
@@ -294,6 +316,11 @@ impl CpuKvStorage {
                 scales: &scales[at / self.head_dim..(at + len) / self.head_dim],
                 head_dim: self.head_dim,
             },
+            Buf::TurboInt4 { packed, scales } => SlotsRef::TurboInt4 {
+                packed: &packed[at / 2..(at + len) / 2],
+                scales: &scales[at / self.head_dim..(at + len) / self.head_dim],
+                head_dim: self.head_dim,
+            },
         }
     }
 
@@ -312,6 +339,12 @@ impl CpuKvStorage {
                 format::encode_int8(src, &mut q[r], &mut scales[at / hd..(at + n) / hd], hd)
             }
             Buf::Int4 { packed, scales } => format::encode_int4(
+                src,
+                &mut packed[at / 2..(at + n) / 2],
+                &mut scales[at / hd..(at + n) / hd],
+                hd,
+            ),
+            Buf::TurboInt4 { packed, scales } => format::encode_turbo_int4(
                 src,
                 &mut packed[at / 2..(at + n) / 2],
                 &mut scales[at / hd..(at + n) / hd],
@@ -393,7 +426,7 @@ impl CpuKvStorage {
                 }
                 (p, s)
             }
-            Buf::Int4 { packed, scales } => {
+            Buf::Int4 { packed, scales } | Buf::TurboInt4 { packed, scales } => {
                 let p = packed[start / 2..end / 2].to_vec();
                 let mut s = Vec::with_capacity((be / hd) * 4);
                 for &x in &scales[start / hd..end / hd] {
@@ -421,10 +454,10 @@ impl CpuKvStorage {
             Buf::F32(_) => be * 4,
             Buf::F16(_) | Buf::BF16(_) => be * 2,
             Buf::Fp8E4M3(_) | Buf::Int8 { .. } => be,
-            Buf::Int4 { .. } => be / 2,
+            Buf::Int4 { .. } | Buf::TurboInt4 { .. } => be / 2,
         };
         let expected_scales = match &self.data {
-            Buf::Int8 { .. } | Buf::Int4 { .. } => (be / hd) * 4,
+            Buf::Int8 { .. } | Buf::Int4 { .. } | Buf::TurboInt4 { .. } => (be / hd) * 4,
             _ => 0,
         };
         if payload.len() != expected_payload {
@@ -464,7 +497,7 @@ impl CpuKvStorage {
                     *dst = f32::from_le_bytes(chunk);
                 }
             }
-            Buf::Int4 { packed, scales } => {
+            Buf::Int4 { packed, scales } | Buf::TurboInt4 { packed, scales } => {
                 packed[start / 2..end / 2].copy_from_slice(payload);
                 for (dst, &chunk) in scales[start / hd..end / hd]
                     .iter_mut()
@@ -510,6 +543,13 @@ impl CpuKvStorage {
                     packed: p2,
                     scales: s2,
                 },
+            )
+            | (
+                Buf::TurboInt4 { packed, scales },
+                Buf::TurboInt4 {
+                    packed: p2,
+                    scales: s2,
+                },
             ) if hd == src.head_dim => {
                 packed[d / 2..(d + be) / 2].copy_from_slice(&p2[s / 2..(s + be) / 2]);
                 scales[d / hd..(d + be) / hd].copy_from_slice(&s2[s / hd..(s + be) / hd]);
@@ -552,6 +592,15 @@ pub enum SlotsRef<'a> {
         /// Elements per head vector.
         head_dim: usize,
     },
+    /// Hadamard-rotated packed 4-bit nibbles (stored in FWHT space; `decode_into` applies inverse FWHT).
+    TurboInt4 {
+        /// Packed nibbles (`len == total_elems / 2`) in Hadamard space.
+        packed: &'a [u8],
+        /// One scale per Hadamard-rotated head vector.
+        scales: &'a [f32],
+        /// Elements per head vector (power of two >= 2).
+        head_dim: usize,
+    },
 }
 
 impl SlotsRef<'_> {
@@ -562,7 +611,7 @@ impl SlotsRef<'_> {
             SlotsRef::F16(x) | SlotsRef::BF16(x) => x.len(),
             SlotsRef::Fp8E4M3(x) => x.len(),
             SlotsRef::Int8 { q, .. } => q.len(),
-            SlotsRef::Int4 { packed, .. } => packed.len() * 2,
+            SlotsRef::Int4 { packed, .. } | SlotsRef::TurboInt4 { packed, .. } => packed.len() * 2,
         }
     }
 
@@ -580,6 +629,7 @@ impl SlotsRef<'_> {
             SlotsRef::Fp8E4M3(_) => StorageFormat::Fp8E4M3,
             SlotsRef::Int8 { .. } => StorageFormat::Int8,
             SlotsRef::Int4 { .. } => StorageFormat::Int4,
+            SlotsRef::TurboInt4 { .. } => StorageFormat::TurboInt4,
         }
     }
 
@@ -600,7 +650,14 @@ impl SlotsRef<'_> {
             } if !packed.is_empty() => {
                 format::decode_int4(packed, scales, out, *head_dim);
             }
-            SlotsRef::Int8 { .. } | SlotsRef::Int4 { .. } => {}
+            SlotsRef::TurboInt4 {
+                packed,
+                scales,
+                head_dim,
+            } if !packed.is_empty() => {
+                format::decode_turbo_int4(packed, scales, out, *head_dim);
+            }
+            SlotsRef::Int8 { .. } | SlotsRef::Int4 { .. } | SlotsRef::TurboInt4 { .. } => {}
         }
     }
 }
@@ -622,6 +679,7 @@ impl KvStorage for CpuKvStorage {
             Buf::Fp8E4M3(_) => StorageFormat::Fp8E4M3,
             Buf::Int8 { .. } => StorageFormat::Int8,
             Buf::Int4 { .. } => StorageFormat::Int4,
+            Buf::TurboInt4 { .. } => StorageFormat::TurboInt4,
         }
     }
 
@@ -743,17 +801,134 @@ impl KvStorage for CpuKvStorage {
         self.copy_block_from(block, tier, slot)
     }
 
-    fn export_block_raw_for_disk(&self, block: BlockId) -> Result<(Vec<u8>, Vec<u8>), StorageError> {
-        self.export_block_raw(block)
+    fn block_bytes(&self) -> usize {
+        self.bytes() / self.layout.num_blocks.max(1)
     }
 
-    fn import_block_raw_for_disk(
+    fn bytes_format(&self) -> &'static str {
+        match (self.format(), self.order) {
+            (StorageFormat::F32, BlockOrder::Nhd) => "f32 [layer][k, v][slot][head][dim] nhd",
+            (StorageFormat::F32, BlockOrder::Hnd) => "f32 [layer][k, v][head][slot][dim] hnd",
+            (StorageFormat::F16, BlockOrder::Nhd) => "f16 [layer][k, v][slot][head][dim] nhd",
+            (StorageFormat::F16, BlockOrder::Hnd) => "f16 [layer][k, v][head][slot][dim] hnd",
+            (StorageFormat::BF16, BlockOrder::Nhd) => "bf16 [layer][k, v][slot][head][dim] nhd",
+            (StorageFormat::BF16, BlockOrder::Hnd) => "bf16 [layer][k, v][head][slot][dim] hnd",
+            (StorageFormat::Fp8E4M3, BlockOrder::Nhd) => "fp8-e4m3 [layer][k, v][slot][head][dim] nhd",
+            (StorageFormat::Fp8E4M3, BlockOrder::Hnd) => "fp8-e4m3 [layer][k, v][head][slot][dim] hnd",
+            (StorageFormat::Int8, BlockOrder::Nhd) => "f32 scales + i8 [layer][k, v][slot][head][dim] nhd",
+            (StorageFormat::Int8, BlockOrder::Hnd) => "f32 scales + i8 [layer][k, v][head][slot][dim] hnd",
+            (StorageFormat::Int4, BlockOrder::Nhd) => "f32 scales + u4x2 [layer][k, v][slot][head][dim] nhd",
+            (StorageFormat::Int4, BlockOrder::Hnd) => "f32 scales + u4x2 [layer][k, v][head][slot][dim] hnd",
+            (StorageFormat::TurboInt4, BlockOrder::Nhd) => {
+                "f32 scales + wht-u4x2 [layer][k, v][slot][head][dim] nhd"
+            }
+            (StorageFormat::TurboInt4, BlockOrder::Hnd) => {
+                "f32 scales + wht-u4x2 [layer][k, v][head][slot][dim] hnd"
+            }
+        }
+    }
+
+    fn block_to_bytes(&self, block: BlockId, out: &mut Vec<u8>) -> Result<(), StorageError> {
+        let be = self.layout.block_elems();
+        let at = self.layout.check_block(block)? * be;
+        out.resize(self.block_bytes(), 0);
+        match self.view(at, be) {
+            SlotsRef::F32(x) => put_bytes(out, x, |x| x.to_le_bytes()),
+            SlotsRef::F16(x) | SlotsRef::BF16(x) => put_bytes(out, x, |x| x.to_le_bytes()),
+            SlotsRef::Fp8E4M3(x) => out.copy_from_slice(x),
+            SlotsRef::Int8 { q, scales } => {
+                let (a, b) = out.split_at_mut(scales.len() * 4);
+                put_bytes(a, scales, |x| x.to_le_bytes());
+                put_bytes(b, q, |x| x.to_le_bytes());
+            }
+            SlotsRef::Int4 { packed, scales, .. } | SlotsRef::TurboInt4 { packed, scales, .. } => {
+                let (a, b) = out.split_at_mut(scales.len() * 4);
+                put_bytes(a, scales, |x| x.to_le_bytes());
+                b.copy_from_slice(packed);
+            }
+        }
+        Ok(())
+    }
+
+    fn blocks_from_bytes(
         &mut self,
-        block: BlockId,
-        payload: &[u8],
-        scales: &[u8],
-    ) -> Result<(), StorageError> {
-        self.import_block_raw(block, payload, scales)
+        blocks: &[BlockId],
+        source: &dyn BlockSource,
+        threads: usize,
+    ) -> Result<usize, StorageError> {
+        if blocks.is_empty() {
+            return Ok(0);
+        }
+        let (be, bytes, hd) = (self.layout.block_elems(), self.block_bytes(), self.head_dim);
+        let mut place = vec![usize::MAX; self.layout.num_blocks];
+        for (i, &b) in blocks.iter().enumerate() {
+            let at = &mut place[self.layout.check_block(b)?];
+            if *at != usize::MAX {
+                return Err(StorageError::Unsupported("the same block twice".into()));
+            }
+            *at = i;
+        }
+        let map_place = |(b, part)| (place[b], part);
+        let mut parts: Vec<(usize, BlockPart<'_>)> = match &mut self.data {
+            Buf::F32(d) => d
+                .chunks_exact_mut(be)
+                .map(BlockPart::F32)
+                .enumerate()
+                .map(map_place)
+                .collect(),
+            Buf::F16(d) | Buf::BF16(d) => d
+                .chunks_exact_mut(be)
+                .map(BlockPart::Half)
+                .enumerate()
+                .map(map_place)
+                .collect(),
+            Buf::Fp8E4M3(d) => d
+                .chunks_exact_mut(be)
+                .map(BlockPart::Byte)
+                .enumerate()
+                .map(map_place)
+                .collect(),
+            Buf::Int8 { q, scales } => q
+                .chunks_exact_mut(be)
+                .zip(scales.chunks_exact_mut(be / hd))
+                .map(|(q, s)| BlockPart::Int8(q, s))
+                .enumerate()
+                .map(map_place)
+                .collect(),
+            Buf::Int4 { packed, scales } | Buf::TurboInt4 { packed, scales } => packed
+                .chunks_exact_mut(be / 2)
+                .zip(scales.chunks_exact_mut(be / hd))
+                .map(|(p, s)| BlockPart::Int4(p, s))
+                .enumerate()
+                .map(map_place)
+                .collect(),
+        };
+        parts.retain(|(i, _)| *i != usize::MAX);
+        parts.sort_unstable_by_key(|(i, _)| *i);
+        let good: Vec<_> = blocks.iter().map(|_| AtomicBool::new(false)).collect();
+        let todo = Mutex::new(parts.into_iter());
+        let work = || loop {
+            let next = todo.lock().unwrap_or_else(|e| e.into_inner()).next();
+            let Some((i, mut part)) = next else { return };
+            let mut at = 0usize;
+            let ok = source.read_block(i, &mut |b| {
+                part.put(at, b);
+                at += b.len();
+            });
+            good[i].store(ok && at == bytes, Ordering::Relaxed);
+        };
+        let n_threads = threads.max(1).min(blocks.len());
+        if n_threads <= 1 {
+            work();
+        } else {
+            std::thread::scope(|s| {
+                for _ in 1..n_threads {
+                    s.spawn(work);
+                }
+                work();
+            });
+        }
+        Ok(good.iter().take_while(|g| g.load(Ordering::Relaxed)).count())
     }
 
     fn write_slots_prechecked(
@@ -769,6 +944,66 @@ impl KvStorage for CpuKvStorage {
 }
 
 #[inline]
+fn put_bytes<T: Copy, const N: usize>(dst: &mut [u8], src: &[T], to_le: impl Fn(T) -> [u8; N]) {
+    for (out, &x) in dst.as_chunks_mut::<N>().0.iter_mut().zip(src) {
+        *out = to_le(x);
+    }
+}
+
+#[inline]
+fn from_bytes<T, const N: usize>(dst: &mut [T], src: &[u8], from_le: impl Fn([u8; N]) -> T) {
+    for (out, &chunk) in dst.iter_mut().zip(src.as_chunks::<N>().0) {
+        *out = from_le(chunk);
+    }
+}
+
+enum BlockPart<'a> {
+    F32(&'a mut [f32]),
+    Half(&'a mut [u16]),
+    Byte(&'a mut [u8]),
+    Int8(&'a mut [i8], &'a mut [f32]),
+    Int4(&'a mut [u8], &'a mut [f32]),
+}
+
+impl BlockPart<'_> {
+    fn put(&mut self, at: usize, b: &[u8]) {
+        match self {
+            BlockPart::F32(x) => from_bytes(x.get_mut(at / 4..).unwrap_or_default(), b, f32::from_le_bytes),
+            BlockPart::Half(x) => from_bytes(x.get_mut(at / 2..).unwrap_or_default(), b, u16::from_le_bytes),
+            BlockPart::Byte(x) => {
+                if let Some(dst) = x.get_mut(at..at + b.len()) {
+                    dst.copy_from_slice(b);
+                }
+            }
+            BlockPart::Int8(q, scales) => {
+                let s_bytes = scales.len() * 4;
+                let (s, c) = b.split_at(b.len().min(s_bytes.saturating_sub(at)));
+                from_bytes(
+                    scales.get_mut(at / 4..).unwrap_or_default(),
+                    s,
+                    f32::from_le_bytes,
+                );
+                let q_at = (at + s.len()).saturating_sub(s_bytes);
+                from_bytes(q.get_mut(q_at..).unwrap_or_default(), c, i8::from_le_bytes);
+            }
+            BlockPart::Int4(packed, scales) => {
+                let s_bytes = scales.len() * 4;
+                let (s, p) = b.split_at(b.len().min(s_bytes.saturating_sub(at)));
+                from_bytes(
+                    scales.get_mut(at / 4..).unwrap_or_default(),
+                    s,
+                    f32::from_le_bytes,
+                );
+                let p_at = (at + s.len()).saturating_sub(s_bytes);
+                if let Some(dst) = packed.get_mut(p_at..p_at + p.len()) {
+                    dst.copy_from_slice(p);
+                }
+            }
+        }
+    }
+}
+
+#[inline]
 fn copy_buf_within(data: &mut Buf, from: usize, to: usize, n: usize, hd: usize) {
     match data {
         Buf::F32(x) => x.copy_within(from..from + n, to),
@@ -778,7 +1013,7 @@ fn copy_buf_within(data: &mut Buf, from: usize, to: usize, n: usize, hd: usize) 
             q.copy_within(from..from + n, to);
             scales.copy_within(from / hd..(from + n) / hd, to / hd);
         }
-        Buf::Int4 { packed, scales } => {
+        Buf::Int4 { packed, scales } | Buf::TurboInt4 { packed, scales } => {
             packed.copy_within(from / 2..(from + n) / 2, to / 2);
             scales.copy_within(from / hd..(from + n) / hd, to / hd);
         }
