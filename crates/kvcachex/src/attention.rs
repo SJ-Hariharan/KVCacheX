@@ -114,16 +114,17 @@ impl AttentionOptions {
     }
 }
 
-/// Reusable scratch buffers for zero-allocation repeated calls to [`attend_fast`](PagedKvCache::attend_fast).
+/// Reusable scratch buffers for zero-allocation repeated calls to [`attend_fast`](PagedKvCache::attend_fast)
+/// and [`ConcurrentPagedKvCache::attend_fast`](crate::ConcurrentPagedKvCache::attend_fast).
 #[derive(Debug, Default)]
 pub struct AttendScratch {
-    m: Vec<f32>,
-    l: Vec<f32>,
-    scores: Vec<f32>,
-    scores_4: Vec<[f32; 4]>,
-    k_tile: Vec<f32>,
-    v_tile: Vec<f32>,
-    q_rot: Vec<f32>,
+    pub(crate) m: Vec<f32>,
+    pub(crate) l: Vec<f32>,
+    pub(crate) scores: Vec<f32>,
+    pub(crate) scores_4: Vec<[f32; 4]>,
+    pub(crate) k_tile: Vec<f32>,
+    pub(crate) v_tile: Vec<f32>,
+    pub(crate) q_rot: Vec<f32>,
 }
 
 impl AttendScratch {
@@ -743,252 +744,6 @@ fn attend_fused_hnd_tile<F, G>(
     }
 }
 
-// ---- 4-way unrolled auto-vectorizable kernels (100% safe Rust) ------------------------
-
-#[inline]
-fn dot_f32_fast(q: &[f32], k: &[f32]) -> f32 {
-    let (mut s0, mut s1, mut s2, mut s3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
-    let (qc, qr) = q.as_chunks::<4>();
-    let (kc, kr) = k.as_chunks::<4>();
-    for (a, b) in qc.iter().zip(kc) {
-        s0 += a[0] * b[0];
-        s1 += a[1] * b[1];
-        s2 += a[2] * b[2];
-        s3 += a[3] * b[3];
-    }
-    let mut sum = (s0 + s1) + (s2 + s3);
-    for (&a, &b) in qr.iter().zip(kr) {
-        sum += a * b;
-    }
-    sum
-}
-
-#[inline]
-fn axpy_f32_fast(acc: &mut [f32], v: &[f32], w: f32) {
-    let (ac, ar) = acc.as_chunks_mut::<4>();
-    let (vc, vr) = v.as_chunks::<4>();
-    for (a, b) in ac.iter_mut().zip(vc) {
-        a[0] += w * b[0];
-        a[1] += w * b[1];
-        a[2] += w * b[2];
-        a[3] += w * b[3];
-    }
-    for (a, &b) in ar.iter_mut().zip(vr) {
-        *a += w * b;
-    }
-}
-
-#[inline]
-fn dot_f16_lut(q: &[f32], k: &[u16], lut: &[f32; 65536]) -> f32 {
-    let (mut s0, mut s1, mut s2, mut s3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
-    let (qc, qr) = q.as_chunks::<4>();
-    let (kc, kr) = k.as_chunks::<4>();
-    for (a, b) in qc.iter().zip(kc) {
-        s0 += a[0] * lut[b[0] as usize];
-        s1 += a[1] * lut[b[1] as usize];
-        s2 += a[2] * lut[b[2] as usize];
-        s3 += a[3] * lut[b[3] as usize];
-    }
-    let mut sum = (s0 + s1) + (s2 + s3);
-    for (&a, &b) in qr.iter().zip(kr) {
-        sum += a * lut[b as usize];
-    }
-    sum
-}
-
-#[inline]
-fn axpy_f16_lut(acc: &mut [f32], v: &[u16], w: f32, lut: &[f32; 65536]) {
-    let (ac, ar) = acc.as_chunks_mut::<4>();
-    let (vc, vr) = v.as_chunks::<4>();
-    for (a, b) in ac.iter_mut().zip(vc) {
-        a[0] += w * lut[b[0] as usize];
-        a[1] += w * lut[b[1] as usize];
-        a[2] += w * lut[b[2] as usize];
-        a[3] += w * lut[b[3] as usize];
-    }
-    for (a, &b) in ar.iter_mut().zip(vr) {
-        *a += w * lut[b as usize];
-    }
-}
-
-#[inline]
-fn dot_bf16_fast(q: &[f32], k: &[u16]) -> f32 {
-    let (mut s0, mut s1, mut s2, mut s3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
-    let (qc, qr) = q.as_chunks::<4>();
-    let (kc, kr) = k.as_chunks::<4>();
-    for (a, b) in qc.iter().zip(kc) {
-        s0 += a[0] * f32::from_bits((b[0] as u32) << 16);
-        s1 += a[1] * f32::from_bits((b[1] as u32) << 16);
-        s2 += a[2] * f32::from_bits((b[2] as u32) << 16);
-        s3 += a[3] * f32::from_bits((b[3] as u32) << 16);
-    }
-    let mut sum = (s0 + s1) + (s2 + s3);
-    for (&a, &b) in qr.iter().zip(kr) {
-        sum += a * f32::from_bits((b as u32) << 16);
-    }
-    sum
-}
-
-#[inline]
-fn axpy_bf16_fast(acc: &mut [f32], v: &[u16], w: f32) {
-    let (ac, ar) = acc.as_chunks_mut::<4>();
-    let (vc, vr) = v.as_chunks::<4>();
-    for (a, b) in ac.iter_mut().zip(vc) {
-        a[0] += w * f32::from_bits((b[0] as u32) << 16);
-        a[1] += w * f32::from_bits((b[1] as u32) << 16);
-        a[2] += w * f32::from_bits((b[2] as u32) << 16);
-        a[3] += w * f32::from_bits((b[3] as u32) << 16);
-    }
-    for (a, &b) in ar.iter_mut().zip(vr) {
-        *a += w * f32::from_bits((b as u32) << 16);
-    }
-}
-
-#[inline]
-fn dot_fp8_lut(q: &[f32], k: &[u8]) -> f32 {
-    let lut = &format::FP8_E4M3_LUT;
-    let (mut s0, mut s1, mut s2, mut s3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
-    let (qc, qr) = q.as_chunks::<4>();
-    let (kc, kr) = k.as_chunks::<4>();
-    for (a, b) in qc.iter().zip(kc) {
-        s0 += a[0] * lut[b[0] as usize];
-        s1 += a[1] * lut[b[1] as usize];
-        s2 += a[2] * lut[b[2] as usize];
-        s3 += a[3] * lut[b[3] as usize];
-    }
-    let mut sum = (s0 + s1) + (s2 + s3);
-    for (&a, &b) in qr.iter().zip(kr) {
-        sum += a * lut[b as usize];
-    }
-    sum
-}
-
-#[inline]
-fn axpy_fp8_lut(acc: &mut [f32], v: &[u8], w: f32) {
-    let lut = &format::FP8_E4M3_LUT;
-    let (ac, ar) = acc.as_chunks_mut::<4>();
-    let (vc, vr) = v.as_chunks::<4>();
-    for (a, b) in ac.iter_mut().zip(vc) {
-        a[0] += w * lut[b[0] as usize];
-        a[1] += w * lut[b[1] as usize];
-        a[2] += w * lut[b[2] as usize];
-        a[3] += w * lut[b[3] as usize];
-    }
-    for (a, &b) in ar.iter_mut().zip(vr) {
-        *a += w * lut[b as usize];
-    }
-}
-
-/// Fused int8 dot product: applies `scale` ONCE per head vector.
-#[inline]
-fn dot_int8_fused(q: &[f32], k_codes: &[i8], scale: f32) -> f32 {
-    let (mut s0, mut s1, mut s2, mut s3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
-    let (qc, qr) = q.as_chunks::<4>();
-    let (kc, kr) = k_codes.as_chunks::<4>();
-    for (a, b) in qc.iter().zip(kc) {
-        s0 += a[0] * (b[0] as f32);
-        s1 += a[1] * (b[1] as f32);
-        s2 += a[2] * (b[2] as f32);
-        s3 += a[3] * (b[3] as f32);
-    }
-    let mut sum = (s0 + s1) + (s2 + s3);
-    for (&a, &b) in qr.iter().zip(kr) {
-        sum += a * (b as f32);
-    }
-    sum * scale
-}
-
-/// Fused int8 axpy: caller passes `w = exp_weight * scale` so scale is applied once.
-#[inline]
-fn axpy_int8_fused(acc: &mut [f32], v_codes: &[i8], weight_times_scale: f32) {
-    let (ac, ar) = acc.as_chunks_mut::<4>();
-    let (vc, vr) = v_codes.as_chunks::<4>();
-    for (a, b) in ac.iter_mut().zip(vc) {
-        a[0] += weight_times_scale * (b[0] as f32);
-        a[1] += weight_times_scale * (b[1] as f32);
-        a[2] += weight_times_scale * (b[2] as f32);
-        a[3] += weight_times_scale * (b[3] as f32);
-    }
-    for (a, &b) in ar.iter_mut().zip(vr) {
-        *a += weight_times_scale * (b as f32);
-    }
-}
-
-/// Fused int4 dot product: unpacks 2 nibbles/byte, applies `scale` ONCE per head vector.
-#[inline]
-fn dot_int4_fused(q: &[f32], k_packed: &[u8], scale: f32) -> f32 {
-    let (mut s0, mut s1) = (0.0f32, 0.0f32);
-    for (qp, &byte) in q.as_chunks::<2>().0.iter().zip(k_packed) {
-        let q0 = ((byte & 0x0f) as i8 - 7) as f32;
-        let q1 = ((byte >> 4) as i8 - 7) as f32;
-        s0 += qp[0] * q0;
-        s1 += qp[1] * q1;
-    }
-    (s0 + s1) * scale
-}
-
-/// Fused int4 axpy: caller passes `w = exp_weight * scale`.
-#[inline]
-fn axpy_int4_fused(acc: &mut [f32], v_packed: &[u8], weight_times_scale: f32) {
-    for (ap, &byte) in acc.as_chunks_mut::<2>().0.iter_mut().zip(v_packed) {
-        let q0 = ((byte & 0x0f) as i8 - 7) as f32;
-        let q1 = ((byte >> 4) as i8 - 7) as f32;
-        ap[0] += weight_times_scale * q0;
-        ap[1] += weight_times_scale * q1;
-    }
-}
-
-#[inline]
-fn dot_slots_ref(
-    q: &[f32],
-    ref_: SlotsRef<'_>,
-    vec_idx: usize,
-    hd: usize,
-    f16_table: Option<&[f32; 65536]>,
-) -> f32 {
-    let off = vec_idx * hd;
-    match ref_ {
-        SlotsRef::F32(x) => dot_f32_fast(q, &x[off..off + hd]),
-        SlotsRef::F16(x) => dot_f16_lut(q, &x[off..off + hd], f16_table.unwrap()),
-        SlotsRef::BF16(x) => dot_bf16_fast(q, &x[off..off + hd]),
-        SlotsRef::Fp8E4M3(x) => dot_fp8_lut(q, &x[off..off + hd]),
-        SlotsRef::Int8 { q: codes, scales } => dot_int8_fused(q, &codes[off..off + hd], scales[vec_idx]),
-        SlotsRef::Int4 { packed, scales, .. } | SlotsRef::TurboInt4 { packed, scales, .. } => {
-            let phd = hd / 2;
-            dot_int4_fused(q, &packed[vec_idx * phd..(vec_idx + 1) * phd], scales[vec_idx])
-        }
-    }
-}
-
-#[inline]
-fn axpy_slots_ref(
-    acc: &mut [f32],
-    ref_: SlotsRef<'_>,
-    vec_idx: usize,
-    hd: usize,
-    w: f32,
-    f16_table: Option<&[f32; 65536]>,
-) {
-    let off = vec_idx * hd;
-    match ref_ {
-        SlotsRef::F32(x) => axpy_f32_fast(acc, &x[off..off + hd], w),
-        SlotsRef::F16(x) => axpy_f16_lut(acc, &x[off..off + hd], w, f16_table.unwrap()),
-        SlotsRef::BF16(x) => axpy_bf16_fast(acc, &x[off..off + hd], w),
-        SlotsRef::Fp8E4M3(x) => axpy_fp8_lut(acc, &x[off..off + hd], w),
-        SlotsRef::Int8 { q: codes, scales } => {
-            axpy_int8_fused(acc, &codes[off..off + hd], w * scales[vec_idx])
-        }
-        SlotsRef::Int4 { packed, scales, .. } | SlotsRef::TurboInt4 { packed, scales, .. } => {
-            let phd = hd / 2;
-            axpy_int4_fused(
-                acc,
-                &packed[vec_idx * phd..(vec_idx + 1) * phd],
-                w * scales[vec_idx],
-            )
-        }
-    }
-}
-
 /// Computes the disjoint key intervals `[start..end)` that query at `qpos` attends.
 #[inline]
 fn query_intervals(qpos: usize, p: &AttentionParams, sink_tokens: usize) -> [(usize, usize); 2] {
@@ -1101,8 +856,8 @@ impl<S: KvStorage> PagedKvCache<S> {
     }
 }
 
-/// Evaluates one single-block `CpuKvStorage` unit at logical sequence offset `run_lo..run_lo+run`
-/// for `ConcurrentPagedKvCache::attend_fast`.
+/// Accumulates one single-block `CpuKvStorage` unit at logical sequence offset `run_lo..run_lo+run`
+/// directly into `(out, m, l)` using the same zero-copy SIMD/GQA-4 tiled kernel as `PagedKvCache::attend_fast`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn attend_fast_single_unit(
     storage: &CpuKvStorage,
@@ -1116,6 +871,9 @@ pub(crate) fn attend_fast_single_unit(
     m: &mut [f32],
     l: &mut [f32],
     scores: &mut [f32],
+    scores_4: &mut [[f32; 4]],
+    k_tile: &mut [f32],
+    v_tile: &mut [f32],
     opts: &AttentionOptions,
 ) -> Result<AttentionStats, StorageError> {
     let p = &opts.params;
@@ -1127,10 +885,6 @@ pub(crate) fn attend_fast_single_unit(
     let f16_table = (storage.format() == crate::StorageFormat::F16).then(format::f16_lut);
     let run_hi = run_lo + run;
     let b0 = crate::pool::BlockId::physical(0);
-
-    m.fill(f32::NEG_INFINITY);
-    l.fill(0.0);
-    out.fill(0.0);
 
     for kvh in 0..nkv {
         let h0 = kvh * group;
@@ -1146,51 +900,273 @@ pub(crate) fn attend_fast_single_unit(
             BlockOrder::Nhd => kvh,
             BlockOrder::Hnd => 0,
         };
-        for i in 0..n {
-            let qpos = start + i;
-            let intervals = query_intervals(qpos, p, opts.sink_tokens);
-            for (iv_lo, iv_hi) in intervals {
-                let lo = iv_lo.max(run_lo);
-                let hi = iv_hi.min(run_hi);
-                if lo >= hi {
-                    continue;
-                }
-                let count = hi - lo;
-                for h in h0..h0 + group {
-                    let st = i * nh + h;
-                    let qv = &q[st * hd..(st + 1) * hd];
-                    let mut run_max = f32::NEG_INFINITY;
-                    for (t, sc) in scores.iter_mut().enumerate().take(count) {
-                        let j = lo + t;
-                        let vec_idx = (j - run_lo) * stride + head_off;
-                        let raw = dot_slots_ref(qv, k_ref, vec_idx, hd, f16_table) * p.scale;
-                        let s = softcap(raw, opts.logit_softcap);
-                        *sc = s;
-                        run_max = run_max.max(s);
-                    }
-                    let new_m = m[st].max(run_max);
-                    let acc = &mut out[st * hd..(st + 1) * hd];
-                    if m[st] != f32::NEG_INFINITY && new_m != m[st] {
-                        let c = (m[st] - new_m).exp();
-                        l[st] *= c;
-                        acc.iter_mut().for_each(|a| *a *= c);
-                    }
-                    m[st] = new_m;
-                    for (t, &sc) in scores.iter().enumerate().take(count) {
-                        let j = lo + t;
-                        let e = (sc - new_m).exp();
-                        l[st] += e;
-                        let vec_idx = (j - run_lo) * stride + head_off;
-                        axpy_slots_ref(acc, v_ref, vec_idx, hd, e, f16_table);
-                    }
-                }
-            }
-        }
+        attend_one_block_ref(
+            k_ref, v_ref, stride, head_off, run_lo, run_hi, run, start, n, h0, group, nh, hd, opts,
+            f16_table, q, out, m, l, scores, scores_4, k_tile, v_tile,
+        );
     }
     Ok(AttentionStats {
         block_reads: 1,
         positions_read: run,
     })
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn attend_one_block_ref(
+    k_ref: SlotsRef<'_>,
+    v_ref: SlotsRef<'_>,
+    stride: usize,
+    head_off: usize,
+    run_lo: usize,
+    run_hi: usize,
+    run: usize,
+    start: usize,
+    n: usize,
+    h0: usize,
+    group: usize,
+    nh: usize,
+    hd: usize,
+    opts: &AttentionOptions,
+    f16_table: Option<&'static [f32; 65536]>,
+    q: &[f32],
+    out: &mut [f32],
+    m: &mut [f32],
+    l: &mut [f32],
+    scores: &mut [f32],
+    scores_4: &mut [[f32; 4]],
+    k_tile: &mut [f32],
+    v_tile: &mut [f32],
+) {
+    let p = &opts.params;
+    if stride == 1 && head_off == 0 {
+        if let (SlotsRef::F32(kf), SlotsRef::F32(vf)) = (k_ref, v_ref) {
+            attend_f32_tile(
+                kf,
+                vf,
+                run_lo,
+                run_hi,
+                start,
+                n,
+                h0,
+                group,
+                nh,
+                hd,
+                p.scale,
+                opts.logit_softcap,
+                p,
+                opts.sink_tokens,
+                q,
+                out,
+                m,
+                l,
+                scores,
+                scores_4,
+            );
+            return;
+        }
+        #[cfg(feature = "simd")]
+        if group >= 4 && group.is_multiple_of(4) {
+            match (k_ref, v_ref) {
+                (SlotsRef::F16(kh), SlotsRef::F16(vh)) => {
+                    attend_fused_hnd_tile(
+                        run_lo,
+                        run_hi,
+                        start,
+                        n,
+                        h0,
+                        group,
+                        nh,
+                        hd,
+                        p.scale,
+                        opts.logit_softcap,
+                        p,
+                        opts.sink_tokens,
+                        q,
+                        out,
+                        m,
+                        l,
+                        scores_4,
+                        |q0, q1, q2, q3, t| crate::simd::dot4_f16(q0, q1, q2, q3, &kh[t * hd..(t + 1) * hd]),
+                        |o0, o1, o2, o3, t, w0, w1, w2, w3| {
+                            crate::simd::axpy4_f16(o0, o1, o2, o3, &vh[t * hd..(t + 1) * hd], w0, w1, w2, w3);
+                        },
+                    );
+                    return;
+                }
+                (SlotsRef::BF16(kb), SlotsRef::BF16(vb)) => {
+                    attend_fused_hnd_tile(
+                        run_lo,
+                        run_hi,
+                        start,
+                        n,
+                        h0,
+                        group,
+                        nh,
+                        hd,
+                        p.scale,
+                        opts.logit_softcap,
+                        p,
+                        opts.sink_tokens,
+                        q,
+                        out,
+                        m,
+                        l,
+                        scores_4,
+                        |q0, q1, q2, q3, t| crate::simd::dot4_bf16(q0, q1, q2, q3, &kb[t * hd..(t + 1) * hd]),
+                        |o0, o1, o2, o3, t, w0, w1, w2, w3| {
+                            crate::simd::axpy4_bf16(
+                                o0,
+                                o1,
+                                o2,
+                                o3,
+                                &vb[t * hd..(t + 1) * hd],
+                                w0,
+                                w1,
+                                w2,
+                                w3,
+                            );
+                        },
+                    );
+                    return;
+                }
+                (SlotsRef::Int8 { q: kq, scales: ks }, SlotsRef::Int8 { q: vq, scales: vs }) => {
+                    attend_fused_hnd_tile(
+                        run_lo,
+                        run_hi,
+                        start,
+                        n,
+                        h0,
+                        group,
+                        nh,
+                        hd,
+                        p.scale,
+                        opts.logit_softcap,
+                        p,
+                        opts.sink_tokens,
+                        q,
+                        out,
+                        m,
+                        l,
+                        scores_4,
+                        |q0, q1, q2, q3, t| {
+                            let d = crate::simd::dot4_int8(q0, q1, q2, q3, &kq[t * hd..(t + 1) * hd]);
+                            let s = ks[t];
+                            [d[0] * s, d[1] * s, d[2] * s, d[3] * s]
+                        },
+                        |o0, o1, o2, o3, t, w0, w1, w2, w3| {
+                            let s = vs[t];
+                            crate::simd::axpy4_int8(
+                                o0,
+                                o1,
+                                o2,
+                                o3,
+                                &vq[t * hd..(t + 1) * hd],
+                                w0 * s,
+                                w1 * s,
+                                w2 * s,
+                                w3 * s,
+                            );
+                        },
+                    );
+                    return;
+                }
+                (
+                    SlotsRef::Int4 {
+                        packed: kp,
+                        scales: ks,
+                        ..
+                    },
+                    SlotsRef::Int4 {
+                        packed: vp,
+                        scales: vs,
+                        ..
+                    },
+                )
+                | (
+                    SlotsRef::TurboInt4 {
+                        packed: kp,
+                        scales: ks,
+                        ..
+                    },
+                    SlotsRef::TurboInt4 {
+                        packed: vp,
+                        scales: vs,
+                        ..
+                    },
+                ) => {
+                    let phd = hd / 2;
+                    attend_fused_hnd_tile(
+                        run_lo,
+                        run_hi,
+                        start,
+                        n,
+                        h0,
+                        group,
+                        nh,
+                        hd,
+                        p.scale,
+                        opts.logit_softcap,
+                        p,
+                        opts.sink_tokens,
+                        q,
+                        out,
+                        m,
+                        l,
+                        scores_4,
+                        |q0, q1, q2, q3, t| {
+                            let d = crate::simd::dot4_int4(q0, q1, q2, q3, &kp[t * phd..(t + 1) * phd]);
+                            let s = ks[t];
+                            [d[0] * s, d[1] * s, d[2] * s, d[3] * s]
+                        },
+                        |o0, o1, o2, o3, t, w0, w1, w2, w3| {
+                            let s = vs[t];
+                            crate::simd::axpy4_int4(
+                                o0,
+                                o1,
+                                o2,
+                                o3,
+                                &vp[t * phd..(t + 1) * phd],
+                                w0 * s,
+                                w1 * s,
+                                w2 * s,
+                                w3 * s,
+                            );
+                        },
+                    );
+                    return;
+                }
+                _ => {}
+            }
+        }
+    }
+    let tile_len = run * hd;
+    let kt = &mut k_tile[..tile_len];
+    let vt = &mut v_tile[..tile_len];
+    decode_head_tile(k_ref, kt, run, hd, stride, head_off, f16_table);
+    decode_head_tile(v_ref, vt, run, hd, stride, head_off, f16_table);
+    attend_f32_tile(
+        kt,
+        vt,
+        run_lo,
+        run_hi,
+        start,
+        n,
+        h0,
+        group,
+        nh,
+        hd,
+        p.scale,
+        opts.logit_softcap,
+        p,
+        opts.sink_tokens,
+        q,
+        out,
+        m,
+        l,
+        scores,
+        scores_4,
+    );
 }
 
 /// Core zero-copy fast attention over a block slice for a single `(kv_head_range, block_range)`.

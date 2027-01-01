@@ -942,8 +942,29 @@ impl CacheManager {
     /// block or the tail block is cached after a truncation; see [`BlockCopy`]).
     pub fn append_tokens(&mut self, seq: SeqId, tokens: &[u32]) -> Result<Vec<BlockCopy>, CacheError> {
         let bs = self.bs();
+        let idx_slot = self.seq_slot_idx(seq)?;
+        // Ultra-fast decode hot path: 1 token appending into an exclusive, uncached partial tail block.
+        if tokens.len() == 1 {
+            let SeqSlot::Occupied { seq: s, .. } = &mut self.slots[idx_slot] else {
+                unreachable!("validated");
+            };
+            let len = s.tokens.len();
+            let rem = len % bs;
+            if rem != 0 {
+                if let Some(&last) = s.blocks.as_slice().last() {
+                    let tail_idx = last.index();
+                    if self.pool.ref_count(tail_idx) == 1 && !self.pool.is_cached(tail_idx) {
+                        s.tokens.make_mut().push(tokens[0]);
+                        self.pool.set_filled(tail_idx, (rem + 1) as u32);
+                        return Ok(Vec::new());
+                    }
+                }
+            }
+        }
         let (len, tail_partial_immutable, new_blocks, priority) = {
-            let s = self.seq(seq)?;
+            let SeqSlot::Occupied { seq: s, .. } = &self.slots[idx_slot] else {
+                unreachable!("validated");
+            };
             let len = s.tokens.len();
             let tail_immutable = len % bs != 0
                 && s.blocks.as_slice().last().is_some_and(|b| {
@@ -1137,7 +1158,8 @@ impl CacheManager {
             let idx = bid.index();
             let toks = &tokens[b * bs..(b + 1) * bs];
             let was_cached = pool.is_cached(idx);
-            last_cid = pool.register(idx, ns, last_cid, toks);
+            let parent_hint = (b > 0).then(|| blocks[b - 1].index());
+            last_cid = pool.register_with_parent_hint(idx, ns, last_cid, parent_hint, toks);
             if !was_cached && pool.is_cached(idx) {
                 reg_delta += 1;
             }
@@ -1146,7 +1168,10 @@ impl CacheManager {
         counters.blocks_registered += reg_delta;
         s.last_cid = last_cid;
         s.published_blocks = full;
-        if full >= 2 {
+        // Record a fast `memcmp` PrefixRun on multi-block prefill publications (`full - pub_before >= 2`).
+        // Single-block decode boundaries stay O(1) with zero PrefixRun reallocations and never overwrite
+        // hot shared system-prompt runs with unique decode tails.
+        if full >= 2 && full - pub_before >= 2 {
             pool.record_prefix_run_from_block_ids(ns, &blocks[..full], pub_cids, &tokens[..full * bs]);
         }
         Ok(())

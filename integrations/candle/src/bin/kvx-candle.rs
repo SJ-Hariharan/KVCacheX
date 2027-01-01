@@ -121,7 +121,7 @@ const USAGE: &str = "usage:
                    [--warmup N] [--reps N] [--block-size N] [--kv-blocks N|min] [--json PATH]
   kvx-candle quality [--gen N] [--block-size N] [--json PATH]
 common: [--model PATH] [--tokenizer PATH] [--device cpu|cuda] [--attention paged|gather]
-        [--kv-format f32|f16|bf16|int8] [--host-tier BLOCKS]
+        [--kv-format f32|f16|bf16|fp8-e4m3|int8|int4|turbo-int4] [--host-tier BLOCKS]
   defaults: models/stories15M.bin, models/tokenizer.bin, cpu, f32, no host tier; cuda needs
   --features cuda. --attention: how KVCacheX's engine reads K/V: in place through the block
   table (paged: the CUDA kernel, or KVCacheX's CPU reference) or gathered into a dense buffer
@@ -157,8 +157,9 @@ struct KvOpts {
 impl KvOpts {
     fn parse(args: &Args) -> std::result::Result<Self, String> {
         let format = args.str("kv-format", "f32");
-        let format = StorageFormat::parse(&format)
-            .ok_or_else(|| format!("unknown --kv-format {format} (f32|f16|bf16|int8)"))?;
+        let format = StorageFormat::parse(&format).ok_or_else(|| {
+            format!("unknown --kv-format {format} (f32|f16|bf16|fp8-e4m3|int8|int4|turbo-int4)")
+        })?;
         Ok(KvOpts {
             paged: parse_attention(args)?,
             format,
@@ -978,7 +979,10 @@ fn quality(args: &Args) -> std::result::Result<(), String> {
         variant(StorageFormat::F32, true),
         variant(StorageFormat::F16, true),
         variant(StorageFormat::BF16, true),
+        variant(StorageFormat::Fp8E4M3, true),
         variant(StorageFormat::Int8, true),
+        variant(StorageFormat::Int4, true),
+        variant(StorageFormat::TurboInt4, true),
     ];
     let mut out = Vec::new();
     for opts in &variants {

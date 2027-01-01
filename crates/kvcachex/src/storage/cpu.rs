@@ -163,9 +163,9 @@ impl CpuKvStorage {
                 }
             }
             StorageFormat::TurboInt4 => {
-                if head_dim < 2 || !head_dim.is_power_of_two() || !layout.width.is_multiple_of(head_dim) {
+                if head_dim < 2 || !head_dim.is_multiple_of(2) || !layout.width.is_multiple_of(head_dim) {
                     return Err(StorageError::Unsupported(format!(
-                        "turbo-int4 storage requires power-of-two head_dim >= 2 dividing token width (got head_dim={head_dim}, width={})",
+                        "turbo-int4 storage requires even head_dim >= 2 dividing token width (got head_dim={head_dim}, width={})",
                         layout.width
                     )));
                 }

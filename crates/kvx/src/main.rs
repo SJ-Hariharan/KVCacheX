@@ -1,14 +1,18 @@
 //! `kvx`: KVCacheX command-line tool.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 mod bench;
 mod bench_v2;
 #[cfg(feature = "cuda")]
 mod gpu;
+mod mem_audit;
 mod sim;
 mod util;
 mod workload;
+
+#[global_allocator]
+static ALLOC: mem_audit::CountingAlloc = mem_audit::CountingAlloc;
 
 use std::fmt::Write as _;
 use std::path::Path;

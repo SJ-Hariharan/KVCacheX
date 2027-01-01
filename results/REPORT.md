@@ -151,24 +151,24 @@ Timer overhead (empty closure): p50 0 ns, p99 42 ns. Not subtracted.
 
 | operation | n | mean ns | p50 ns | p95 ns | p99 ns | max ns | description |
 |---|---:|---:|---:|---:|---:|---:|---|
-| create_512 | 5120 | 173 | 125 | 292 | 834 | 6167 | create a 512-token unique prompt (prefix caching off); 256 live seqs per rep |
-| release_512 | 5120 | 77 | 83 | 84 | 292 | 417 | release a 512-token sequence, tail-first (prefix caching off) |
-| create_512_miss+prefix | 5120 | 198 | 167 | 375 | 709 | 5542 | create a 512-token unique prompt (prefix caching on); 256 live seqs per rep |
-| release_512+prefix | 5120 | 172 | 167 | 208 | 542 | 2042 | release a 512-token sequence, tail-first (prefix caching on) |
-| create_1088_hit1024 | 5120 | 378 | 334 | 500 | 750 | 12542 | create 1024 shared + 64 unique tokens; 64 of 68 blocks served from prefix cache |
-| decode_append_1 | 327680 | 45 | 41 | 250 | 292 | 70666 | append 1 token + mark_computed, 256 live seqs x 64 rounds (prefix caching on) |
-| fork_1024 | 5120 | 59 | 42 | 84 | 291 | 875 | fork a fully computed 1024-token sequence (64 block refs) |
-| baseline_reserve | 5120 | 206 | 208 | 375 | 375 | 459 | contiguous first-fit reserve, 256 live extents with holes (baseline) |
+| create_512 | 5120 | 183 | 125 | 333 | 1042 | 18209 | create a 512-token unique prompt (prefix caching off); 256 live seqs per rep |
+| release_512 | 5120 | 79 | 83 | 84 | 292 | 1083 | release a 512-token sequence, tail-first (prefix caching off) |
+| create_512_miss+prefix | 5120 | 215 | 167 | 417 | 792 | 7958 | create a 512-token unique prompt (prefix caching on); 256 live seqs per rep |
+| release_512+prefix | 5120 | 176 | 167 | 208 | 625 | 4417 | release a 512-token sequence, tail-first (prefix caching on) |
+| create_1088_hit1024 | 5120 | 380 | 334 | 500 | 833 | 1709 | create 1024 shared + 64 unique tokens; 64 of 68 blocks served from prefix cache |
+| decode_append_1 | 327680 | 31 | 41 | 42 | 125 | 69375 | append 1 token + mark_computed, 256 live seqs x 64 rounds (prefix caching on) |
+| fork_1024 | 5120 | 66 | 42 | 84 | 292 | 3167 | fork a fully computed 1024-token sequence (64 block refs) |
+| baseline_reserve | 5120 | 204 | 208 | 375 | 375 | 5750 | contiguous first-fit reserve, 256 live extents with holes (baseline) |
 
 SharedCacheManager throughput (11 ops per cycle; *per-op* locks each op, *batched* locks once per cycle):
 
 | threads | locking | ops/s mean | stdev | min | max |
 |---:|---|---:|---:|---:|---:|
-| 1 | per-op | 27873966 | 799569 | 25675949 | 28613234 |
-| 2 | per-op | 17256842 | 521266 | 16655626 | 18571607 |
-| 4 | per-op | 9517986 | 287816 | 8943808 | 9966448 |
-| 8 | per-op | 6177248 | 186338 | 5885295 | 6508214 |
-| 1 | batched | 32390854 | 460416 | 31613011 | 33000033 |
-| 2 | batched | 22086103 | 1322120 | 19602383 | 24778263 |
-| 4 | batched | 8279956 | 533489 | 7446190 | 9474506 |
-| 8 | batched | 8024715 | 419873 | 6767647 | 8829782 |
+| 1 | per-op | 30237743 | 1001566 | 27915806 | 31176222 |
+| 2 | per-op | 17974535 | 802331 | 16716798 | 19584576 |
+| 4 | per-op | 8189367 | 418989 | 7275257 | 9082387 |
+| 8 | per-op | 6168061 | 200303 | 5843374 | 6532541 |
+| 1 | batched | 35846425 | 746412 | 34090874 | 36951501 |
+| 2 | batched | 25050777 | 1473214 | 22885378 | 27100555 |
+| 4 | batched | 8991891 | 463338 | 8204268 | 10240447 |
+| 8 | batched | 7974895 | 241729 | 7627399 | 8401272 |

@@ -22,13 +22,18 @@ use crate::pool::BlockId;
 use crate::stats::CacheStats;
 use crate::storage::{BlockOrder, CpuKvStorage, KvStorage, StorageError, StorageFormat};
 
+/// 128-byte cache-line-aligned wrapper preventing false sharing across per-block locks.
+#[derive(Debug)]
+#[repr(align(128))]
+struct CachePadded<T>(T);
+
 /// Fine-grained multi-threaded CPU paged KV cache.
 #[derive(Debug)]
 pub struct ConcurrentPagedKvCache {
     manager: RwLock<CacheManager>,
     registry: RwLock<Option<NamespaceRegistry>>,
-    /// One independent single-block `CpuKvStorage` behind its own `RwLock` per physical block.
-    blocks: Vec<RwLock<CpuKvStorage>>,
+    /// One independent cache-line-padded single-block `CpuKvStorage` behind its own `RwLock`.
+    blocks: Vec<CachePadded<RwLock<CpuKvStorage>>>,
     format: StorageFormat,
     order: BlockOrder,
     width: usize,
@@ -57,13 +62,13 @@ impl ConcurrentPagedKvCache {
         }
         let mut blocks = Vec::with_capacity(cfg.num_blocks as usize);
         for _ in 0..cfg.num_blocks {
-            blocks.push(RwLock::new(CpuKvStorage::try_with_options(
+            blocks.push(CachePadded(RwLock::new(CpuKvStorage::try_with_options(
                 geom,
                 cfg.block_size,
                 1,
                 format,
                 order,
-            )?));
+            )?)));
         }
         Ok(ConcurrentPagedKvCache {
             manager: RwLock::new(CacheManager::new(cfg)),
@@ -151,10 +156,10 @@ impl ConcurrentPagedKvCache {
             let (s_idx, d_idx) = (c.src.index() as usize, c.dst.index() as usize);
             debug_assert_ne!(s_idx, d_idx);
             let (raw_payload, raw_scales) = {
-                let src = self.blocks[s_idx].read().unwrap_or_else(|e| e.into_inner());
+                let src = self.blocks[s_idx].0.read().unwrap_or_else(|e| e.into_inner());
                 src.export_block_raw(BlockId::physical(0))?
             };
-            let mut dst = self.blocks[d_idx].write().unwrap_or_else(|e| e.into_inner());
+            let mut dst = self.blocks[d_idx].0.write().unwrap_or_else(|e| e.into_inner());
             dst.import_block_raw(BlockId::physical(0), &raw_payload, &raw_scales)?;
         }
         Ok(())
@@ -206,6 +211,7 @@ impl ConcurrentPagedKvCache {
             let run = (self.block_size - slot as usize).min(end - pos);
             let (a, b) = ((pos - start) * w, (pos - start + run) * w);
             let mut unit = self.blocks[block.index() as usize]
+                .0
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
             unit.write_slots_prechecked(BlockId::physical(0), slot, layer, &k[a..b], &v[a..b])?;
@@ -226,6 +232,7 @@ impl ConcurrentPagedKvCache {
         let mgr = self.manager.read().unwrap_or_else(|e| e.into_inner());
         let (block, slot) = mgr.slot(seq, pos)?;
         let unit = self.blocks[block.index() as usize]
+            .0
             .read()
             .unwrap_or_else(|e| e.into_inner());
         unit.read_slots_into(BlockId::physical(0), slot, layer, k_out, v_out)?;
@@ -263,6 +270,7 @@ impl ConcurrentPagedKvCache {
             let run = (self.block_size - slot as usize).min(end - pos);
             let (a, b) = ((pos - start) * w, (pos - start + run) * w);
             let unit = self.blocks[block.index() as usize]
+                .0
                 .read()
                 .unwrap_or_else(|e| e.into_inner());
             unit.read_slots_into(
@@ -313,24 +321,31 @@ impl ConcurrentPagedKvCache {
         let group = nh / nkv;
         let mut stats = AttentionStats::default();
 
-        // Accumulate across blocks per-unit without duplicating the whole cache.
-        let mut m = vec![f32::NEG_INFINITY; n * nh];
-        let mut l = vec![0.0f32; n * nh];
-        let mut pm = vec![f32::NEG_INFINITY; n * nh];
-        let mut pl = vec![0.0f32; n * nh];
-        let mut pout = vec![0.0f32; out.len()];
-        let mut scores = vec![0.0f32; self.block_size];
-        let _ = scratch;
+        // Reuse caller's `AttendScratch` buffers and accumulate directly into `(out, m, l)`
+        // via the zero-copy SIMD/GQA-4 tiled kernel (zero heap allocations, zero merge passes).
+        scratch.m.clear();
+        scratch.m.resize(n * nh, f32::NEG_INFINITY);
+        scratch.l.clear();
+        scratch.l.resize(n * nh, 0.0);
+        scratch.scores.clear();
+        scratch.scores.resize(self.block_size, 0.0);
+        scratch.scores_4.clear();
+        scratch.scores_4.resize(self.block_size, [0.0; 4]);
+        let tile_cap = self.block_size * hd;
+        if scratch.k_tile.len() < tile_cap {
+            scratch.k_tile.resize(tile_cap, 0.0);
+            scratch.v_tile.resize(tile_cap, 0.0);
+        }
         out.fill(0.0);
 
         let is_turbo = self.format == StorageFormat::TurboInt4;
-        let mut q_rot_buf = Vec::new();
         let q_use: &[f32] = if is_turbo {
-            q_rot_buf.extend_from_slice(q);
-            for v in q_rot_buf.chunks_exact_mut(hd) {
+            scratch.q_rot.clear();
+            scratch.q_rot.extend_from_slice(q);
+            for v in scratch.q_rot.chunks_exact_mut(hd) {
                 crate::storage::format::fwht_inplace(v);
             }
-            &q_rot_buf
+            &scratch.q_rot
         } else {
             q
         };
@@ -346,6 +361,7 @@ impl ConcurrentPagedKvCache {
             }
             let run = run_hi - run_lo;
             let unit = self.blocks[bid.index() as usize]
+                .0
                 .read()
                 .unwrap_or_else(|e| e.into_inner());
             let st = crate::attention::attend_fast_single_unit(
@@ -356,43 +372,24 @@ impl ConcurrentPagedKvCache {
                 start,
                 n,
                 q_use,
-                &mut pout,
-                &mut pm,
-                &mut pl,
-                &mut scores,
+                out,
+                &mut scratch.m,
+                &mut scratch.l,
+                &mut scratch.scores,
+                &mut scratch.scores_4,
+                &mut scratch.k_tile,
+                &mut scratch.v_tile,
                 opts,
             )?;
             stats.block_reads += st.block_reads;
             stats.positions_read += st.positions_read;
-            for i in 0..n {
-                for h in 0..nh {
-                    let st_i = i * nh + h;
-                    if pl[st_i] == 0.0 {
-                        continue;
-                    }
-                    let new_m = m[st_i].max(pm[st_i]);
-                    let sp = if m[st_i] == f32::NEG_INFINITY {
-                        0.0
-                    } else {
-                        (m[st_i] - new_m).exp()
-                    };
-                    let sc = (pm[st_i] - new_m).exp();
-                    l[st_i] = l[st_i] * sp + pl[st_i] * sc;
-                    m[st_i] = new_m;
-                    let dst = &mut out[st_i * hd..(st_i + 1) * hd];
-                    let src = &pout[st_i * hd..(st_i + 1) * hd];
-                    for (a, &bv) in dst.iter_mut().zip(src) {
-                        *a = *a * sp + bv * sc;
-                    }
-                }
-            }
         }
         for i in 0..n {
             for kvh in 0..nkv {
                 for h in kvh * group..(kvh + 1) * group {
                     let st_i = i * nh + h;
-                    if l[st_i] > 0.0 {
-                        let inv = 1.0 / l[st_i];
+                    if scratch.l[st_i] > 0.0 {
+                        let inv = 1.0 / scratch.l[st_i];
                         out[st_i * hd..(st_i + 1) * hd].iter_mut().for_each(|a| *a *= inv);
                     }
                 }

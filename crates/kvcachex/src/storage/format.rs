@@ -577,12 +577,8 @@ pub fn decode_int4(packed: &[u8], scales: &[f32], out: &mut [f32], head_dim: usi
     }
 }
 
-/// Normalized in-place Fast Walsh-Hadamard Transform (`H_n = (1/sqrt(n)) * WHT_n`).
-///
-/// Orthogonal and self-inverse (`H^T = H`, `H^2 = I`): `(H q) · (H k) == q · k`, and
-/// `H(sum_j w_j (H v_j)) == sum_j w_j v_j`. Requires `x.len().is_power_of_two() && x.len() >= 2`.
 #[inline]
-pub fn fwht_inplace(x: &mut [f32]) {
+fn fwht_pow2_inplace(x: &mut [f32]) {
     let n = x.len();
     debug_assert!(n.is_power_of_two() && n >= 2);
     let mut len = 1usize;
@@ -605,10 +601,33 @@ pub fn fwht_inplace(x: &mut [f32]) {
     }
 }
 
+/// Normalized in-place Fast Walsh-Hadamard Transform (`H_n = (1/sqrt(n)) * WHT_n`).
+///
+/// Orthogonal and self-inverse (`H^T = H`, `H^2 = I`): `(H q) · (H k) == q · k`, and
+/// `H(sum_j w_j (H v_j)) == sum_j w_j v_j`. For power-of-two lengths (e.g. 64, 128, 256)
+/// applies one full FWHT; for other even lengths (e.g. 48 = 32+16, 96 = 64+32) applies an
+/// exact block-diagonal orthogonal FWHT over power-of-two sub-blocks.
+#[inline]
+pub fn fwht_inplace(x: &mut [f32]) {
+    let n = x.len();
+    debug_assert!(n >= 2 && n.is_multiple_of(2));
+    if n.is_power_of_two() {
+        fwht_pow2_inplace(x);
+        return;
+    }
+    let mut offset = 0;
+    while offset < n {
+        let rem = n - offset;
+        let chunk = 1usize << (usize::BITS - 1 - rem.leading_zeros());
+        fwht_pow2_inplace(&mut x[offset..offset + chunk]);
+        offset += chunk;
+    }
+}
+
 /// Encodes `src` in Hadamard space (QuaRot / TurboQuant-style): applies normalized FWHT to each
 /// `head_dim` vector to flatten channel outliers, then quantizes to packed symmetric 4-bit nibbles.
 pub fn encode_turbo_int4(src: &[f32], packed: &mut [u8], scales: &mut [f32], head_dim: usize) {
-    assert!(head_dim >= 2 && head_dim.is_power_of_two());
+    assert!(head_dim >= 2 && head_dim.is_multiple_of(2));
     assert_eq!(src.len(), scales.len() * head_dim);
     assert_eq!(packed.len(), src.len() / 2);
     let pdim = head_dim / 2;
@@ -644,7 +663,7 @@ pub fn encode_turbo_int4(src: &[f32], packed: &mut [u8], scales: &mut [f32], hea
 
 /// Decodes Hadamard-space packed 4-bit nibbles back into original-space `f32` via inverse FWHT.
 pub fn decode_turbo_int4(packed: &[u8], scales: &[f32], out: &mut [f32], head_dim: usize) {
-    assert!(head_dim >= 2 && head_dim.is_power_of_two());
+    assert!(head_dim >= 2 && head_dim.is_multiple_of(2));
     decode_int4(packed, scales, out, head_dim);
     for vec in out.chunks_exact_mut(head_dim) {
         fwht_inplace(vec);
@@ -946,5 +965,23 @@ mod tests {
             err_turbo * 3.0 < err_plain,
             "expected TurboInt4 to beat Int4 by >3x on outlier KV: turbo={err_turbo:.4} vs plain={err_plain:.4}"
         );
+
+        // 3. Non-power-of-two even head dims (e.g. 48 = 32+16 for stories15M, 96 = 64+32 for Phi-3)
+        // must preserve exact orthogonality & self-inverse property via block-diagonal FWHT.
+        for &hd in &[48usize, 96] {
+            let v = vals(123 + hd as u32, hd);
+            let qv = vals(456 + hd as u32, hd);
+            let mut vr = v.clone();
+            let mut qr = qv.clone();
+            fwht_inplace(&mut vr);
+            fwht_inplace(&mut qr);
+            let d0: f32 = qv.iter().zip(&v).map(|(a, b)| a * b).sum();
+            let d1: f32 = qr.iter().zip(&vr).map(|(a, b)| a * b).sum();
+            assert!((d0 - d1).abs() < 2e-5, "hd={hd}: dot {d0} vs {d1}");
+            fwht_inplace(&mut vr);
+            for (&a, &b) in v.iter().zip(&vr) {
+                assert!((a - b).abs() < 2e-6, "hd={hd}: inverse {a} vs {b}");
+            }
+        }
     }
 }

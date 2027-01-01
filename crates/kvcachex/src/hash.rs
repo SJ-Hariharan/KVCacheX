@@ -34,6 +34,18 @@ pub(crate) fn block_hash(namespace: u64, parent_cid: u64, tokens: &[u32]) -> u64
     finalize(token_hash(tokens) ^ fx(fx(0x9e37_79b9_7f4a_7c15, namespace), parent_cid))
 }
 
+/// Fast hash of `(namespace, parent_cid, first_token)` for O(1) sub-block sibling lookup.
+#[inline]
+pub(crate) fn subblock_hash(namespace: u64, parent_cid: u64, first_token: u32) -> u64 {
+    if cfg!(feature = "degenerate-hash") {
+        return 0x00c0_111d_e000_0000; // force every sibling into one bucket
+    }
+    finalize(fx(
+        fx(fx(0x9e37_79b9_7f4a_7c15, namespace), parent_cid),
+        first_token as u64,
+    ))
+}
+
 /// Hash of a block's token ids, four independent lanes for instruction-level parallelism.
 #[inline]
 pub(crate) fn token_hash(tokens: &[u32]) -> u64 {

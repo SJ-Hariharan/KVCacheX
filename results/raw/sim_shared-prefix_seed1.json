@@ -51,7 +51,7 @@
         "p99": 7223,
         "max": 7388
       },
-      "wall_ms": 2.1600420000000002,
+      "wall_ms": 2.112667,
       "backend_counters": {
         "allocation_failures": 7397,
         "peak_reserved_tokens": 15331,
@@ -96,7 +96,7 @@
         "p99": 4389,
         "max": 4485
       },
-      "wall_ms": 8.168209,
+      "wall_ms": 7.2782089999999995,
       "backend_counters": {
         "blocks_allocated": 34729,
         "allocation_failures": 26,
@@ -146,7 +146,7 @@
         "p99": 1010,
         "max": 1030
       },
-      "wall_ms": 9.505375,
+      "wall_ms": 7.748333,
       "backend_counters": {
         "blocks_allocated": 8205,
         "allocation_failures": 102,
@@ -196,7 +196,7 @@
         "p99": 1010,
         "max": 1030
       },
-      "wall_ms": 10.716959,
+      "wall_ms": 8.511292000000001,
       "backend_counters": {
         "blocks_allocated": 8205,
         "evictions": 6713,
@@ -243,7 +243,7 @@
         "p99": 1010,
         "max": 1030
       },
-      "wall_ms": 9.857583,
+      "wall_ms": 8.460625,
       "backend_counters": {
         "blocks_allocated": 8205,
         "evictions": 6713,

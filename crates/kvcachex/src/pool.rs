@@ -34,10 +34,11 @@
 //! equality check (`memcmp`), skipping per-block hashing and hash-table probes while
 //! preserving 100% exact verification and collision immunity.
 
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
-use crate::hash::{block_hash, PassThroughBuild};
+use crate::hash::{block_hash, subblock_hash, PassThroughBuild};
 
 const NIL: u32 = u32::MAX;
 
@@ -1000,7 +1001,7 @@ impl BlockPool {
         if self.registered == 0 || tokens.is_empty() {
             return None;
         }
-        let family = block_hash(namespace, parent_cid, &tokens[..1]);
+        let family = subblock_hash(namespace, parent_cid, tokens[0]);
         let mut cur = *self.children.get(&family)?;
         let (mut best, mut seen) = (None, 0usize);
         while cur != NIL && seen < MAX_SIBLINGS {
@@ -1106,6 +1107,19 @@ impl BlockPool {
     /// same prefix concurrently), `index` stays unregistered and the existing cid is returned,
     /// so the chain continues through the canonical copy.
     pub(crate) fn register(&mut self, index: u32, namespace: u64, parent_cid: u64, tokens: &[u32]) -> u64 {
+        self.register_with_parent_hint(index, namespace, parent_cid, None, tokens)
+    }
+
+    /// Like [`Self::register`], with an optional `parent_hint` (the caller's preceding block
+    /// index) to skip the `cid_to_block` hash lookup on the common hot path.
+    pub(crate) fn register_with_parent_hint(
+        &mut self,
+        index: u32,
+        namespace: u64,
+        parent_cid: u64,
+        parent_hint: Option<u32>,
+        tokens: &[u32],
+    ) -> u64 {
         assert_eq!(
             tokens.len(),
             self.block_size as usize,
@@ -1122,21 +1136,55 @@ impl BlockPool {
             );
             return tag.cid;
         }
-        if let Some((_, cid)) = self.lookup(namespace, parent_cid, tokens) {
-            return cid;
-        }
+        // Single hash + single HashMap probe for both duplicate check and insertion.
         let hash = block_hash(namespace, parent_cid, tokens);
+        let bs = self.block_size as usize;
+        let prev_head = match self.index.entry(hash) {
+            Entry::Occupied(mut occ) => {
+                let head = *occ.get();
+                let mut cur = head;
+                while cur != NIL {
+                    let c = &self.cold[cur as usize];
+                    let tag = c.cached.expect("index points at uncached block");
+                    if tag.hash == hash
+                        && tag.namespace == namespace
+                        && tag.parent_cid == parent_cid
+                        && self.tokens[cur as usize * bs..cur as usize * bs + bs] == *tokens
+                    {
+                        return tag.cid;
+                    }
+                    cur = c.bucket_next;
+                }
+                occ.insert(index)
+            }
+            Entry::Vacant(vac) => {
+                vac.insert(index);
+                NIL
+            }
+        };
         let cid = self.next_cid;
         self.next_cid += 1;
-        let bs = self.block_size as usize;
         let start = iu * bs;
         self.tokens[start..start + bs].copy_from_slice(tokens);
-        let prev_head = self.index.insert(hash, index).unwrap_or(NIL);
 
         let (parent_block, parent_gen) = if parent_cid != ROOT_CID {
-            match self.cid_to_block.get(&parent_cid).copied() {
-                Some(p) => (p, self.generation[p as usize]),
-                None => (NIL, 0),
+            if let Some(p) = parent_hint {
+                let pu = p as usize;
+                if self.flags[pu] & FLAG_CACHED != 0
+                    && self.cold[pu].cached.is_some_and(|t| t.cid == parent_cid)
+                {
+                    (p, self.generation[pu])
+                } else {
+                    match self.cid_to_block.get(&parent_cid).copied() {
+                        Some(pb) => (pb, self.generation[pb as usize]),
+                        None => (NIL, 0),
+                    }
+                }
+            } else {
+                match self.cid_to_block.get(&parent_cid).copied() {
+                    Some(p) => (p, self.generation[p as usize]),
+                    None => (NIL, 0),
+                }
             }
         } else {
             (NIL, 0)
@@ -1155,7 +1203,7 @@ impl BlockPool {
         c.child_count = 0;
         c.access_count = c.access_count.saturating_add(1);
         // Link into `(namespace, parent_cid, first_token)` sibling list for O(1) sub-block reuse.
-        let family = block_hash(namespace, parent_cid, &tokens[..1]);
+        let family = subblock_hash(namespace, parent_cid, tokens[0]);
         let older = self.children.insert(family, index).unwrap_or(NIL);
         self.cold[iu].sibling_prev = NIL;
         self.cold[iu].sibling_next = older;
@@ -1223,7 +1271,7 @@ impl BlockPool {
         if before != NIL {
             self.cold[before as usize].sibling_next = after;
         } else {
-            let family = block_hash(tag.namespace, tag.parent_cid, &[first_tok]);
+            let family = subblock_hash(tag.namespace, tag.parent_cid, first_tok);
             if after == NIL {
                 self.children.remove(&family);
             } else {
@@ -1453,7 +1501,7 @@ impl BlockPool {
                 let tag = c
                     .cached
                     .ok_or(format!("children entry points at uncached block {cur}"))?;
-                let want = block_hash(tag.namespace, tag.parent_cid, &self.block_tokens(cur)[..1]);
+                let want = subblock_hash(tag.namespace, tag.parent_cid, self.block_tokens(cur)[0]);
                 if want != fam {
                     return Err(format!("block {cur} in wrong children bucket"));
                 }

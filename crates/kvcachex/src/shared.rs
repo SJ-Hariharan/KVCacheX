@@ -115,21 +115,28 @@ pub struct ShardedAdmission {
     pub cached_tokens: usize,
 }
 
+/// 128-byte cache-line-aligned wrapper preventing false sharing across CPU cores
+/// (covers both 64-byte x86_64 and 128-byte Apple Silicon / ARM64 cache lines).
+#[derive(Debug)]
+#[repr(align(128))]
+struct CachePadded<T>(T);
+
+/// Maps a namespace to a shard index. Bijective on sequential namespaces `0..65536`
+/// (zero collisions across active worker tenants) while still mixing all 64 bits for
+/// high-entropy hashed namespaces.
 #[inline]
-fn mix_namespace(mut z: u64) -> u64 {
-    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    z ^ (z >> 31)
+fn fold_namespace(ns: u64) -> usize {
+    (ns ^ (ns >> 16) ^ (ns >> 32) ^ (ns >> 48)) as usize
 }
 
 /// Namespace-sharded thread-safe cache manager for linear multi-core metadata scaling.
 ///
 /// Prefix caching is strictly isolated per namespace, so partitioning by `namespace` preserves
 /// 100% exact prefix sharing within every tenant while eliminating global mutex contention
-/// across tenants.
+/// and cross-core false sharing across tenants.
 #[derive(Debug, Clone)]
 pub struct ShardedCacheManager {
-    shards: Arc<Vec<Mutex<CacheManager>>>,
+    shards: Arc<Vec<CachePadded<Mutex<CacheManager>>>>,
     mask: usize,
 }
 
@@ -144,14 +151,14 @@ impl ShardedCacheManager {
         );
         let base = cfg.num_blocks / count as u32;
         let rem = cfg.num_blocks % count as u32;
-        let shards: Vec<Mutex<CacheManager>> = (0..count as u32)
+        let shards: Vec<CachePadded<Mutex<CacheManager>>> = (0..count as u32)
             .map(|i| {
                 let blocks = base + u32::from(i < rem);
-                Mutex::new(CacheManager::new(CacheConfig {
+                CachePadded(Mutex::new(CacheManager::new(CacheConfig {
                     block_size: cfg.block_size,
                     num_blocks: blocks,
                     enable_prefix_caching: cfg.enable_prefix_caching,
-                }))
+                })))
             })
             .collect();
         ShardedCacheManager {
@@ -169,13 +176,13 @@ impl ShardedCacheManager {
     /// Shard index assigned to `namespace`.
     #[inline]
     pub fn shard_for(&self, namespace: u64) -> usize {
-        (mix_namespace(namespace) as usize) & self.mask
+        fold_namespace(namespace) & self.mask
     }
 
     /// Locks the specified shard manager directly for batched operations.
     #[inline]
     pub fn lock_shard(&self, shard: usize) -> MutexGuard<'_, CacheManager> {
-        self.shards[shard].lock().unwrap_or_else(|e| e.into_inner())
+        self.shards[shard].0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Admits a prompt in `namespace`, routing deterministically to that namespace's shard.

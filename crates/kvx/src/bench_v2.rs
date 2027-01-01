@@ -45,6 +45,7 @@ pub fn run_all() -> Result<(), String> {
     bench_three_tier()?;
     bench_quantization_accuracy()?;
     bench_outlier_turbo_int4()?;
+    bench_actual_memory_per_token()?;
     Ok(())
 }
 
@@ -575,5 +576,144 @@ fn bench_quantization_accuracy() -> Result<(), String> {
         println!("| {f:<8} | {vb:>14} | {ratio:>17.2}x | {max_err:>11.6} | {rmse:>10.6} | {cos:>17.8} |");
     }
     println!();
+    Ok(())
+}
+
+fn bench_actual_memory_per_token() -> Result<(), String> {
+    use crate::mem_audit;
+    use kvcachex::CacheManager;
+
+    println!("## 6. Actual Allocator-Measured Memory Consumption Per Cached Token (CountingAlloc)\n");
+
+    // 6a. Metadata-only CacheManager live heap bytes (SoA pool + prefix index + sub-block index + PrefixRun + Sequence slots).
+    println!("### 6a. Metadata-Only (`CacheManager`, block_size=16, prefix caching on)\n");
+    println!("| cached tokens | blocks | live heap bytes | actual B/cached-tok | peak heap bytes |");
+    println!("|---:|---:|---:|---:|---:|");
+    for &tokens in &[1024usize, 16_384, 65_536] {
+        let blocks = (tokens / 16) as u32;
+        let prompt: Vec<u32> = (0..tokens as u32).collect();
+        let before = mem_audit::live_bytes();
+        mem_audit::reset_peak();
+        let mut mgr = CacheManager::new(CacheConfig {
+            block_size: 16,
+            num_blocks: blocks,
+            enable_prefix_caching: true,
+        });
+        // Split into 256-token sequences to include realistic sequence + prefix-index overhead.
+        for chunk in prompt.chunks(256) {
+            let a = mgr.create_sequence(0, chunk).map_err(|e| e.to_string())?;
+            mgr.mark_computed(a.seq, chunk.len()).map_err(|e| e.to_string())?;
+        }
+        let after = mem_audit::live_bytes();
+        let peak = mem_audit::peak_bytes();
+        let delta = after.saturating_sub(before);
+        let peak_delta = peak.saturating_sub(before);
+        drop(mgr);
+        println!(
+            "| {tokens:>13} | {blocks:>6} | {delta:>15} | {:>19.2} | {peak_delta:>15} |",
+            delta as f64 / tokens as f64
+        );
+    }
+    println!();
+
+    // 6b. Full PagedKvCache (Llama-3-8B geometry: 32 layers, 8 KV heads, head_dim=128, 1024 cached tokens).
+    let geom = ModelGeometry::preset("llama-3-8b").expect("llama-3-8b preset");
+    let tokens = 1024usize;
+    let blocks = (tokens / 16) as u32;
+    let prompt: Vec<u32> = (0..tokens as u32).collect();
+    println!("### 6b. Full `PagedKvCache` Actual Heap Bytes (Llama-3-8B: 32L, 8 KV heads, hd=128, 1024 cached tokens)\n");
+    println!(
+        "| format | theoretical B/tok | actual live B/tok | actual total MiB | overhead vs ideal | vs F32 actual |"
+    );
+    println!("|---|---:|---:|---:|---:|---:|");
+    let mut f32_actual_bpt = 0.0f64;
+    for f in StorageFormat::ALL {
+        let before = mem_audit::live_bytes();
+        let mut cache = PagedKvCache::new_cpu_with_options(
+            &geom,
+            CacheConfig {
+                block_size: 16,
+                num_blocks: blocks,
+                enable_prefix_caching: true,
+            },
+            f,
+            BlockOrder::Hnd,
+        )
+        .map_err(|e| e.to_string())?;
+        let a = cache.create_sequence(0, &prompt).map_err(|e| e.to_string())?;
+        cache.mark_computed(a.seq, tokens).map_err(|e| e.to_string())?;
+        let after = mem_audit::live_bytes();
+        let delta = after.saturating_sub(before);
+        drop(cache);
+
+        let theo_bpt = (2
+            * geom.num_layers as usize
+            * geom.num_kv_heads as usize
+            * f.vector_bytes(geom.head_dim as usize)) as f64;
+        let actual_bpt = delta as f64 / tokens as f64;
+        if f == StorageFormat::F32 {
+            f32_actual_bpt = actual_bpt;
+        }
+        let overhead_pct = (actual_bpt - theo_bpt) / theo_bpt * 100.0;
+        println!(
+            "| {f:<10} | {theo_bpt:>17.1} | {actual_bpt:>17.1} | {:>16.2} | {:>+16.2}% | {:>12.2}x |",
+            delta as f64 / (1024.0 * 1024.0),
+            overhead_pct,
+            f32_actual_bpt / actual_bpt
+        );
+    }
+    println!();
+
+    // 6c. Shared-prefix deduplication actual heap bytes (16 seqs x (1024 shared + 64 unique) = 17,408 logical tokens).
+    let sys: Vec<u32> = (0..1024).collect();
+    let seqs = 16usize;
+    let unique = 64usize;
+    let logical_tokens = seqs * (sys.len() + unique);
+    let shared_blocks = (sys.len() / 16 + seqs * (unique / 16)) as u32;
+    let unshared_blocks = (logical_tokens / 16) as u32;
+    let prompts: Vec<Vec<u32>> = (0..seqs)
+        .map(|s| {
+            let mut p = sys.clone();
+            p.extend((0..unique as u32).map(|i| 10_000 + s as u32 * 1000 + i));
+            p
+        })
+        .collect();
+
+    let before = mem_audit::live_bytes();
+    let mut cache = PagedKvCache::new_cpu_with_options(
+        &geom,
+        CacheConfig {
+            block_size: 16,
+            num_blocks: shared_blocks,
+            enable_prefix_caching: true,
+        },
+        StorageFormat::F16,
+        BlockOrder::Hnd,
+    )
+    .map_err(|e| e.to_string())?;
+    let mut cached_total = 0usize;
+    for p in &prompts {
+        let a = cache.create_sequence(0, p).map_err(|e| e.to_string())?;
+        cached_total += a.cached_tokens;
+        cache.mark_computed(a.seq, p.len()).map_err(|e| e.to_string())?;
+    }
+    let after = mem_audit::live_bytes();
+    let shared_bytes = after.saturating_sub(before);
+    drop(cache);
+
+    let unshared_est_bpt = (2
+        * geom.num_layers as usize
+        * geom.num_kv_heads as usize
+        * StorageFormat::F16.vector_bytes(geom.head_dim as usize)) as f64;
+    let actual_shared_bpt = shared_bytes as f64 / logical_tokens as f64;
+    println!("### 6c. Shared-Prefix Actual Heap Deduplication (Llama-3-8B `f16`, 16 seqs x 1088 tok = {logical_tokens} logical tokens)\n");
+    println!(
+        "- Physical blocks: **{shared_blocks}** vs {unshared_blocks} unshared ({cached_total} prefix-hit tokens)"
+    );
+    println!(
+        "- Actual live heap: **{:.2} MiB** -> **{actual_shared_bpt:.1} B/logical-token** vs {unshared_est_bpt:.1} B/tok unshared (**{:.2}x actual memory reduction**)\n",
+        shared_bytes as f64 / (1024.0 * 1024.0),
+        unshared_est_bpt / actual_shared_bpt
+    );
     Ok(())
 }
