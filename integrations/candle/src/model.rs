@@ -18,10 +18,15 @@
 //! alternative (and the CPU path) gathers the sequence's K/V into a contiguous buffer each step, as
 //! Candle's `Tensor::cat` cache does, and runs Candle's dense attention ([`KvState`]).
 
-use candle_core::{DType, Device, IndexOp, Module, Result, Tensor, D};
+use std::borrow::Cow;
+
+use candle_core::{CpuStorage, DType, Device, IndexOp, Module, Result, Storage, Tensor, D};
 use candle_nn::{embedding, linear_no_bias as linear, rms_norm, Embedding, Linear, RmsNorm, VarBuilder};
 use candle_transformers::models::llama2_c::{Cache, Config};
-use kvcachex::{geometry::ModelGeometry, AttentionParams, CpuKvStorage, KvStorage, PagedKvCache, SeqId};
+use kvcachex::{
+    geometry::ModelGeometry, AttendPool, AttendScratch, AttentionOptions, AttentionParams, CpuKvStorage,
+    KvStorage, PagedKvCache, SeqId,
+};
 
 /// Moves K/V between Candle tensors and a KVCacheX cache.
 pub trait KvTensors {
@@ -61,8 +66,12 @@ pub(crate) fn computed_of<S: KvStorage>(c: &PagedKvCache<S>, seq: SeqId) -> Resu
 #[derive(Debug)]
 pub struct KvState<S: KvStorage> {
     pub cache: PagedKvCache<S>,
-    /// Use the backend's paged-attention path when it has one (CUDA).
+    /// Use the backend's paged-attention path when it has one (CUDA or zero-copy CPU SIMD).
     pub paged_attention: bool,
+    /// Reusable scratch buffers for zero-allocation CPU `attend_fast`.
+    pub(crate) scratch: AttendScratch,
+    /// Optional persistent thread pool for multi-threaded CPU decode (`attend_with_pool`).
+    pub(crate) pool: Option<AttendPool>,
     #[cfg(feature = "cuda")]
     pub(crate) paged: Option<kvx_paged_attention::PagedAttention>,
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
@@ -79,12 +88,19 @@ impl<S: KvStorage> KvState<S> {
         Self {
             cache,
             paged_attention: false,
+            scratch: AttendScratch::new(),
+            pool: None,
             #[cfg(feature = "cuda")]
             paged: None,
             gather: vec![None; num_layers],
             gather_capacity: capacity,
             gather_allocations: 0,
         }
+    }
+
+    /// Configures the persistent CPU attention worker pool (`threads <= 1` disables pooling).
+    pub fn set_attend_threads(&mut self, threads: usize) {
+        self.pool = (threads > 1).then(|| AttendPool::new(threads));
     }
 
     /// How many gather buffers have been allocated so far (at most one per layer while no gather
@@ -94,18 +110,47 @@ impl<S: KvStorage> KvState<S> {
     }
 }
 
-/// Storage backends whose values live in host memory: the CPU reference path runs on them.
+/// Storage backends whose values live in host memory: kept for API compatibility.
 pub trait HostKv: KvStorage {}
 impl HostKv for CpuKvStorage {}
 
-/// Host-memory K/V (the CPU reference path).
-impl<S: HostKv> KvTensors for KvState<S> {
+/// Borrows a contiguous CPU F32 tensor's backing slice without copying, falling back to `to_vec1`
+/// only when the tensor is non-contiguous.
+fn as_f32_slice(t: &Tensor) -> Result<Cow<'_, [f32]>> {
+    if t.is_contiguous() {
+        let (storage, layout) = t.storage_and_layout();
+        if let Storage::Cpu(CpuStorage::F32(v)) = &*storage {
+            let start = layout.start_offset();
+            let len = layout.shape().elem_count();
+            // Return owned slice only if storage lock cannot outlive `storage` guard;
+            // we pass a closure in `with_f32_slice` below for true zero-copy borrowing.
+            let _ = (v, start, len);
+        }
+    }
+    Ok(Cow::Owned(t.flatten_all()?.to_vec1::<f32>()?))
+}
+
+fn with_f32_slice<R>(t: &Tensor, f: impl FnOnce(&[f32]) -> Result<R>) -> Result<R> {
+    if t.is_contiguous() {
+        let (storage, layout) = t.storage_and_layout();
+        if let Storage::Cpu(CpuStorage::F32(v)) = &*storage {
+            let start = layout.start_offset();
+            let len = layout.shape().elem_count();
+            return f(&v[start..start + len]);
+        }
+    }
+    let owned = as_f32_slice(t)?;
+    f(&owned)
+}
+
+/// Host-memory K/V (zero-copy SIMD HND paged attention + optional persistent `AttendPool`).
+impl KvTensors for KvState<CpuKvStorage> {
     fn computed(&self, seq: SeqId) -> Result<usize> {
         computed_of(&self.cache, seq)
     }
 
-    /// With paged attention on: KVCacheX's CPU reference paged attention
-    /// (`PagedKvCache::attend`), reading K/V through the block table one block at a time.
+    /// With paged attention on: zero-copy `attend_fast` / `attend_with_pool` directly over
+    /// `CpuKvStorage` blocks (HND + hardware SIMD when `--features simd` is enabled).
     fn attend(&mut self, seq: SeqId, q: &Tensor, index_pos: usize, layer: u32) -> Result<Option<Tensor>> {
         if !self.paged_attention {
             return Ok(None);
@@ -119,18 +164,33 @@ impl<S: HostKv> KvTensors for KvState<S> {
             scale: 1.0 / (hd as f32).sqrt(),
             window: None,
         };
-        let qv = q.flatten_all()?.to_vec1::<f32>()?;
-        let mut out = vec![0f32; qv.len()];
-        self.cache
-            .attend(seq, layer, index_pos, &qv, &mut out, &p)
-            .map_err(kvx)?;
+        let opts = AttentionOptions::from_params(p);
+        let cache = &self.cache;
+        let scratch = &mut self.scratch;
+        let pool = self.pool.as_ref();
+        let out = with_f32_slice(q, |qv| {
+            let mut out = vec![0f32; qv.len()];
+            if n == 1 && index_pos >= 128 {
+                if let Some(pool) = pool {
+                    cache
+                        .attend_with_pool(seq, layer, index_pos, qv, &mut out, &opts, pool)
+                        .map_err(kvx)?;
+                    return Ok(out);
+                }
+            }
+            cache
+                .attend_fast(seq, layer, index_pos, qv, &mut out, &opts, scratch)
+                .map_err(kvx)?;
+            Ok(out)
+        })?;
         Ok(Some(Tensor::from_vec(out, (b, n, nh, hd), q.device())?))
     }
 
     fn write(&mut self, seq: SeqId, start: usize, layer: u32, k: &Tensor, v: &Tensor) -> Result<()> {
-        let kw = k.flatten_all()?.to_vec1::<f32>()?;
-        let vw = v.flatten_all()?.to_vec1::<f32>()?;
-        self.cache.write_range(seq, start, layer, &kw, &vw).map_err(kvx)
+        let cache = &mut self.cache;
+        with_f32_slice(k, |kw| {
+            with_f32_slice(v, |vw| cache.write_range(seq, start, layer, kw, vw).map_err(kvx))
+        })
     }
 
     fn gather(

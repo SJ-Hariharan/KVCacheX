@@ -27,8 +27,11 @@ use candle_core::{
 use candle_nn::VarBuilder;
 use candle_transformers::models::llama2_c::Config;
 use cudarc::driver::CudaStream;
-use kvcachex::{CacheConfig, CudaKvStorage, KvStorage, PagedKvCache, SeqId};
-use kvx_paged_attention::{PagedAttention, PoolLayout, Query};
+use kvcachex::{
+    geometry::ModelGeometry, CacheConfig, CudaKvFormat, CudaKvStorage, DevicePool, DevicePoolMut, KvStorage,
+    PagedKvCache, SeqId, StorageError, StorageFormat,
+};
+use kvx_paged_attention::{Algorithm, KvPool, KvPoolMut, PagedAttention, PoolLayout, Query};
 
 use crate::engine::KvxEngine;
 use crate::model::{computed_of, geometry, kvx, KvState, KvTensors};
@@ -64,19 +67,80 @@ pub fn device_name(device: &Device) -> Result<(String, (i32, i32))> {
     Ok((name, cc))
 }
 
-impl KvxEngine<CudaKvStorage> {
-    /// CUDA engine: `vb` must be on a CUDA device; the KV pool is allocated on Candle's stream.
-    /// Attention reads K/V in place through the block table (paged attention); the kernel is
-    /// compiled here (NVRTC, once per process), not during a forward pass.
-    pub fn new_cuda(vb: VarBuilder, cfg: Config, kv: CacheConfig) -> Result<Self> {
-        let stream = stream_of(vb.device())?;
-        let storage = CudaKvStorage::on_stream(stream.clone(), &geometry(&cfg), kv.block_size, kv.num_blocks)
+fn to_cuda_format(format: StorageFormat) -> Result<CudaKvFormat> {
+    match format {
+        StorageFormat::F32 => Ok(CudaKvFormat::F32),
+        StorageFormat::F16 => Ok(CudaKvFormat::F16),
+        StorageFormat::Int8 => Ok(CudaKvFormat::Int8),
+        other => Err(err(format!(
+            "CUDA storage supports f32, f16, or int8 (got {other})"
+        ))),
+    }
+}
+
+/// Builds a CUDA [`KvState`] on `device`'s stream with `Algorithm::SplitK` (supporting F32,
+/// F16, and Int8 device pools with no 12K context ceiling) and optional Tensor-Core Flash Prefill.
+pub fn new_cuda_kv_state(
+    device: &Device,
+    geom: &ModelGeometry,
+    kv: CacheConfig,
+    format: StorageFormat,
+    flash_prefill: bool,
+) -> Result<KvState<CudaKvStorage>> {
+    let stream = stream_of(device)?;
+    let cuda_fmt = to_cuda_format(format)?;
+    let storage =
+        CudaKvStorage::on_stream_with_format(stream.clone(), geom, kv.block_size, kv.num_blocks, cuda_fmt)
             .map_err(|e| err(format!("allocating the KV pool: {e}")))?;
+    let cache = PagedKvCache::with_storage(kv, storage).map_err(kvx)?;
+    let mut paged = PagedAttention::with_algorithm(stream, Algorithm::SplitK).map_err(err)?;
+    if flash_prefill {
+        paged.set_flash_prefill(true).map_err(err)?;
+    }
+    let mut state = KvState::new(cache, geom.num_layers as usize, 4096);
+    state.paged = Some(paged);
+    state.paged_attention = true;
+    Ok(state)
+}
+
+impl KvxEngine<CudaKvStorage> {
+    /// CUDA engine (`f32` KV pool): `vb` must be on a CUDA device; the KV pool is allocated on
+    /// Candle's stream with `Algorithm::SplitK` paged attention.
+    pub fn new_cuda(vb: VarBuilder, cfg: Config, kv: CacheConfig) -> Result<Self> {
+        Self::new_cuda_with_format(vb, cfg, kv, StorageFormat::F32)
+    }
+
+    /// CUDA engine storing K/V on GPU in `format` (`F32`, `F16`, or `Int8`) with `Algorithm::SplitK`
+    /// paged attention and on-GPU quantizing writes.
+    pub fn new_cuda_with_format(
+        vb: VarBuilder,
+        cfg: Config,
+        kv: CacheConfig,
+        format: StorageFormat,
+    ) -> Result<Self> {
+        let stream = stream_of(vb.device())?;
+        let cuda_fmt = to_cuda_format(format)?;
+        let storage = CudaKvStorage::on_stream_with_format(
+            stream.clone(),
+            &geometry(&cfg),
+            kv.block_size,
+            kv.num_blocks,
+            cuda_fmt,
+        )
+        .map_err(|e| err(format!("allocating the KV pool: {e}")))?;
         let cache = PagedKvCache::with_storage(kv, storage).map_err(kvx)?;
         let mut engine = Self::with_cache(vb, cfg, cache)?;
-        engine.kv.paged = Some(PagedAttention::new(stream).map_err(err)?);
+        engine.kv.paged = Some(PagedAttention::with_algorithm(stream, Algorithm::SplitK).map_err(err)?);
         engine.kv.paged_attention = true;
         Ok(engine)
+    }
+
+    /// Enables or disables Tensor-Core paged Flash Prefill (`sm_75+`, `head_dim` 64 or 128).
+    pub fn set_flash_prefill(&mut self, on: bool) -> Result<()> {
+        if let Some(paged) = self.kv.paged.as_mut() {
+            paged.set_flash_prefill(on).map_err(err)?;
+        }
+        Ok(())
     }
 }
 
@@ -151,10 +215,10 @@ impl InplaceOp1 for GatherInto<'_> {
     }
 }
 
-/// Runs the paged-attention kernel on a query tensor and returns its output as new device storage.
+/// Runs the paged-attention kernel (F32, F16, or Int8) on a query tensor and returns its output.
 struct PagedAttend<'a> {
     kernel: RefCell<&'a mut PagedAttention>,
-    pool: &'a cudarc::driver::CudaSlice<f32>,
+    pool: KvPool<'a>,
     layout: PoolLayout,
     table: Vec<u32>,
     layer: usize,
@@ -182,7 +246,7 @@ impl CustomOp1 for PagedAttend<'_> {
         let qv = qs
             .try_slice(start..start + elems)
             .ok_or_else(|| err("query view out of range"))?;
-        let stream = self.pool.stream().clone();
+        let stream = self.kernel.borrow().stream().clone();
         let mut out = stream
             .alloc_zeros::<f32>(elems)
             .map_err(|e| err(format!("allocating attention output: {e}")))?;
@@ -195,7 +259,7 @@ impl CustomOp1 for PagedAttend<'_> {
         };
         self.kernel
             .borrow_mut()
-            .forward(self.pool, &self.layout, &query, &qv, &mut out.as_view_mut())
+            .forward_pool(self.pool, &self.layout, &query, &qv, &mut out.as_view_mut())
             .map_err(err)?;
         Ok((
             CudaStorage::wrap_cuda_slice(out, q.device.clone()),
@@ -205,7 +269,8 @@ impl CustomOp1 for PagedAttend<'_> {
 }
 
 /// Device-resident K/V: all copies are device-to-device on Candle's stream. Attention reads the
-/// paged pool in place (paged attention) or gathers into one reused buffer per layer.
+/// paged pool in place (Split-K / Flash Prefill for F32, F16, or Int8) or gathers into one reused
+/// buffer per layer (F32).
 impl KvTensors for KvState<CudaKvStorage> {
     fn computed(&self, seq: SeqId) -> Result<usize> {
         computed_of(&self.cache, seq)
@@ -241,14 +306,15 @@ impl KvTensors for KvState<CudaKvStorage> {
             .iter()
             .map(|b| b.index())
             .collect();
+        let pool = match self.cache.storage().device_pool() {
+            DevicePool::F32(b) => KvPool::F32(b),
+            DevicePool::F16(b) => KvPool::F16(b),
+            DevicePool::Int8 { q, scales } => KvPool::Int8 { q, scales },
+        };
         let q = q.contiguous()?;
         let y = q.apply_op1_no_bwd(&PagedAttend {
             kernel: RefCell::new(kernel),
-            pool: self
-                .cache
-                .storage()
-                .device_buffer()
-                .expect("paged attention currently requires F32 pool storage"),
+            pool,
             layout,
             table,
             layer: layer as usize,
@@ -260,10 +326,44 @@ impl KvTensors for KvState<CudaKvStorage> {
     }
 
     fn write(&mut self, seq: SeqId, start: usize, layer: u32, k: &Tensor, v: &Tensor) -> Result<()> {
+        let fmt = self.cache.storage().cuda_format();
+        if fmt == CudaKvFormat::F32 {
+            let cache = &mut self.cache;
+            return with_view(k, |kv| {
+                with_view(v, |vv| {
+                    cache.write_range_device(seq, start, layer, kv, vv).map_err(kvx)
+                })
+            });
+        }
+        let (_, n, kv_heads, head_dim) = k.dims4()?;
+        let bl = self.cache.storage().layout();
+        let layout = PoolLayout {
+            num_blocks: bl.num_blocks,
+            layers: bl.layers,
+            block_size: bl.block_size,
+            kv_heads,
+            head_dim,
+        };
+        let kernel = self
+            .paged
+            .as_mut()
+            .ok_or_else(|| err("F16/Int8 CUDA write requires PagedAttention kernel"))?;
         let cache = &mut self.cache;
         with_view(k, |kv| {
             with_view(v, |vv| {
-                cache.write_range_device(seq, start, layer, kv, vv).map_err(kvx)
+                cache
+                    .write_device_with(seq, start, n, layer, |table, pool_mut| {
+                        let ids: Vec<u32> = table.iter().map(|b| b.index()).collect();
+                        let kpool = match pool_mut {
+                            DevicePoolMut::F32(b) => KvPoolMut::F32(b),
+                            DevicePoolMut::F16(b) => KvPoolMut::F16(b),
+                            DevicePoolMut::Int8 { q, scales } => KvPoolMut::Int8 { q, scales },
+                        };
+                        kernel
+                            .write_kv(kpool, &layout, layer as usize, start, &ids, kv, vv)
+                            .map_err(|e| StorageError::Device(e.to_string()))
+                    })
+                    .map_err(kvx)
             })
         })
     }

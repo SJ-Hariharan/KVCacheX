@@ -8,10 +8,12 @@
 #[cfg(feature = "cuda")]
 pub mod cuda;
 pub mod engine;
+pub mod gguf;
 pub mod model;
 pub mod tokenizer;
 pub mod weights;
 
 pub use engine::{argmax, Engine, KvxEngine, NativeEngine, Prefill};
+pub use gguf::{GgufMeta, NativeGgufEngine, PagedGgufEngine, PagedQuantizedLlama};
 pub use model::{HostKv, KvState, KvTensors, PagedLlama};
 pub use tokenizer::Tokenizer;

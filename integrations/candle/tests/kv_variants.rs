@@ -191,3 +191,25 @@ fn host_backends_implement_kv_tensors() {
     fn is<T: KvTensors>() {}
     is::<KvState<kvcachex::CpuKvStorage>>();
 }
+
+/// All v2 quantized formats (`fp8-e4m3`, `int4`, `turbo-int4`) work end-to-end with HND paged
+/// attention + persistent `AttendPool` and maintain cache invariants.
+#[test]
+fn v2_quantized_formats_work_with_hnd_paged_and_pool() {
+    let p = prompt(13, 24);
+    let (t, _) = reference(&p, 6);
+    for fmt in [
+        StorageFormat::Fp8E4M3,
+        StorageFormat::Int4,
+        StorageFormat::TurboInt4,
+    ] {
+        let mut k = engine(fmt, 32);
+        k.set_paged_attention(true);
+        k.set_attend_threads(2);
+        let logits = forced(&mut k, 0, &p, &t);
+        assert_eq!(logits.len(), t.len() + 1);
+        assert!(logits.iter().all(|row| row.iter().all(|x| x.is_finite())));
+        k.finish(0).unwrap();
+        k.cache().manager().check_invariants().unwrap();
+    }
+}

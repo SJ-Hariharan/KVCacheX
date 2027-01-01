@@ -14,7 +14,9 @@ use std::collections::HashMap;
 use candle_core::{Device, IndexOp, Result, Tensor};
 use candle_nn::VarBuilder;
 use candle_transformers::models::llama2_c::{Cache, Config, Llama};
-use kvcachex::{CacheConfig, CacheStats, CpuKvStorage, KvStorage, PagedKvCache, SeqId, StorageFormat};
+use kvcachex::{
+    BlockOrder, CacheConfig, CacheStats, CpuKvStorage, KvStorage, PagedKvCache, SeqId, StorageFormat,
+};
 
 use crate::model::{geometry, KvState, KvTensors, PagedLlama};
 
@@ -156,15 +158,15 @@ pub struct KvxEngine<S: KvStorage = CpuKvStorage> {
 }
 
 impl KvxEngine<CpuKvStorage> {
-    /// CPU reference engine: model and K/V in host memory.
+    /// CPU reference engine: model and K/V in host memory (`BlockOrder::Hnd` for SIMD attention).
     pub fn new(vb: VarBuilder, cfg: Config, kv: CacheConfig) -> Result<Self> {
-        let cache = PagedKvCache::new_cpu(&geometry(&cfg), kv);
-        Self::with_cache(vb, cfg, cache)
+        Self::with_format(vb, cfg, kv, StorageFormat::F32)
     }
 
-    /// CPU engine storing K/V as `format`.
+    /// CPU engine storing K/V as `format` in `BlockOrder::Hnd` layout.
     pub fn with_format(vb: VarBuilder, cfg: Config, kv: CacheConfig, format: StorageFormat) -> Result<Self> {
-        let cache = PagedKvCache::new_cpu_with_format(&geometry(&cfg), kv, format).map_err(kvx)?;
+        let cache =
+            PagedKvCache::new_cpu_with_options(&geometry(&cfg), kv, format, BlockOrder::Hnd).map_err(kvx)?;
         Self::with_cache(vb, cfg, cache)
     }
 }
@@ -206,10 +208,15 @@ impl<S: KvStorage> KvxEngine<S> {
     }
 
     /// Selects paged attention (`true`) or gather + dense attention (`false`). On CUDA this is
-    /// the `kvx-paged-attention` kernel; on host storage, KVCacheX's CPU reference
-    /// (`PagedKvCache::attend`).
+    /// the `kvx-paged-attention` Split-K kernel; on host storage, KVCacheX's zero-copy SIMD
+    /// `attend_fast` / `attend_with_pool`.
     pub fn set_paged_attention(&mut self, on: bool) {
         self.kv.paged_attention = on;
+    }
+
+    /// Sets the number of worker threads for CPU paged decode (`<= 1` runs single-threaded).
+    pub fn set_attend_threads(&mut self, threads: usize) {
+        self.kv.set_attend_threads(threads);
     }
 
     pub fn stats(&self) -> CacheStats {

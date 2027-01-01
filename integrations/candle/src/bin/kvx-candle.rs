@@ -43,13 +43,14 @@ impl Args {
     }
 }
 
-const COMMON: [&str; 6] = [
+const COMMON: [&str; 7] = [
     "model",
     "tokenizer",
     "device",
     "attention",
     "kv-format",
     "host-tier",
+    "flash-prefill",
 ];
 const QUALITY: [&str; 3] = ["gen", "json", "block-size"];
 const GENERATE: [&str; 3] = ["engine", "prompt", "steps"];
@@ -64,6 +65,7 @@ const BENCH: [&str; 9] = [
     "block-size",
     "json",
 ];
+const GGUF_BENCH: [&str; 6] = ["gen", "block-size", "kv-blocks", "threads", "skip-native", "json"];
 
 /// Rejects unknown `--flags`, a flag without a value and stray words (typos must not silently
 /// fall back to defaults). `--help`/`-h` is handled by the caller.
@@ -96,6 +98,7 @@ fn main() {
         "generate" => &GENERATE,
         "bench" => &BENCH,
         "quality" => &QUALITY,
+        "gguf-bench" => &GGUF_BENCH,
         _ => &[],
     };
     if let Err(e) = validate(&argv, known) {
@@ -107,6 +110,7 @@ fn main() {
         "generate" => generate(&args),
         "bench" => bench(&args),
         "quality" => quality(&args),
+        "gguf-bench" => gguf_bench(&args),
         other => Err(format!("unknown command '{other}'\n{USAGE}")),
     };
     if let Err(e) = r {
@@ -120,8 +124,11 @@ const USAGE: &str = "usage:
   kvx-candle bench [--workload shared-prefix|unique|revisit] [--requests N] [--concurrency C] [--gen N]
                    [--warmup N] [--reps N] [--block-size N] [--kv-blocks N|min] [--json PATH]
   kvx-candle quality [--gen N] [--block-size N] [--json PATH]
+  kvx-candle gguf-bench --model PATH [--device cpu|cuda] [--kv-format f32|f16|bf16|fp8-e4m3|int8|int4|turbo-int4]
+                        [--attention paged|gather] [--threads N] [--gen N] [--block-size N] [--kv-blocks N]
+                        [--flash-prefill true|false] [--skip-native true|false] [--json PATH]
 common: [--model PATH] [--tokenizer PATH] [--device cpu|cuda] [--attention paged|gather]
-        [--kv-format f32|f16|bf16|fp8-e4m3|int8|int4|turbo-int4] [--host-tier BLOCKS]
+        [--kv-format f32|f16|bf16|fp8-e4m3|int8|int4|turbo-int4] [--host-tier BLOCKS] [--flash-prefill true|false]
   defaults: models/stories15M.bin, models/tokenizer.bin, cpu, f32, no host tier; cuda needs
   --features cuda. --attention: how KVCacheX's engine reads K/V: in place through the block
   table (paged: the CUDA kernel, or KVCacheX's CPU reference) or gathered into a dense buffer
@@ -152,6 +159,8 @@ struct KvOpts {
     paged: bool,
     format: StorageFormat,
     host_tier: usize,
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    flash_prefill: bool,
 }
 
 impl KvOpts {
@@ -160,10 +169,16 @@ impl KvOpts {
         let format = StorageFormat::parse(&format).ok_or_else(|| {
             format!("unknown --kv-format {format} (f32|f16|bf16|fp8-e4m3|int8|int4|turbo-int4)")
         })?;
+        let flash_prefill = match args.str("flash-prefill", "false").as_str() {
+            "true" | "1" | "yes" => true,
+            "false" | "0" | "no" => false,
+            other => return Err(format!("unknown --flash-prefill {other} (true|false)")),
+        };
         Ok(KvOpts {
             paged: parse_attention(args)?,
             format,
             host_tier: args.num("host-tier", 0)?,
+            flash_prefill,
         })
     }
 
@@ -292,13 +307,13 @@ fn with_kvx_engine<R>(
 ) -> Result<R> {
     #[cfg(feature = "cuda")]
     if vb.device().is_cuda() {
-        if opts.format != StorageFormat::F32 {
-            return Err(msg(format!(
-                "--kv-format {} works on the CPU only in this tool; its CUDA path uses f32",
-                opts.format
-            )));
+        let mut e = configure(
+            KvxEngine::new_cuda_with_format(vb.clone(), cfg.clone(), kv, opts.format)?,
+            opts,
+        )?;
+        if opts.flash_prefill {
+            e.set_flash_prefill(true)?;
         }
-        let mut e = configure(KvxEngine::new_cuda(vb.clone(), cfg.clone(), kv)?, opts)?;
         return f(&mut e);
     }
     let (vb, cfg) = (vb.clone(), cfg.clone());
@@ -352,16 +367,14 @@ fn kvx_engine(
 ) -> Result<Box<dyn Engine>> {
     #[cfg(feature = "cuda")]
     if vb.device().is_cuda() {
-        if opts.format != StorageFormat::F32 {
-            return Err(msg(format!(
-                "--kv-format {} works on the CPU only in this tool; its CUDA path uses f32",
-                opts.format
-            )));
-        }
-        return Ok(Box::new(configure(
-            KvxEngine::new_cuda(vb.clone(), cfg.clone(), kv)?,
+        let mut e = configure(
+            KvxEngine::new_cuda_with_format(vb.clone(), cfg.clone(), kv, opts.format)?,
             opts,
-        )?));
+        )?;
+        if opts.flash_prefill {
+            e.set_flash_prefill(true)?;
+        }
+        return Ok(Box::new(e));
     }
     let (vb, cfg) = (vb.clone(), cfg.clone());
     Ok(Box::new(configure(
@@ -973,6 +986,7 @@ fn quality(args: &Args) -> std::result::Result<(), String> {
         paged,
         format,
         host_tier: 0,
+        flash_prefill: false,
     };
     let variants = [
         variant(StorageFormat::F32, false),
@@ -1105,6 +1119,189 @@ fn quality(args: &Args) -> std::result::Result<(), String> {
         o += "\n  ]\n}\n";
         std::fs::write(path, o).map_err(err)?;
         eprintln!("wrote {path}");
+    }
+    Ok(())
+}
+
+/// Matched GGUF Llama/Mistral/Qwen2 benchmark: compares `candle-native`, `kvcachex` (paged),
+/// and `kvcachex-prefix` (paged + prefix reuse) across Cold 512, Cold 1,024, and Warm 1,024
+/// (960-token shared prefix) on real quantized GGUF checkpoints.
+fn gguf_bench(args: &Args) -> std::result::Result<(), String> {
+    use kvcachex_candle::{NativeGgufEngine, PagedGgufEngine};
+
+    let model_path = args
+        .get("model")
+        .map(PathBuf::from)
+        .ok_or_else(|| "gguf-bench requires --model PATH".to_string())?;
+    if !model_path.exists() {
+        return Err(format!("GGUF model not found: {}", model_path.display()));
+    }
+    let dev = parse_device(args)?;
+    let opts = KvOpts::parse(args)?;
+    let paged = match args.get("attention") {
+        Some("paged") => true,
+        Some("gather") => false,
+        Some(other) => return Err(format!("unknown --attention {other} (paged|gather)")),
+        None => true,
+    };
+    let gen = args.num("gen", 16)?;
+    let bs = args.num("block-size", 16)? as u32;
+    let blocks = args.num("kv-blocks", 256)? as u32;
+    let threads = args.num("threads", 1)?;
+    let skip_native = matches!(args.str("skip-native", "false").as_str(), "true" | "1" | "yes");
+
+    struct GgufRun {
+        ttft_s: f64,
+        dec_tok_s: f64,
+        comp: usize,
+        cached: usize,
+        out: Vec<u32>,
+        kv_alloc: usize,
+    }
+
+    let run_engine =
+        |e: &mut dyn Engine, seed: Option<&[u32]>, prompt: &[u32]| -> std::result::Result<GgufRun, String> {
+            if let Some(s) = seed {
+                let _ = e.prefill(9000, s).map_err(err)?;
+                e.finish(9000).map_err(err)?;
+            }
+            HEAP.reset_peak_usage();
+            let t0 = Instant::now();
+            let (mut logits, pre) = e.prefill(1, prompt).map_err(err)?;
+            let ttft_s = t0.elapsed().as_secs_f64();
+            let mut out = Vec::with_capacity(gen);
+            let t_dec = Instant::now();
+            for _ in 0..gen {
+                let tok = argmax(&logits);
+                out.push(tok);
+                logits = e.decode(1, tok).map_err(err)?;
+            }
+            let dec_s = t_dec.elapsed().as_secs_f64();
+            let dec_tok_s = gen as f64 / dec_s.max(1e-9);
+            let kv_alloc = e.kv_bytes_allocated();
+            e.finish(1).map_err(err)?;
+            Ok(GgufRun {
+                ttft_s,
+                dec_tok_s,
+                comp: pre.computed_tokens,
+                cached: pre.cached_tokens,
+                out,
+                kv_alloc,
+            })
+        };
+
+    let make_kvx = |prefix: bool| -> std::result::Result<Box<dyn Engine>, String> {
+        let kv = CacheConfig {
+            block_size: bs,
+            num_blocks: blocks,
+            enable_prefix_caching: prefix,
+        };
+        #[cfg(feature = "cuda")]
+        if dev.is_cuda() {
+            return Ok(Box::new(
+                PagedGgufEngine::new_cuda(&model_path, &dev, kv, opts.format, paged, opts.flash_prefill)
+                    .map_err(err)?,
+            ));
+        }
+        Ok(Box::new(
+            PagedGgufEngine::new_cpu(&model_path, kv, opts.format, paged, threads).map_err(err)?,
+        ))
+    };
+
+    let meta = {
+        let mut f = std::fs::File::open(&model_path).map_err(err)?;
+        let ct = candle_core::quantized::gguf_file::Content::read(&mut f).map_err(err)?;
+        kvcachex_candle::GgufMeta::from_content(&ct).map_err(err)?
+    };
+    let make_prompt = |len: usize, salt: u32| -> Vec<u32> {
+        let vocab = (meta.vocab_size.max(2048) - 256) as u32;
+        let mut p = Vec::with_capacity(len);
+        p.push(meta.bos_token_id);
+        for i in 1..len {
+            p.push(128 + ((i as u32 * 31 + salt * 97) % vocab));
+        }
+        p
+    };
+
+    let p512 = make_prompt(512, 1);
+    let p1024 = make_prompt(1024, 2);
+    let mut p_warm = p1024[..960].to_vec();
+    for i in 0..64u32 {
+        p_warm.push(512 + i * 7);
+    }
+
+    type GgufWorkload<'a> = (&'static str, Option<&'a [u32]>, &'a [u32]);
+    let workloads: [GgufWorkload<'_>; 3] = [
+        ("Cold 512", None, &p512),
+        ("Cold 1024", None, &p1024),
+        ("Warm 1024", Some(&p1024[..960]), &p_warm),
+    ];
+
+    println!(
+        "## GGUF Benchmark: {} ({}, {}L {}q/{}kv hd={}, device={}, kv={}/{}, threads={})\n",
+        model_path
+            .file_name()
+            .map_or("?".into(), |f| f.to_string_lossy().into_owned()),
+        meta.architecture,
+        meta.num_layers,
+        meta.num_heads,
+        meta.num_kv_heads,
+        meta.head_dim,
+        if dev.is_cuda() { "cuda" } else { "cpu" },
+        opts.format,
+        if paged { "paged" } else { "gather" },
+        threads
+    );
+    println!("| Workload | Engine | TTFT (s) | Decode (tok/s) | Prefill comp/cached | KV alloc (MiB) | Agreement |");
+    println!("|---|---|---:|---:|---|---:|---:|");
+
+    let mut native_tokens: Vec<Option<Vec<u32>>> = vec![None; workloads.len()];
+    if !skip_native {
+        let mut native = NativeGgufEngine::load(&model_path, &dev).map_err(err)?;
+        for (wi, &(wname, _seed, prompt)) in workloads.iter().enumerate() {
+            let t0 = Instant::now();
+            let mut logits = native.prefill(prompt).map_err(err)?;
+            let ttft_s = t0.elapsed().as_secs_f64();
+            let mut out = Vec::with_capacity(gen);
+            let t_dec = Instant::now();
+            for _ in 0..gen {
+                let tok = argmax(&logits);
+                out.push(tok);
+                logits = native.decode(tok).map_err(err)?;
+            }
+            let dec_tok_s = gen as f64 / t_dec.elapsed().as_secs_f64().max(1e-9);
+            println!(
+                "| {wname} | candle-native | {ttft_s:>8.3} | {dec_tok_s:>14.2} | {}/0 | {:>14.2} | 100.0% |",
+                prompt.len(),
+                (prompt.len() + gen) as f64
+                    * (2 * meta.num_layers * meta.num_kv_heads * meta.head_dim * 4) as f64
+                    / (1024.0 * 1024.0)
+            );
+            native_tokens[wi] = Some(out);
+        }
+        drop(native);
+    }
+
+    for (prefix, label) in [(false, "kvcachex"), (true, "kvcachex-prefix")] {
+        let mut eng = make_kvx(prefix)?;
+        for (wi, &(wname, seed, prompt)) in workloads.iter().enumerate() {
+            let r = run_engine(eng.as_mut(), seed, prompt)?;
+            let agree = match &native_tokens[wi] {
+                Some(ref_toks) => {
+                    let m = r.out.iter().zip(ref_toks).filter(|(a, b)| a == b).count();
+                    format!("{:.1}%", 100.0 * m as f64 / gen.max(1) as f64)
+                }
+                None => "—".to_string(),
+            };
+            println!(
+                "| {wname} | {label} | {:>8.3} | {:>14.2} | {}/{} | {:>14.2} | {agree:>9} |",
+                r.ttft_s,
+                r.dec_tok_s,
+                r.comp,
+                r.cached,
+                r.kv_alloc as f64 / (1024.0 * 1024.0)
+            );
+        }
     }
     Ok(())
 }

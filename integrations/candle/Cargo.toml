@@ -15,6 +15,8 @@ description = "Reference integration: Candle's llama2.c model running with KVCac
 unsafe_code = "forbid"
 
 [features]
+# Enables optional hardware SIMD kernels in `kvcachex` (NEON/fcvtl on aarch64, AVX2/FMA/F16C on x86_64).
+simd = ["kvcachex/simd"]
 # GPU path: Candle's CUDA backend + KVCacheX device storage on Candle's stream. Needs the CUDA
 # toolkit (nvcc) to build Candle's kernels and an NVIDIA GPU to run; tests fail without one.
 cuda = [

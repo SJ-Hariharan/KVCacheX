@@ -1062,6 +1062,42 @@ impl PagedKvCache<cuda::CudaKvStorage> {
         Ok(self.storage_mut())
     }
 
+    /// Validates that positions `start..start + n` of `seq` are exclusively writable (not
+    /// computed or shared), then passes `(block_table, DevicePoolMut)` to `write_fn` so a
+    /// CUDA kernel (such as `kvx_paged_attention::PagedAttention::write_kv`) can quantize
+    /// and write K/V directly into an F16/Int8 device pool on the cache's stream.
+    pub fn write_device_with(
+        &mut self,
+        seq: SeqId,
+        start: usize,
+        n: usize,
+        layer: u32,
+        write_fn: impl FnOnce(&[BlockId], cuda::DevicePoolMut<'_>) -> Result<(), StorageError>,
+    ) -> Result<(), CacheError> {
+        self.check_poison()?;
+        if n == 0 {
+            return Err(CacheError::Storage(StorageError::ShapeMismatch {
+                what: "k/v device write positions",
+                expected: 1,
+                got: 0,
+            }));
+        }
+        let layers = self.storage.layout().layers;
+        if layer as usize >= layers {
+            return Err(CacheError::Storage(StorageError::OutOfRange {
+                what: "layer",
+                value: layer as usize,
+                limit: layers,
+            }));
+        }
+        let end = self.range_end(seq, start, n)?;
+        self.manager.writable_slot(seq, start)?;
+        self.manager.writable_slot(seq, end - 1)?;
+        let table: Vec<BlockId> = self.manager.block_table(seq)?.to_vec();
+        let r = write_fn(&table, self.storage_mut().device_pool_mut());
+        self.storage_result(r)
+    }
+
     /// Device-to-device version of [`PagedKvCache::write_range`]: K/V for positions
     /// `start..start + n` of one layer come from device buffers (`n = k.len() / token_width`).
     /// Copies are queued on the storage's stream; nothing crosses PCIe.

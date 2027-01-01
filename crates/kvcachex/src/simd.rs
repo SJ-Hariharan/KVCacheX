@@ -714,6 +714,56 @@ mod imp {
 mod imp {
     use core::arch::x86_64::*;
 
+    #[inline(always)]
+    #[target_feature(enable = "avx2")]
+    unsafe fn hsum256(v: __m256) -> f32 {
+        let lo = _mm256_castps256_ps128(v);
+        let hi = _mm256_extractf128_ps::<1>(v);
+        let s = _mm_add_ps(lo, hi);
+        let sh = _mm_movehdup_ps(s);
+        let s2 = _mm_add_ps(s, sh);
+        let sh2 = _mm_movehl_ps(s2, s2);
+        _mm_cvtss_f32(_mm_add_ss(s2, sh2))
+    }
+
+    #[target_feature(enable = "avx2", enable = "fma", enable = "f16c")]
+    unsafe fn decode_f16_f16c(src: &[u16], dst: &mut [f32]) {
+        assert_eq!(src.len(), dst.len());
+        let n = src.len();
+        let mut i = 0usize;
+        unsafe {
+            while i + 8 <= n {
+                let h = _mm_loadu_si128(src.as_ptr().add(i) as *const __m128i);
+                let f = _mm256_cvtph_ps(h);
+                _mm256_storeu_ps(dst.as_mut_ptr().add(i), f);
+                i += 8;
+            }
+        }
+        while i < n {
+            dst[i] = crate::storage::format::f16_bits_to_f32(src[i]);
+            i += 1;
+        }
+    }
+
+    #[target_feature(enable = "avx2", enable = "fma", enable = "f16c")]
+    unsafe fn encode_f16_f16c(src: &[f32], dst: &mut [u16]) {
+        assert_eq!(src.len(), dst.len());
+        let n = src.len();
+        let mut i = 0usize;
+        unsafe {
+            while i + 8 <= n {
+                let f = _mm256_loadu_ps(src.as_ptr().add(i));
+                let h = _mm256_cvtps_ph::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(f);
+                _mm_storeu_si128(dst.as_mut_ptr().add(i) as *mut __m128i, h);
+                i += 8;
+            }
+        }
+        while i < n {
+            dst[i] = crate::storage::format::f32_to_f16_bits(src[i]);
+            i += 1;
+        }
+    }
+
     #[target_feature(enable = "avx2", enable = "fma")]
     unsafe fn dot4_f32_avx2(q0: &[f32], q1: &[f32], q2: &[f32], q3: &[f32], k: &[f32]) -> [f32; 4] {
         let n = k.len();
@@ -733,16 +783,7 @@ mod imp {
                 d = _mm256_fmadd_ps(_mm256_loadu_ps(q3.as_ptr().add(i)), kv, d);
                 i += 8;
             }
-            let hsum = |v: __m256| -> f32 {
-                let lo = _mm256_castps256_ps128(v);
-                let hi = _mm256_extractf128_ps(v, 1);
-                let s = _mm_add_ps(lo, hi);
-                let sh = _mm_movehdup_ps(s);
-                let s2 = _mm_add_ps(s, sh);
-                let sh2 = _mm_movehl_ps(s2, s2);
-                _mm_cvtss_f32(_mm_add_ss(s2, sh2))
-            };
-            let mut r = [hsum(a), hsum(b), hsum(c), hsum(d)];
+            let mut r = [hsum256(a), hsum256(b), hsum256(c), hsum256(d)];
             while i < n {
                 let kv = k[i];
                 r[0] += q0[i] * kv;
@@ -808,10 +849,414 @@ mod imp {
         }
     }
 
+    #[target_feature(enable = "avx2", enable = "fma", enable = "f16c")]
+    unsafe fn dot4_f16_f16c(q0: &[f32], q1: &[f32], q2: &[f32], q3: &[f32], k: &[u16]) -> [f32; 4] {
+        let n = k.len();
+        let mut i = 0usize;
+        unsafe {
+            let (mut a, mut b, mut c, mut d) = (
+                _mm256_setzero_ps(),
+                _mm256_setzero_ps(),
+                _mm256_setzero_ps(),
+                _mm256_setzero_ps(),
+            );
+            while i + 8 <= n {
+                let kv = _mm256_cvtph_ps(_mm_loadu_si128(k.as_ptr().add(i) as *const __m128i));
+                a = _mm256_fmadd_ps(_mm256_loadu_ps(q0.as_ptr().add(i)), kv, a);
+                b = _mm256_fmadd_ps(_mm256_loadu_ps(q1.as_ptr().add(i)), kv, b);
+                c = _mm256_fmadd_ps(_mm256_loadu_ps(q2.as_ptr().add(i)), kv, c);
+                d = _mm256_fmadd_ps(_mm256_loadu_ps(q3.as_ptr().add(i)), kv, d);
+                i += 8;
+            }
+            let mut r = [hsum256(a), hsum256(b), hsum256(c), hsum256(d)];
+            while i < n {
+                let kv = crate::storage::format::f16_bits_to_f32(k[i]);
+                r[0] += q0[i] * kv;
+                r[1] += q1[i] * kv;
+                r[2] += q2[i] * kv;
+                r[3] += q3[i] * kv;
+                i += 1;
+            }
+            r
+        }
+    }
+
+    #[target_feature(enable = "avx2", enable = "fma", enable = "f16c")]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn axpy4_f16_f16c(
+        o0: &mut [f32],
+        o1: &mut [f32],
+        o2: &mut [f32],
+        o3: &mut [f32],
+        v: &[u16],
+        w0: f32,
+        w1: f32,
+        w2: f32,
+        w3: f32,
+    ) {
+        let n = v.len();
+        let mut i = 0usize;
+        unsafe {
+            let (vw0, vw1, vw2, vw3) = (
+                _mm256_set1_ps(w0),
+                _mm256_set1_ps(w1),
+                _mm256_set1_ps(w2),
+                _mm256_set1_ps(w3),
+            );
+            while i + 8 <= n {
+                let vv = _mm256_cvtph_ps(_mm_loadu_si128(v.as_ptr().add(i) as *const __m128i));
+                _mm256_storeu_ps(
+                    o0.as_mut_ptr().add(i),
+                    _mm256_fmadd_ps(vv, vw0, _mm256_loadu_ps(o0.as_ptr().add(i))),
+                );
+                _mm256_storeu_ps(
+                    o1.as_mut_ptr().add(i),
+                    _mm256_fmadd_ps(vv, vw1, _mm256_loadu_ps(o1.as_ptr().add(i))),
+                );
+                _mm256_storeu_ps(
+                    o2.as_mut_ptr().add(i),
+                    _mm256_fmadd_ps(vv, vw2, _mm256_loadu_ps(o2.as_ptr().add(i))),
+                );
+                _mm256_storeu_ps(
+                    o3.as_mut_ptr().add(i),
+                    _mm256_fmadd_ps(vv, vw3, _mm256_loadu_ps(o3.as_ptr().add(i))),
+                );
+                i += 8;
+            }
+            while i < n {
+                let vv = crate::storage::format::f16_bits_to_f32(v[i]);
+                o0[i] += w0 * vv;
+                o1[i] += w1 * vv;
+                o2[i] += w2 * vv;
+                o3[i] += w3 * vv;
+                i += 1;
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2", enable = "fma")]
+    unsafe fn dot4_bf16_avx2(q0: &[f32], q1: &[f32], q2: &[f32], q3: &[f32], k: &[u16]) -> [f32; 4] {
+        let n = k.len();
+        let mut i = 0usize;
+        unsafe {
+            let (mut a, mut b, mut c, mut d) = (
+                _mm256_setzero_ps(),
+                _mm256_setzero_ps(),
+                _mm256_setzero_ps(),
+                _mm256_setzero_ps(),
+            );
+            while i + 8 <= n {
+                let u16v = _mm_loadu_si128(k.as_ptr().add(i) as *const __m128i);
+                let kv = _mm256_castsi256_ps(_mm256_slli_epi32::<16>(_mm256_cvtepu16_epi32(u16v)));
+                a = _mm256_fmadd_ps(_mm256_loadu_ps(q0.as_ptr().add(i)), kv, a);
+                b = _mm256_fmadd_ps(_mm256_loadu_ps(q1.as_ptr().add(i)), kv, b);
+                c = _mm256_fmadd_ps(_mm256_loadu_ps(q2.as_ptr().add(i)), kv, c);
+                d = _mm256_fmadd_ps(_mm256_loadu_ps(q3.as_ptr().add(i)), kv, d);
+                i += 8;
+            }
+            let mut r = [hsum256(a), hsum256(b), hsum256(c), hsum256(d)];
+            while i < n {
+                let kv = crate::storage::format::bf16_bits_to_f32(k[i]);
+                r[0] += q0[i] * kv;
+                r[1] += q1[i] * kv;
+                r[2] += q2[i] * kv;
+                r[3] += q3[i] * kv;
+                i += 1;
+            }
+            r
+        }
+    }
+
+    #[target_feature(enable = "avx2", enable = "fma")]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn axpy4_bf16_avx2(
+        o0: &mut [f32],
+        o1: &mut [f32],
+        o2: &mut [f32],
+        o3: &mut [f32],
+        v: &[u16],
+        w0: f32,
+        w1: f32,
+        w2: f32,
+        w3: f32,
+    ) {
+        let n = v.len();
+        let mut i = 0usize;
+        unsafe {
+            let (vw0, vw1, vw2, vw3) = (
+                _mm256_set1_ps(w0),
+                _mm256_set1_ps(w1),
+                _mm256_set1_ps(w2),
+                _mm256_set1_ps(w3),
+            );
+            while i + 8 <= n {
+                let u16v = _mm_loadu_si128(v.as_ptr().add(i) as *const __m128i);
+                let vv = _mm256_castsi256_ps(_mm256_slli_epi32::<16>(_mm256_cvtepu16_epi32(u16v)));
+                _mm256_storeu_ps(
+                    o0.as_mut_ptr().add(i),
+                    _mm256_fmadd_ps(vv, vw0, _mm256_loadu_ps(o0.as_ptr().add(i))),
+                );
+                _mm256_storeu_ps(
+                    o1.as_mut_ptr().add(i),
+                    _mm256_fmadd_ps(vv, vw1, _mm256_loadu_ps(o1.as_ptr().add(i))),
+                );
+                _mm256_storeu_ps(
+                    o2.as_mut_ptr().add(i),
+                    _mm256_fmadd_ps(vv, vw2, _mm256_loadu_ps(o2.as_ptr().add(i))),
+                );
+                _mm256_storeu_ps(
+                    o3.as_mut_ptr().add(i),
+                    _mm256_fmadd_ps(vv, vw3, _mm256_loadu_ps(o3.as_ptr().add(i))),
+                );
+                i += 8;
+            }
+            while i < n {
+                let vv = crate::storage::format::bf16_bits_to_f32(v[i]);
+                o0[i] += w0 * vv;
+                o1[i] += w1 * vv;
+                o2[i] += w2 * vv;
+                o3[i] += w3 * vv;
+                i += 1;
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2", enable = "fma")]
+    unsafe fn dot4_int8_avx2(q0: &[f32], q1: &[f32], q2: &[f32], q3: &[f32], k: &[i8]) -> [f32; 4] {
+        let n = k.len();
+        let mut i = 0usize;
+        unsafe {
+            let (mut a, mut b, mut c, mut d) = (
+                _mm256_setzero_ps(),
+                _mm256_setzero_ps(),
+                _mm256_setzero_ps(),
+                _mm256_setzero_ps(),
+            );
+            while i + 8 <= n {
+                let raw = _mm_loadl_epi64(k.as_ptr().add(i) as *const __m128i);
+                let kv = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(raw));
+                a = _mm256_fmadd_ps(_mm256_loadu_ps(q0.as_ptr().add(i)), kv, a);
+                b = _mm256_fmadd_ps(_mm256_loadu_ps(q1.as_ptr().add(i)), kv, b);
+                c = _mm256_fmadd_ps(_mm256_loadu_ps(q2.as_ptr().add(i)), kv, c);
+                d = _mm256_fmadd_ps(_mm256_loadu_ps(q3.as_ptr().add(i)), kv, d);
+                i += 8;
+            }
+            let mut r = [hsum256(a), hsum256(b), hsum256(c), hsum256(d)];
+            while i < n {
+                let kv = k[i] as f32;
+                r[0] += q0[i] * kv;
+                r[1] += q1[i] * kv;
+                r[2] += q2[i] * kv;
+                r[3] += q3[i] * kv;
+                i += 1;
+            }
+            r
+        }
+    }
+
+    #[target_feature(enable = "avx2", enable = "fma")]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn axpy4_int8_avx2(
+        o0: &mut [f32],
+        o1: &mut [f32],
+        o2: &mut [f32],
+        o3: &mut [f32],
+        v: &[i8],
+        w0: f32,
+        w1: f32,
+        w2: f32,
+        w3: f32,
+    ) {
+        let n = v.len();
+        let mut i = 0usize;
+        unsafe {
+            let (vw0, vw1, vw2, vw3) = (
+                _mm256_set1_ps(w0),
+                _mm256_set1_ps(w1),
+                _mm256_set1_ps(w2),
+                _mm256_set1_ps(w3),
+            );
+            while i + 8 <= n {
+                let raw = _mm_loadl_epi64(v.as_ptr().add(i) as *const __m128i);
+                let vv = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(raw));
+                _mm256_storeu_ps(
+                    o0.as_mut_ptr().add(i),
+                    _mm256_fmadd_ps(vv, vw0, _mm256_loadu_ps(o0.as_ptr().add(i))),
+                );
+                _mm256_storeu_ps(
+                    o1.as_mut_ptr().add(i),
+                    _mm256_fmadd_ps(vv, vw1, _mm256_loadu_ps(o1.as_ptr().add(i))),
+                );
+                _mm256_storeu_ps(
+                    o2.as_mut_ptr().add(i),
+                    _mm256_fmadd_ps(vv, vw2, _mm256_loadu_ps(o2.as_ptr().add(i))),
+                );
+                _mm256_storeu_ps(
+                    o3.as_mut_ptr().add(i),
+                    _mm256_fmadd_ps(vv, vw3, _mm256_loadu_ps(o3.as_ptr().add(i))),
+                );
+                i += 8;
+            }
+            while i < n {
+                let vv = v[i] as f32;
+                o0[i] += w0 * vv;
+                o1[i] += w1 * vv;
+                o2[i] += w2 * vv;
+                o3[i] += w3 * vv;
+                i += 1;
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2", enable = "fma")]
+    unsafe fn dot4_int4_avx2(q0: &[f32], q1: &[f32], q2: &[f32], q3: &[f32], k_packed: &[u8]) -> [f32; 4] {
+        let mut bi = 0usize;
+        unsafe {
+            let (mut a, mut b, mut c, mut d) = (
+                _mm256_setzero_ps(),
+                _mm256_setzero_ps(),
+                _mm256_setzero_ps(),
+                _mm256_setzero_ps(),
+            );
+            let mask0f = _mm_set1_epi8(0x0f);
+            let bias7 = _mm_set1_epi8(7);
+            while bi + 8 <= k_packed.len() {
+                let bytes = _mm_loadl_epi64(k_packed.as_ptr().add(bi) as *const __m128i);
+                let lo = _mm_and_si128(bytes, mask0f);
+                let hi = _mm_and_si128(_mm_srli_epi16::<4>(bytes), mask0f);
+                let nibbles = _mm_unpacklo_epi8(lo, hi);
+                let signed = _mm_sub_epi8(nibbles, bias7);
+                let kv0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(signed));
+                let kv1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128::<8>(signed)));
+                let i = bi * 2;
+                a = _mm256_fmadd_ps(_mm256_loadu_ps(q0.as_ptr().add(i)), kv0, a);
+                b = _mm256_fmadd_ps(_mm256_loadu_ps(q1.as_ptr().add(i)), kv0, b);
+                c = _mm256_fmadd_ps(_mm256_loadu_ps(q2.as_ptr().add(i)), kv0, c);
+                d = _mm256_fmadd_ps(_mm256_loadu_ps(q3.as_ptr().add(i)), kv0, d);
+                a = _mm256_fmadd_ps(_mm256_loadu_ps(q0.as_ptr().add(i + 8)), kv1, a);
+                b = _mm256_fmadd_ps(_mm256_loadu_ps(q1.as_ptr().add(i + 8)), kv1, b);
+                c = _mm256_fmadd_ps(_mm256_loadu_ps(q2.as_ptr().add(i + 8)), kv1, c);
+                d = _mm256_fmadd_ps(_mm256_loadu_ps(q3.as_ptr().add(i + 8)), kv1, d);
+                bi += 8;
+            }
+            let mut r = [hsum256(a), hsum256(b), hsum256(c), hsum256(d)];
+            while bi < k_packed.len() {
+                let byte = k_packed[bi];
+                let i = bi * 2;
+                let kv0 = ((byte & 0x0f) as i8 - 7) as f32;
+                let kv1 = ((byte >> 4) as i8 - 7) as f32;
+                r[0] += q0[i] * kv0 + q0[i + 1] * kv1;
+                r[1] += q1[i] * kv0 + q1[i + 1] * kv1;
+                r[2] += q2[i] * kv0 + q2[i + 1] * kv1;
+                r[3] += q3[i] * kv0 + q3[i + 1] * kv1;
+                bi += 1;
+            }
+            r
+        }
+    }
+
+    #[target_feature(enable = "avx2", enable = "fma")]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn axpy4_int4_avx2(
+        o0: &mut [f32],
+        o1: &mut [f32],
+        o2: &mut [f32],
+        o3: &mut [f32],
+        v_packed: &[u8],
+        w0: f32,
+        w1: f32,
+        w2: f32,
+        w3: f32,
+    ) {
+        let mut bi = 0usize;
+        unsafe {
+            let (vw0, vw1, vw2, vw3) = (
+                _mm256_set1_ps(w0),
+                _mm256_set1_ps(w1),
+                _mm256_set1_ps(w2),
+                _mm256_set1_ps(w3),
+            );
+            let mask0f = _mm_set1_epi8(0x0f);
+            let bias7 = _mm_set1_epi8(7);
+            while bi + 8 <= v_packed.len() {
+                let bytes = _mm_loadl_epi64(v_packed.as_ptr().add(bi) as *const __m128i);
+                let lo = _mm_and_si128(bytes, mask0f);
+                let hi = _mm_and_si128(_mm_srli_epi16::<4>(bytes), mask0f);
+                let nibbles = _mm_unpacklo_epi8(lo, hi);
+                let signed = _mm_sub_epi8(nibbles, bias7);
+                let vv0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(signed));
+                let vv1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128::<8>(signed)));
+                let i = bi * 2;
+                _mm256_storeu_ps(
+                    o0.as_mut_ptr().add(i),
+                    _mm256_fmadd_ps(vv0, vw0, _mm256_loadu_ps(o0.as_ptr().add(i))),
+                );
+                _mm256_storeu_ps(
+                    o1.as_mut_ptr().add(i),
+                    _mm256_fmadd_ps(vv0, vw1, _mm256_loadu_ps(o1.as_ptr().add(i))),
+                );
+                _mm256_storeu_ps(
+                    o2.as_mut_ptr().add(i),
+                    _mm256_fmadd_ps(vv0, vw2, _mm256_loadu_ps(o2.as_ptr().add(i))),
+                );
+                _mm256_storeu_ps(
+                    o3.as_mut_ptr().add(i),
+                    _mm256_fmadd_ps(vv0, vw3, _mm256_loadu_ps(o3.as_ptr().add(i))),
+                );
+                _mm256_storeu_ps(
+                    o0.as_mut_ptr().add(i + 8),
+                    _mm256_fmadd_ps(vv1, vw0, _mm256_loadu_ps(o0.as_ptr().add(i + 8))),
+                );
+                _mm256_storeu_ps(
+                    o1.as_mut_ptr().add(i + 8),
+                    _mm256_fmadd_ps(vv1, vw1, _mm256_loadu_ps(o1.as_ptr().add(i + 8))),
+                );
+                _mm256_storeu_ps(
+                    o2.as_mut_ptr().add(i + 8),
+                    _mm256_fmadd_ps(vv1, vw2, _mm256_loadu_ps(o2.as_ptr().add(i + 8))),
+                );
+                _mm256_storeu_ps(
+                    o3.as_mut_ptr().add(i + 8),
+                    _mm256_fmadd_ps(vv1, vw3, _mm256_loadu_ps(o3.as_ptr().add(i + 8))),
+                );
+                bi += 8;
+            }
+            while bi < v_packed.len() {
+                let byte = v_packed[bi];
+                let i = bi * 2;
+                let vv0 = ((byte & 0x0f) as i8 - 7) as f32;
+                let vv1 = ((byte >> 4) as i8 - 7) as f32;
+                o0[i] += w0 * vv0;
+                o0[i + 1] += w0 * vv1;
+                o1[i] += w1 * vv0;
+                o1[i + 1] += w1 * vv1;
+                o2[i] += w2 * vv0;
+                o2[i + 1] += w2 * vv1;
+                o3[i] += w3 * vv0;
+                o3[i + 1] += w3 * vv1;
+                bi += 1;
+            }
+        }
+    }
+
     pub fn decode_f16(src: &[u16], dst: &mut [f32]) {
+        if std::is_x86_feature_detected!("avx2")
+            && std::is_x86_feature_detected!("fma")
+            && std::is_x86_feature_detected!("f16c")
+        {
+            unsafe { decode_f16_f16c(src, dst) };
+            return;
+        }
         super::fallback::decode_f16(src, dst);
     }
     pub fn encode_f16(src: &[f32], dst: &mut [u16]) {
+        if std::is_x86_feature_detected!("avx2")
+            && std::is_x86_feature_detected!("fma")
+            && std::is_x86_feature_detected!("f16c")
+        {
+            unsafe { encode_f16_f16c(src, dst) };
+            return;
+        }
         super::fallback::encode_f16(src, dst);
     }
     pub fn dot4_f32(q0: &[f32], q1: &[f32], q2: &[f32], q3: &[f32], k: &[f32]) -> [f32; 4] {
@@ -838,9 +1283,108 @@ mod imp {
         }
         super::fallback::axpy4_f32(o0, o1, o2, o3, v, w0, w1, w2, w3);
     }
-    pub use super::fallback::{
-        axpy4_bf16, axpy4_f16, axpy4_int4, axpy4_int8, dot4_bf16, dot4_f16, dot4_int4, dot4_int8,
-    };
+    pub fn dot4_f16(q0: &[f32], q1: &[f32], q2: &[f32], q3: &[f32], k: &[u16]) -> [f32; 4] {
+        if std::is_x86_feature_detected!("avx2")
+            && std::is_x86_feature_detected!("fma")
+            && std::is_x86_feature_detected!("f16c")
+        {
+            return unsafe { dot4_f16_f16c(q0, q1, q2, q3, k) };
+        }
+        super::fallback::dot4_f16(q0, q1, q2, q3, k)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn axpy4_f16(
+        o0: &mut [f32],
+        o1: &mut [f32],
+        o2: &mut [f32],
+        o3: &mut [f32],
+        v: &[u16],
+        w0: f32,
+        w1: f32,
+        w2: f32,
+        w3: f32,
+    ) {
+        if std::is_x86_feature_detected!("avx2")
+            && std::is_x86_feature_detected!("fma")
+            && std::is_x86_feature_detected!("f16c")
+        {
+            unsafe { axpy4_f16_f16c(o0, o1, o2, o3, v, w0, w1, w2, w3) };
+            return;
+        }
+        super::fallback::axpy4_f16(o0, o1, o2, o3, v, w0, w1, w2, w3);
+    }
+    pub fn dot4_bf16(q0: &[f32], q1: &[f32], q2: &[f32], q3: &[f32], k: &[u16]) -> [f32; 4] {
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            return unsafe { dot4_bf16_avx2(q0, q1, q2, q3, k) };
+        }
+        super::fallback::dot4_bf16(q0, q1, q2, q3, k)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn axpy4_bf16(
+        o0: &mut [f32],
+        o1: &mut [f32],
+        o2: &mut [f32],
+        o3: &mut [f32],
+        v: &[u16],
+        w0: f32,
+        w1: f32,
+        w2: f32,
+        w3: f32,
+    ) {
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            unsafe { axpy4_bf16_avx2(o0, o1, o2, o3, v, w0, w1, w2, w3) };
+            return;
+        }
+        super::fallback::axpy4_bf16(o0, o1, o2, o3, v, w0, w1, w2, w3);
+    }
+    pub fn dot4_int8(q0: &[f32], q1: &[f32], q2: &[f32], q3: &[f32], k: &[i8]) -> [f32; 4] {
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            return unsafe { dot4_int8_avx2(q0, q1, q2, q3, k) };
+        }
+        super::fallback::dot4_int8(q0, q1, q2, q3, k)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn axpy4_int8(
+        o0: &mut [f32],
+        o1: &mut [f32],
+        o2: &mut [f32],
+        o3: &mut [f32],
+        v: &[i8],
+        w0: f32,
+        w1: f32,
+        w2: f32,
+        w3: f32,
+    ) {
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            unsafe { axpy4_int8_avx2(o0, o1, o2, o3, v, w0, w1, w2, w3) };
+            return;
+        }
+        super::fallback::axpy4_int8(o0, o1, o2, o3, v, w0, w1, w2, w3);
+    }
+    pub fn dot4_int4(q0: &[f32], q1: &[f32], q2: &[f32], q3: &[f32], k_packed: &[u8]) -> [f32; 4] {
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            return unsafe { dot4_int4_avx2(q0, q1, q2, q3, k_packed) };
+        }
+        super::fallback::dot4_int4(q0, q1, q2, q3, k_packed)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn axpy4_int4(
+        o0: &mut [f32],
+        o1: &mut [f32],
+        o2: &mut [f32],
+        o3: &mut [f32],
+        v_packed: &[u8],
+        w0: f32,
+        w1: f32,
+        w2: f32,
+        w3: f32,
+    ) {
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            unsafe { axpy4_int4_avx2(o0, o1, o2, o3, v_packed, w0, w1, w2, w3) };
+            return;
+        }
+        super::fallback::axpy4_int4(o0, o1, o2, o3, v_packed, w0, w1, w2, w3);
+    }
 }
 
 #[cfg(not(target_arch = "aarch64"))]
