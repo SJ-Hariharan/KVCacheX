@@ -5,7 +5,7 @@ Parameters: 400 requests per run, seeds 1..=3, bench 3 warm-up + 20 reps. (full 
 
 Methodology: [docs/benchmarking.md](../docs/benchmarking.md).
 
-Environment: `{   "os": "macos",   "arch": "aarch64",   "available_parallelism": 8,   "debug_build": false,   "hardware": "Apple M1; 8 (4 performance and 4 efficiency); 8 GB; ",   "rustc": "rustc 1.99.1 (58cf8f9c3 2026-10-13)" } `
+Environment: `{   "os": "macos",   "arch": "aarch64",   "available_parallelism": 8,   "debug_build": false,   "hardware": null,   "rustc": null } `
 
 ## 1. Scheduler simulation (synthetic, time in steps)
 
@@ -20,6 +20,8 @@ Same requests, scheduler and KV byte budget for every backend. *mem held* = shar
 | contiguous | 2622 | 20.5 | 20.5 | 25 | 57302 | 0 | 0 | 81.9% | 64.9% | 1144 / 2228 | 1271 / 2347 |
 | paged | 889 | 60.5 | 60.5 | 94 | 67341 | 0 | 59 | 86.6% | 3.2% | 234 / 496 | 385 / 681 |
 | paged+prefix | 889 | 60.5 | 60.5 | 94 | 65085 | 2256 | 59 | 86.6% | 3.2% | 234 / 496 | 385 / 681 |
+| paged+leaf-lru | 889 | 60.5 | 60.5 | 94 | 65085 | 2256 | 59 | 86.6% | 3.2% | 234 / 496 | 385 / 681 |
+| paged+prefix+swap | 889 | 60.5 | 60.5 | 94 | 57302 | 10039 | 59 | 86.6% | 3.2% | 234 / 496 | 385 / 681 |
 
 Across seeds (mean ± stdev): steps to drain relative to contiguous, and mean memory waste.
 
@@ -28,6 +30,8 @@ Across seeds (mean ± stdev): steps to drain relative to contiguous, and mean me
 | contiguous | 1.000 ± 0.000 | 20.6 ± 0.2 | 57.0 ± 1.3 | 64.6% ± 0.6 |
 | paged | 0.358 ± 0.016 | 57.6 ± 2.6 | 68.7 ± 1.6 | 3.1% ± 0.1 |
 | paged+prefix | 0.358 ± 0.016 | 57.6 ± 2.6 | 66.2 ± 1.2 | 3.1% ± 0.1 |
+| paged+leaf-lru | 0.358 ± 0.016 | 57.6 ± 2.6 | 66.2 ± 1.2 | 3.1% ± 0.1 |
+| paged+prefix+swap | 0.358 ± 0.016 | 57.6 ± 2.6 | 57.0 ± 1.3 | 3.1% ± 0.1 |
 
 ### long (prompt U[1024,4096], output U[64,512], max_tokens 1024)
 
@@ -38,6 +42,8 @@ Across seeds (mean ± stdev): steps to drain relative to contiguous, and mean me
 | contiguous | 32548 | 3.5 | 3.5 | 5 | 1034968 | 0 | 0 | 77.3% | 23.6% | 15595 / 31707 | 15883 / 31988 |
 | paged | 21565 | 5.3 | 5.3 | 8 | 1087434 | 0 | 21 | 89.4% | 0.3% | 10115 / 20759 | 10317 / 21013 |
 | paged+prefix | 21564 | 5.3 | 5.3 | 8 | 1039916 | 47520 | 21 | 89.4% | 0.3% | 10115 / 20759 | 10317 / 21013 |
+| paged+leaf-lru | 21564 | 5.3 | 5.3 | 8 | 1039916 | 47520 | 21 | 89.4% | 0.3% | 10115 / 20759 | 10317 / 21013 |
+| paged+prefix+swap | 21564 | 5.3 | 5.3 | 8 | 1034968 | 52468 | 21 | 89.4% | 0.3% | 10115 / 20759 | 10317 / 21013 |
 
 Across seeds (mean ± stdev): steps to drain relative to contiguous, and mean memory waste.
 
@@ -46,6 +52,8 @@ Across seeds (mean ± stdev): steps to drain relative to contiguous, and mean me
 | contiguous | 1.000 ± 0.000 | 3.4 ± 0.1 | 1045.6 ± 28.6 | 23.3% ± 0.5 |
 | paged | 0.651 ± 0.010 | 5.3 ± 0.1 | 1104.7 ± 35.1 | 0.3% ± 0.0 |
 | paged+prefix | 0.651 ± 0.010 | 5.3 ± 0.1 | 1050.9 ± 30.6 | 0.3% ± 0.0 |
+| paged+leaf-lru | 0.651 ± 0.010 | 5.3 ± 0.1 | 1050.9 ± 30.6 | 0.3% ± 0.0 |
+| paged+prefix+swap | 0.651 ± 0.010 | 5.3 ± 0.1 | 1045.6 ± 28.6 | 0.3% ± 0.0 |
 
 ### mixed (85% short / 15% long)
 
@@ -56,6 +64,8 @@ Across seeds (mean ± stdev): steps to drain relative to contiguous, and mean me
 | contiguous | 7332 | 8.9 | 8.9 | 21 | 193333 | 0 | 0 | 75.7% | 37.6% | 3008 / 6602 | 3245 / 6778 |
 | paged | 3871 | 16.9 | 16.9 | 45 | 223430 | 0 | 63 | 89.2% | 0.8% | 1414 / 3156 | 1606 / 3381 |
 | paged+prefix | 3871 | 16.9 | 16.9 | 45 | 201478 | 21952 | 63 | 89.2% | 0.8% | 1414 / 3156 | 1606 / 3381 |
+| paged+leaf-lru | 3871 | 16.9 | 16.9 | 45 | 201478 | 21952 | 63 | 89.2% | 0.8% | 1414 / 3156 | 1606 / 3381 |
+| paged+prefix+swap | 3871 | 16.9 | 16.9 | 45 | 193333 | 30097 | 63 | 89.2% | 0.8% | 1414 / 3156 | 1606 / 3381 |
 
 Across seeds (mean ± stdev): steps to drain relative to contiguous, and mean memory waste.
 
@@ -64,6 +74,8 @@ Across seeds (mean ± stdev): steps to drain relative to contiguous, and mean me
 | contiguous | 1.000 ± 0.000 | 8.9 ± 0.4 | 196.2 ± 15.8 | 37.4% ± 1.3 |
 | paged | 0.543 ± 0.026 | 16.4 ± 1.5 | 215.3 ± 18.0 | 0.8% ± 0.1 |
 | paged+prefix | 0.543 ± 0.026 | 16.4 ± 1.5 | 203.1 ± 15.3 | 0.8% ± 0.1 |
+| paged+leaf-lru | 0.543 ± 0.026 | 16.4 ± 1.5 | 203.1 ± 15.3 | 0.8% ± 0.1 |
+| paged+prefix+swap | 0.543 ± 0.026 | 16.4 ± 1.5 | 196.2 ± 15.8 | 0.8% ± 0.1 |
 
 ### shared-prefix (4 system prompts of 1024 tok (Zipf-like 8:4:2:1) + unique U[32,256], output U[32,256], max_tokens 512)
 
@@ -74,6 +86,8 @@ Across seeds (mean ± stdev): steps to drain relative to contiguous, and mean me
 | contiguous | 7593 | 7.6 | 7.6 | 9 | 464256 | 0 | 0 | 77.6% | 25.3% | 3549 / 7068 | 3702 / 7223 |
 | paged | 4690 | 12.3 | 12.3 | 13 | 494628 | 0 | 26 | 94.3% | 0.6% | 2144 / 4244 | 2253 / 4389 |
 | paged+prefix | 1231 | 46.9 | 47.0 | 75 | 69667 | 512992 | 102 | 90.7% | 2.3% | 359 / 784 | 515 / 1010 |
+| paged+leaf-lru | 1231 | 46.9 | 47.0 | 75 | 69667 | 512992 | 102 | 90.7% | 2.3% | 359 / 784 | 515 / 1010 |
+| paged+prefix+swap | 1231 | 46.9 | 47.0 | 75 | 58752 | 523907 | 102 | 90.7% | 2.3% | 359 / 784 | 515 / 1010 |
 
 Across seeds (mean ± stdev): steps to drain relative to contiguous, and mean memory waste.
 
@@ -82,6 +96,8 @@ Across seeds (mean ± stdev): steps to drain relative to contiguous, and mean me
 | contiguous | 1.000 ± 0.000 | 7.7 ± 0.1 | 466.2 ± 2.0 | 25.3% ± 0.1 |
 | paged | 0.628 ± 0.010 | 12.3 ± 0.1 | 491.9 ± 3.8 | 0.6% ± 0.0 |
 | paged+prefix | 0.167 ± 0.004 | 46.1 ± 0.8 | 71.6 ± 2.0 | 2.2% ± 0.0 |
+| paged+leaf-lru | 0.167 ± 0.004 | 46.1 ± 0.8 | 71.6 ± 2.0 | 2.2% ± 0.0 |
+| paged+prefix+swap | 0.167 ± 0.004 | 46.1 ± 0.8 | 61.2 ± 2.2 | 2.2% ± 0.0 |
 
 ### parallel (groups of 4 identical prompts U[256,1024], output U[32,256], max_tokens 512)
 
@@ -92,6 +108,8 @@ Across seeds (mean ± stdev): steps to drain relative to contiguous, and mean me
 | contiguous | 4897 | 11.5 | 11.5 | 17 | 246168 | 0 | 0 | 79.4% | 37.6% | 2236 / 4473 | 2372 / 4623 |
 | paged | 2631 | 21.4 | 21.5 | 30 | 263707 | 0 | 29 | 92.9% | 1.1% | 1068 / 2207 | 1216 / 2370 |
 | paged+prefix | 1267 | 44.5 | 44.6 | 85 | 74260 | 233248 | 111 | 88.2% | 2.3% | 394 / 847 | 526 / 1048 |
+| paged+leaf-lru | 1267 | 44.5 | 44.6 | 85 | 74260 | 233248 | 111 | 88.2% | 2.3% | 394 / 847 | 526 / 1048 |
+| paged+prefix+swap | 1267 | 44.5 | 44.6 | 85 | 63576 | 243932 | 111 | 88.2% | 2.3% | 394 / 847 | 526 / 1048 |
 
 Across seeds (mean ± stdev): steps to drain relative to contiguous, and mean memory waste.
 
@@ -100,33 +118,57 @@ Across seeds (mean ± stdev): steps to drain relative to contiguous, and mean me
 | contiguous | 1.000 ± 0.000 | 11.4 ± 0.2 | 252.6 ± 8.3 | 37.1% ± 0.9 |
 | paged | 0.541 ± 0.007 | 21.1 ± 0.7 | 269.9 ± 7.5 | 1.0% ± 0.0 |
 | paged+prefix | 0.259 ± 0.000 | 44.0 ± 0.8 | 76.0 ± 4.7 | 2.2% ± 0.1 |
+| paged+leaf-lru | 0.259 ± 0.000 | 44.0 ± 0.8 | 76.0 ± 4.7 | 2.2% ± 0.1 |
+| paged+prefix+swap | 0.259 ± 0.000 | 44.0 ± 0.8 | 65.3 ± 2.1 | 2.2% ± 0.1 |
+
+### speculative (shared 256-tok prefix + U[32,128], output U[32,128] (draft-and-verify))
+
+400 requests, rate 2/step, llama-3-8b with 2.0 GiB KV = 1024 blocks x 16. Seed 1:
+
+| backend | steps | gen tok/step | mean batch | peak batch | prefill computed | prefix-cached | preemptions | mem held | mem waste | TTFT p50/p99 (steps) | E2E p50/p99 (steps) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| contiguous | 1402 | 22.6 | 22.6 | 27 | 135336 | 0 | 0 | 82.0% | 35.3% | 517 / 1060 | 598 / 1161 |
+| paged | 847 | 37.4 | 37.5 | 44 | 140453 | 0 | 15 | 89.1% | 1.9% | 252 / 517 | 321 / 622 |
+| paged+prefix | 379 | 83.7 | 83.7 | 128 | 35119 | 108144 | 23 | 70.0% | 5.3% | 19 / 48 | 98 / 169 |
+| paged+leaf-lru | 379 | 83.7 | 83.7 | 128 | 35119 | 108144 | 23 | 70.0% | 5.3% | 19 / 48 | 98 / 169 |
+| paged+prefix+swap | 379 | 83.7 | 83.7 | 128 | 33192 | 110071 | 23 | 70.0% | 5.3% | 19 / 48 | 98 / 169 |
+
+Across seeds (mean ± stdev): steps to drain relative to contiguous, and mean memory waste.
+
+| backend | steps ratio | gen tok/step | prefill computed (k tok) | mem waste |
+|---|---:|---:|---:|---:|
+| contiguous | 1.000 ± 0.000 | 22.7 ± 0.1 | 134.2 ± 1.0 | 35.5% ± 0.3 |
+| paged | 0.606 ± 0.003 | 37.5 ± 0.1 | 139.0 ± 1.6 | 1.9% ± 0.0 |
+| paged+prefix | 0.263 ± 0.007 | 86.6 ± 2.5 | 33.8 ± 1.2 | 5.4% ± 0.1 |
+| paged+leaf-lru | 0.263 ± 0.007 | 86.6 ± 2.5 | 33.8 ± 1.2 | 5.4% ± 0.1 |
+| paged+prefix+swap | 0.263 ± 0.007 | 86.6 ± 2.5 | 32.0 ± 1.0 | 5.4% ± 0.1 |
 
 ## 2. Metadata operation latency (wall clock, release build)
 
 3 warm-up + 20 measured repetitions per scenario; block size 16.
 
-Timer overhead (empty closure): p50 42 ns, p99 42 ns. Not subtracted.
+Timer overhead (empty closure): p50 0 ns, p99 42 ns. Not subtracted.
 
 | operation | n | mean ns | p50 ns | p95 ns | p99 ns | max ns | description |
 |---|---:|---:|---:|---:|---:|---:|---|
-| create_512 | 5120 | 705 | 583 | 875 | 3250 | 51916 | create a 512-token unique prompt (prefix caching off); 256 live seqs per rep |
-| release_512 | 5120 | 346 | 333 | 416 | 500 | 15250 | release a 512-token sequence, tail-first (prefix caching off) |
-| create_512_miss+prefix | 5120 | 910 | 750 | 1167 | 4042 | 71750 | create a 512-token unique prompt (prefix caching on); 256 live seqs per rep |
-| release_512+prefix | 5120 | 646 | 542 | 833 | 1292 | 92709 | release a 512-token sequence, tail-first (prefix caching on) |
-| create_1088_hit1024 | 5120 | 7439 | 6916 | 8250 | 23666 | 143334 | create 1024 shared + 64 unique tokens; 64 of 68 blocks served from prefix cache |
-| decode_append_1 | 327680 | 246 | 209 | 375 | 583 | 185208 | append 1 token + mark_computed, 256 live seqs x 64 rounds (prefix caching on) |
-| fork_1024 | 5120 | 718 | 541 | 917 | 3667 | 93666 | fork a fully computed 1024-token sequence (64 block refs) |
-| baseline_reserve | 5120 | 533 | 500 | 916 | 1083 | 33166 | contiguous first-fit reserve, 256 live extents with holes (baseline) |
+| create_512 | 5120 | 173 | 125 | 292 | 834 | 6167 | create a 512-token unique prompt (prefix caching off); 256 live seqs per rep |
+| release_512 | 5120 | 77 | 83 | 84 | 292 | 417 | release a 512-token sequence, tail-first (prefix caching off) |
+| create_512_miss+prefix | 5120 | 198 | 167 | 375 | 709 | 5542 | create a 512-token unique prompt (prefix caching on); 256 live seqs per rep |
+| release_512+prefix | 5120 | 172 | 167 | 208 | 542 | 2042 | release a 512-token sequence, tail-first (prefix caching on) |
+| create_1088_hit1024 | 5120 | 378 | 334 | 500 | 750 | 12542 | create 1024 shared + 64 unique tokens; 64 of 68 blocks served from prefix cache |
+| decode_append_1 | 327680 | 45 | 41 | 250 | 292 | 70666 | append 1 token + mark_computed, 256 live seqs x 64 rounds (prefix caching on) |
+| fork_1024 | 5120 | 59 | 42 | 84 | 291 | 875 | fork a fully computed 1024-token sequence (64 block refs) |
+| baseline_reserve | 5120 | 206 | 208 | 375 | 375 | 459 | contiguous first-fit reserve, 256 live extents with holes (baseline) |
 
 SharedCacheManager throughput (11 ops per cycle; *per-op* locks each op, *batched* locks once per cycle):
 
 | threads | locking | ops/s mean | stdev | min | max |
 |---:|---|---:|---:|---:|---:|
-| 1 | per-op | 4908347 | 257682 | 4295861 | 5147051 |
-| 2 | per-op | 2154111 | 271240 | 1754033 | 2565136 |
-| 4 | per-op | 1248148 | 351234 | 817518 | 2143592 |
-| 8 | per-op | 914027 | 143448 | 429464 | 1229618 |
-| 1 | batched | 2986827 | 376170 | 2480096 | 3821545 |
-| 2 | batched | 2501617 | 97872 | 2282182 | 2640376 |
-| 4 | batched | 1613939 | 124905 | 1451190 | 2032614 |
-| 8 | batched | 1432218 | 82855 | 1219112 | 1559314 |
+| 1 | per-op | 27873966 | 799569 | 25675949 | 28613234 |
+| 2 | per-op | 17256842 | 521266 | 16655626 | 18571607 |
+| 4 | per-op | 9517986 | 287816 | 8943808 | 9966448 |
+| 8 | per-op | 6177248 | 186338 | 5885295 | 6508214 |
+| 1 | batched | 32390854 | 460416 | 31613011 | 33000033 |
+| 2 | batched | 22086103 | 1322120 | 19602383 | 24778263 |
+| 4 | batched | 8279956 | 533489 | 7446190 | 9474506 |
+| 8 | batched | 8024715 | 419873 | 6767647 | 8829782 |

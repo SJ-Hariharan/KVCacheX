@@ -51,7 +51,7 @@
         "p99": 2347,
         "max": 2414
       },
-      "wall_ms": 3.13625,
+      "wall_ms": 1.453541,
       "backend_counters": {
         "allocation_failures": 2431,
         "peak_reserved_tokens": 16350,
@@ -96,7 +96,7 @@
         "p99": 681,
         "max": 695
       },
-      "wall_ms": 16.156291,
+      "wall_ms": 4.795375,
       "backend_counters": {
         "blocks_allocated": 7773,
         "allocation_failures": 59,
@@ -146,7 +146,7 @@
         "p99": 681,
         "max": 695
       },
-      "wall_ms": 17.83125,
+      "wall_ms": 6.925709,
       "backend_counters": {
         "blocks_allocated": 7632,
         "allocation_failures": 59,
@@ -156,6 +156,99 @@
         "prefix_revived_blocks": 141,
         "prefix_block_hit_rate": 0.03526763381690846,
         "peak_used_blocks": 1024
+      }
+    },
+    {
+      "backend": "paged+leaf-lru",
+      "steps": 889,
+      "completed": 400,
+      "rejected": 0,
+      "truncated": false,
+      "generated_tokens": 53750,
+      "generated_tokens_per_step": 60.46119235095613,
+      "prompt_tokens": 57302,
+      "prefill_computed_tokens": 65085,
+      "prefix_cached_tokens": 2256,
+      "preemptions": 59,
+      "recomputed_tokens": 10039,
+      "mean_running_seqs": 60.52755905511811,
+      "peak_running_seqs": 94,
+      "mean_held_fraction": 0.8656375228487064,
+      "mean_stored_fraction": 0.8379281111589567,
+      "mean_waste_fraction": 0.03166481867150013,
+      "ttft_steps": {
+        "n": 400,
+        "mean": 234.1625,
+        "stdev": 167.20659738560911,
+        "min": 1,
+        "p50": 234,
+        "p95": 471,
+        "p99": 496,
+        "max": 510
+      },
+      "e2e_steps": {
+        "n": 400,
+        "mean": 369.8925,
+        "stdev": 169.58795987358673,
+        "min": 25,
+        "p50": 385,
+        "p95": 642,
+        "p99": 681,
+        "max": 695
+      },
+      "wall_ms": 7.238208,
+      "backend_counters": {
+        "blocks_allocated": 7632,
+        "evictions": 6198,
+        "orphans_reclaimed": 0,
+        "prefix_hit_blocks": 141,
+        "prefix_block_hit_rate": 0.03526763381690846
+      }
+    },
+    {
+      "backend": "paged+prefix+swap",
+      "steps": 889,
+      "completed": 400,
+      "rejected": 0,
+      "truncated": false,
+      "generated_tokens": 53750,
+      "generated_tokens_per_step": 60.46119235095613,
+      "prompt_tokens": 57302,
+      "prefill_computed_tokens": 57302,
+      "prefix_cached_tokens": 10039,
+      "preemptions": 59,
+      "recomputed_tokens": 10039,
+      "mean_running_seqs": 60.52755905511811,
+      "peak_running_seqs": 94,
+      "mean_held_fraction": 0.8656375228487064,
+      "mean_stored_fraction": 0.8379281111589567,
+      "mean_waste_fraction": 0.03166481867150013,
+      "ttft_steps": {
+        "n": 400,
+        "mean": 234.1625,
+        "stdev": 167.20659738560911,
+        "min": 1,
+        "p50": 234,
+        "p95": 471,
+        "p99": 496,
+        "max": 510
+      },
+      "e2e_steps": {
+        "n": 400,
+        "mean": 369.8925,
+        "stdev": 169.58795987358673,
+        "min": 25,
+        "p50": 385,
+        "p95": 642,
+        "p99": 681,
+        "max": 695
+      },
+      "wall_ms": 7.443084,
+      "backend_counters": {
+        "blocks_allocated": 7632,
+        "evictions": 6198,
+        "prefix_hit_blocks": 141,
+        "prefix_block_hit_rate": 0.03526763381690846
       }
     }
   ]
