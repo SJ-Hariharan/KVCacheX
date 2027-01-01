@@ -115,11 +115,29 @@ Upgraded from `kvx/v0.6-persist` (ADR-0009) with zero-allocation bucket lookups,
 | `int4` | 68 | **7.53x** | 0.010640 | 0.003036 | 0.99657594 | yes | no |
 | `turbo-int4` | 68 | **7.53x** | 0.014922 | 0.004342 | 0.99299064 | yes | no |
 
-### 6. Kaggle / Google Colab GPU + SIMD Notebook
+### 6. Real NVIDIA Tesla T4 GPU Verification & Benchmarks (Google Colab)
 
-Run the full CPU + SIMD + CUDA GPU validation & benchmark suite on any free Kaggle or Colab GPU with [`notebooks/kvcachex_v2_kaggle_colab.ipynb`](notebooks/kvcachex_v2_kaggle_colab.ipynb).
+Verified on Google Colab **Tesla T4** (Driver `580.82.07`, CUDA `13.0`, CC `7.5`, 15 GiB VRAM; Intel Xeon @ 2.00 GHz with `avx2` + `fma` + `f16c`):
 
-### 6. Hybrid & MLA Model Geometry (`kvx estimate --hybrid`)
+- **Test Suites**: **173/173** CUDA workspace tests passing (**17/17** real GPU tests in `tests/gpu.rs`), **158/158** x86_64 AVX2+FMA SIMD tests passing, **156/156** default safe tests passing, **140/140** `degenerate-hash` tests passing.
+- **`kvx gpu-bench`** (`llama-3-8b` f32, `block_size=16`, 64 blocks = 256 MiB on device, 5 rounds x 200 reps, stream-synchronized):
+
+| backend | operation | movement | bytes | p50 us | IQR us | p99 us | GB/s @p50 |
+|---|---|---|---:|---:|---:|---:|---:|
+| **cuda** | `copy_block_cow` | D2D | 4,194,304 | **44.2** | 0.2 | 51.9 | **94.87** (**15.9x** vs CPU) |
+| **cuda** | `device_write_block_plane` | D2D | 131,072 | **11.3** | 0.7 | 23.3 | **11.56** |
+| **cuda** | `device_gather_block_plane` | D2D | 131,072 | **12.0** | 0.7 | 26.2 | **10.93** |
+| **cuda** | `write_block_plane` | H2D | 131,072 | **44.8** | 1.1 | 60.6 | **2.92** |
+| **cuda** | `read_block_plane` | D2H | 131,072 | **53.8** | 1.3 | 79.5 | **2.44** |
+| **cuda** | `write_1_slot` | H2D | 8,192 | **10.4** | 0.4 | 17.5 | **0.79** |
+| **cuda** | `read_1_slot` | D2H | 8,192 | **16.6** | 0.8 | 28.1 | **0.49** |
+| cpu | `copy_block_cow` | host memcpy | 4,194,304 | 703.3 | 18.0 | 2769.6 | 5.96 |
+
+- **x86_64 AVX2+FMA Host (`kvx bench` + `kvx bench-v2 --features simd`)**: `create_1088_hit1024` **670 ns p50**, `fork_1024` **102 ns p50**, `decode_append_1` **59 ns p50**, `ShardedCacheManager` (8 shards, 4t) **12.21M ops/s**, `f32` attention **5.12x** faster (`660.2 us` vs `3382.1 us`), segmented disk **670.7 MiB/s** write / **715.2 MiB/s** parallel restore, and `TurboInt4` **4.37x lower max err / 4.05x lower RMSE** on 20x outlier channels.
+
+Reproduce on any free Kaggle or Google Colab GPU with [`notebooks/kvcachex_v2_kaggle_colab.ipynb`](notebooks/kvcachex_v2_kaggle_colab.ipynb).
+
+### 7. Hybrid & MLA Model Geometry (`kvx estimate --hybrid`)
 
 - `deepseek-v3` (61 MLA layers, 32k ctx, `f16`): **2.145 GiB** vs 122.000 GiB full MHA (**98.2% saved**)
 - `gemma-3-27b` (62 layers, 5:1 SWA-1024:global, 32k ctx, `f16`): **95.2 KiB/tok** avg (**81.2% saved**)
