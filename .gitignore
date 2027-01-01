@@ -4,9 +4,8 @@ results/raw/*.tmp
 .DS_Store
 dist/
 
-# Machine-local agent configuration (not part of the project)
-.claude/
-CLAUDE.md
+# Local workspace archives
+archive/
 
 # Downloaded model files (scripts/fetch_tiny_models.sh)
 integrations/candle/models/

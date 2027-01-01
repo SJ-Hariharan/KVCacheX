@@ -14,7 +14,7 @@ kernels are tested by [GPU_VALIDATION.md](../GPU_VALIDATION.md).
 ```
 
 The archive takes the files git would track (`.gitignore` drops `target/` and `.cargo-home/`).
-It also removes `.git`, `.claude/`, editor folders, `.DS_Store`, `.env*`, keys/credentials and
+It also removes `.git`, editor folders, `.DS_Store`, `.env*`, keys/credentials and
 nested archives. The script then checks the archive and fails if a forbidden path got in. Uploading this ZIP
 tests the source you have; the optional clone cell (3b) tests what is on GitHub.
 

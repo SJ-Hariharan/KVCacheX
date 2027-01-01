@@ -1,7 +1,10 @@
 [package]
 name = "kvx"
-description = "KVCacheX CLI: memory estimation, workload simulation and benchmarks"
+description = "KVCacheX CLI: hybrid/MLA memory estimation, scheduler simulation and CPU/GPU benchmarks"
 version.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

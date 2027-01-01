@@ -2,7 +2,38 @@
 
 Short form. Details, evidence and migration notes for 0.2.0 and earlier are in [RELEASE_NOTES.md](RELEASE_NOTES.md).
 
-## Unreleased
+## 2.0.0 (branch `kvx/v2`, 2027-01-01)
+
+### Added
+- **SoA metadata engine & zero-alloc hot paths**: Structure-of-Arrays `BlockPool` with batch clean free
+  stack, generational `SeqSlot` slab, recycled copy-on-write `CowVec<T>` tables, epoch-validated
+  `PrefixRun` radix run cache, and O(1) first-token sub-block prefix reuse (**28.69 B/cached-token**
+  metadata, **16.35×** faster 64-block prefix hits, **11.97×** faster `fork`, **5.13×** faster decode append).
+- **Three new convert-once bit-exact CPU KV formats** (7 total): `StorageFormat::Fp8E4M3` (OCP E4M3FN),
+  `StorageFormat::Int4` (exhaustive `2^23` bit-idempotent scale), and `StorageFormat::TurboInt4`
+  (QuaRot/TurboQuant Walsh-Hadamard rotated 4-bit KV: **7.53×** compression, **4.1×** lower outlier RMSE,
+  zero inverse transform in attention), plus `BlockOrder::{Nhd, Hnd}`.
+- **3-tier storage & live swap**: async segmented `DiskTier` (FIPS 180-4 SHA-256 manifest, 128-bit record
+  checksums, `0600` permissions, multi-process lockfile, **3.23 GiB/s** write / **3.96 GiB/s** 4-thread
+  cold restore) and `SwapTier` (`swap_out` / `swap_in` of active sequences including partial tails).
+- **Serving & context-management primitives**: `EvictionPolicy::{Lru, LeafLru, PriorityLeafLru, ScanResistant}`,
+  `reclaim_orphans`, `pin_prefix`/`unpin_prefix`, H2O/SnapKV `score_blocks` + `compact_heavy_hitter`,
+  StreamingLLM `sink_tokens`, Gemma `logit_softcap`, speculative draft rollback & multi-branch trees,
+  `PagedBatchPlan` (FlashInfer CSR + vLLM dense), and hybrid SWA / DeepSeek MLA `kvx estimate --hybrid`.
+- **Cross-platform hardware SIMD & `AttendPool`**: zero-`unsafe` persistent `AttendPool` workers plus
+  opt-in `--features simd` (`aarch64` NEON + `fcvtl`/`fcvtn` and runtime-dispatched `x86_64`
+  `AVX2 + FMA + F16C` across all quantized/half/float kernels; up to **30.85×** on Apple M1 and
+  **31.91×** on Intel Xeon).
+- **Cache-line-padded multi-threaded scaling**: 64-byte padded `ShardedCacheManager` (**91.7M ops/s / 10.0×**
+  on M1 4t; **49.8M ops/s / 6.82×** on Xeon 8t) and per-block `RwLock` `ConcurrentPagedKvCache` (**5.82×** on Xeon 8t).
+- **First-class `PagedQuantizedLlama` GGUF engine & production CUDA runtime (`integrations/candle`)**:
+  zero-copy SIMD `Hnd` CPU attention, CUDA `Algorithm::SplitK` + opt-in Tensor-Core Flash Prefill +
+  on-GPU `F32`/`F16`/`Int8` KV pools, `BatchDecoder` (`kernel_batch.cu`), and `kvx-candle gguf-bench`.
+  Verified on real `Llama-3.2-1B-Instruct-Q8_0.gguf` and `Llama-3.2-3B-Instruct-Q4_K_M.gguf` across
+  Apple M1 (**8.9×–12.9×** warm TTFT, **+62% to 2.04×** faster decode) and NVIDIA L4 (**13.83×** warm TTFT,
+  `12 ms` vs `166 ms`, **+36.4%** faster decode, **637.3 GB/s** Split-K, **39.0×** Flash Prefill).
+
+## 0.5 / Pre-v2 Unreleased History
 
 ### Changed (breaking)
 - Int8 is a format of `CpuKvStorage` (`StorageFormat::Int8`). `QuantizedKvStorage` and its full-precision

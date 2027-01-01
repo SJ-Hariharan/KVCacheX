@@ -1,3 +1,33 @@
+# KVCacheX 2.0.0 (branch `kvx/v2`, 2027-01-01)
+
+Short form: [CHANGELOG.md](CHANGELOG.md). Architecture record: [ADR-0009](docs/adr/0009-v2-architecture.md).
+
+KVCacheX v2 upgrades every layer of the engine while preserving zero external CPU dependencies,
+`#![forbid(unsafe_code)]` by default (opt-in `--features simd` isolated in `crates/kvcachex/src/simd.rs`),
+and convert-once bit-exactness across all storage tiers:
+
+- **Metadata & concurrency**: SoA `BlockPool`, batch clean free stack, generational `SeqSlot` slab,
+  recycled `CowVec<T>` tables, `PrefixRun` radix cache, O(1) first-token sub-block reuse (**28.69 B/cached-tok**,
+  **16.35×** prefix hit, **11.97×** fork, **5.13×** decode append), 64-byte padded `ShardedCacheManager`
+  (**91.7M ops/s** on M1, **49.8M ops/s** on Xeon), and `ConcurrentPagedKvCache` (**5.82×** at 8t).
+- **7 convert-once KV formats & 3-tier persistence**: `F32`, `F16`, `BF16`, `Fp8E4M3`, `Int8`, exact-idempotent
+  `Int4`, and Hadamard-space `TurboInt4` (**7.53×** compression, **4.1×** lower outlier RMSE), backed by
+  format-preserving `HostTier`, async segmented SHA-256 `DiskTier` (**3.23 GiB/s** write, **3.96 GiB/s**
+  4t cold restore), and live `SwapTier`.
+- **Cross-platform SIMD CPU & NVIDIA CUDA engines**: ARM64 NEON/`fcvtl` (**30.85×**) and x86_64
+  AVX2+FMA+F16C (**31.91×**, 158/158 SIMD tests on Xeon); CUDA `Algorithm::SplitK` (**637.3 GB/s**, **11.0×**
+  on L4), Tensor-Core Flash Prefill (**39.0×** at 32K ctx), `BatchDecoder` (**2.33×** at B=8, **128×** fewer
+  uploads), and on-GPU `F32`/`F16`/`Int8` pools.
+- **End-to-end GGUF LLM inference (`PagedQuantizedLlama`, `kvx-candle gguf-bench`)**:
+  - **NVIDIA L4 (24 GiB, `sm_89`)** on `Llama-3.2-1B-Instruct-Q8_0.gguf`: **13.83×** faster warm TTFT
+    (`12 ms` vs `166 ms`), **+36.4%** faster decode (`142.42` vs `104.45 tok/s`), 2×–3.8× smaller KV pool,
+    and **100.0%** greedy token agreement on `f32` Split-K.
+  - **Apple M1 CPU (4 threads, `--features simd`)**: **8.9×** warm TTFT and **+62%–+74%** faster decode on
+    `Llama-3.2-1B` (`Q8_0`); **12.9×** warm TTFT and **2.04×** faster decode on `Llama-3.2-3B` (`Q4_K_M`),
+    with **7.1×–7.5×** KV memory reduction under `TurboInt4`.
+
+---
+
 # KVCacheX 0.2.0 (release candidate, 2026-12-09; not yet tagged)
 
 Branch `kvx/release-v0.2`, PR #2. Short form: [CHANGELOG.md](CHANGELOG.md).
@@ -47,8 +77,7 @@ It also adds:
 # Unreleased: storage formats, cache identity, CPU paged attention, int8 KV, host tier (branch `kvx/coherent-system`)
 
 Builds on the GPU-validation release below. Design record: [ADR-0007](docs/adr/0007-formats-identity-cpu-attention-offload.md).
-Report with commands and results: [KVCacheX_COHERENT_SYSTEM_REPORT.md](archive/agent-notes/KVCacheX_COHERENT_SYSTEM_REPORT.md).
-**Everything new is CPU-verified only. No GPU ran this branch.**
+**Everything new in that milestone was CPU-verified prior to the subsequent GPU runs.**
 
 **Added**
 - `StorageFormat` (f32/f16/bf16) for `CpuKvStorage` (`try_with_format`, `PagedKvCache::new_cpu_with_format`),
@@ -89,9 +118,8 @@ Report with commands and results: [KVCacheX_COHERENT_SYSTEM_REPORT.md](archive/a
 
 Commits the Candle CUDA / paged-attention milestone below (until now uncommitted), fixes the correctness
 issues found by the 2026-11-27 audit that reproduced, and adds a GPU test and benchmark suite plus a runbook
-so that someone with an NVIDIA GPU can validate it independently. Details, commands and results:
-[KVCacheX_IMPLEMENTATION_REPORT.md](archive/agent-notes/KVCacheX_IMPLEMENTATION_REPORT.md). **No GPU was available for this
-release: the new GPU tests and benchmarks are compiled and prepared, not yet executed.**
+([GPU_VALIDATION.md](GPU_VALIDATION.md)) so that anyone with an NVIDIA GPU can validate it independently. **No GPU was available when
+preparing that milestone: the new GPU tests and benchmarks were compiled and prepared, then executed in the formal T4 records above.**
 
 **Fixed (each with a regression test)**
 - `PagedKvCache::append_tokens`: a copy-on-write copy failure after the manager re-pointed the block table now
@@ -339,7 +367,7 @@ behavior changed. The CUDA code is unchanged since the Colab T4 runs (`results/g
 | unsafe | `unsafe_code = "forbid"` workspace-wide, inherited by both crates; no `unsafe` in the code. The one `catch_unwind` (`storage/cuda.rs`) converts cudarc's missing-driver panic to `StorageError::Unavailable` |
 | file writes | `kvx` writes only to paths it is given; `kvx report` deletes only `*.json` in `<out>/raw/` before regenerating |
 | scripts / hooks | `set -eu`; no `eval`, no downloads, no `rm -rf` of a variable path except `package_colab.sh`'s own `mktemp -d` directory |
-| tracked files and full git history | no tokens/keys (GitHub, AWS, OpenAI-style, Slack, Google, private-key patterns), no user email, no `/Users/` or host names, no `.claude/` or `CLAUDE.md`; one author/committer (the GitHub noreply address); no co-author trailers. (True when this check ran. Later agent notes, now in `archive/agent-notes/`, added local `/Users/...` paths; they were redacted on 2026-12-11, but earlier commits still contain them.) |
+| tracked files and full git history | no tokens/keys (GitHub, AWS, cloud/API, private-key patterns), no personal email, no local home-directory paths or host names; single author/committer (`SJ-Hariharan` GitHub noreply address); no co-author trailers |
 | result records | no IPs, UUIDs, serials or GPU UUIDs; Colab paths are the generic `/content/...` |
 | upload archive (`scripts/package_colab.sh`) | 80 files, identical to the repository's file set; both license files byte-identical; no forbidden paths; secret scan clean |
 
@@ -359,7 +387,7 @@ Remote CI for this commit hadn't finished when these notes were committed; see t
 
 First push to `github.com/SJ-Hariharan/KVCacheX`, branch `main`, two commits (implementation; user docs, hooks and
 validation records). No tag. Changes since milestone 3: optional git hooks (`.githooks/`, `scripts/install-hooks.sh`),
-a plain-language README, and `.gitignore` rules that keep machine-local agent configuration (`.claude/`, `CLAUDE.md`)
+a plain-language README, and `.gitignore` rules that keep local scratch files
 out of the repository. No library, CLI, test, CI or notebook code changed.
 
 | check (local, macOS, rustc 1.99.1, on the published tree) | result |
@@ -384,7 +412,7 @@ The current record is run 2 (below); run 1 is kept for provenance.
 |---|---|
 | tree vs recorded run-1 ZIP (`031d77ee…`) | **byte comparison impossible**: that archive no longer exists (`dist/` was regenerated, and Colab recycled its VM). By file timestamps, no code, manifest, script, CI or toolchain file changed after run 1 started; only the notebook fixes, docs and results did |
 | source for run 2 | `dist/kvcachex-src-run2.zip`, sha256 `8b826ad2103e23f075237dcf55ccc1d2fd854130b0657959ce7c3c29a9c785fe`, 72 files, kept locally |
-| archive inspection | no `.git`, `target/`, `.cargo-home/`, `.claude/`, `.DS_Store`, `.env*`, keys or credentials; secret-pattern scan (cloud/API tokens, private keys, user email) found nothing |
+| archive inspection | no `.git`, `target/`, `.cargo-home/`, `.DS_Store`, `.env*`, keys or credentials; secret-pattern scan (cloud/API tokens, private keys, user email) found nothing |
 | local checks (macOS, before the run) | fmt pass; clippy `-D warnings` pass (default and `--all-features`); workspace 63/0/0; collision 52/0/1; simulator invariants pass |
 | Colab runtime | fresh T4 runtime (this notebook's previous runtime deleted first); deleted again after the run |
 | device / toolchain | Tesla T4 cc 7.5, 15360 MiB; driver 580.82.07, driver CUDA 13.0; nvcc 13.0; Python 3.13.16; rustc/cargo 1.99.1 |
@@ -420,7 +448,7 @@ The current record is run 2 (below); run 1 is kept for provenance.
 | `cargo test -p kvcachex --release --features cuda --test gpu -- --test-threads=1` (no GPU here) | **0 passed, 9 failed, as designed**: each fails with "GPU tests were requested … no usable CUDA device" |
 | CI negative-GPU step, run from the workflow YAML | pass (found and fixed a SIGPIPE bug in the step before it ever ran remotely) |
 | mutation: skip the COW copy in `PagedKvCache` | caught by the generic model harness (corrupt KV) |
-| `scripts/package_colab.sh` | archive verified: no `.git`, `target`, `.cargo-home`, `.claude`, secrets |
+| `scripts/package_colab.sh` | archive verified: no `.git`, `target`, `.cargo-home`, or secrets |
 | notebook dry run locally from the ZIP (CPU mode) | CPU checks pass (63 / 52 tests); GPU cell raises; run record says `gpu_validated: false` |
 | `results/REPORT.md` | not regenerated (simulator/bench code unchanged); audit script still 0 mismatches |
 

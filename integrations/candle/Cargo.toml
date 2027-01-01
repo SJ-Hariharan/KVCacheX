@@ -4,10 +4,12 @@
 [package]
 name = "kvcachex-candle"
 version = "0.2.0"
+authors = ["Hariharan S J"]
+repository = "https://github.com/SJ-Hariharan/KVCacheX"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 publish = false
-description = "Reference integration: Candle's llama2.c model running with KVCacheX-managed KV state"
+description = "Candle integration: Llama & GGUF quantized Llama inference running on KVCacheX paged KV (CPU SIMD HND + CUDA Split-K/Flash)"
 
 [workspace]
 

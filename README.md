@@ -1,10 +1,10 @@
-# KVCacheX v2 (Experimental)
+# KVCacheX v2
 
-**Bit-exact, zero-`unsafe` by default (opt-in `--features simd` for NEON/`fcvtl`/AVX2), multi-tier paged KV-cache storage for Rust LLM engines — up to 16.4x faster prefix hits, 30.9x faster Hadamard-space CPU attention, 3.96 GiB/s segmented disk restore, O(1) sub-block prefix reuse, QuaRot/TurboQuant `TurboInt4`, and H2O/SnapKV heavy-hitter compaction.**
+**Bit-exact, zero-`unsafe` by default (opt-in `--features simd` for ARM64 NEON/`fcvtl` and x86_64 AVX2+FMA+F16C), multi-tier paged KV-cache engine for Rust LLM runtimes — 16.4x faster prefix hits, up to 31.9x faster SIMD CPU paged attention, 13.8x faster warm GPU TTFT on Llama 3.2 GGUF, 3.96 GiB/s segmented disk restore, QuaRot/TurboQuant `TurboInt4`, and H2O/SnapKV heavy-hitter compaction.**
 
 Made by [Hariharan S J](https://hariharansj.com).
 
-Zero runtime dependencies on CPU. Default builds enforce `#![forbid(unsafe_code)]`; optional `--features simd` isolates `core::arch` NEON/`fcvtl`/`fcvtn` (aarch64) and runtime-dispatched AVX2+FMA (x86_64) in one module with zero external dependencies. Every stored bit is converted **once** on write and verified under forced hash collisions (`--features degenerate-hash`).
+Zero runtime dependencies on CPU. Default builds enforce `#![forbid(unsafe_code)]`; optional `--features simd` isolates `core::arch` NEON/`fcvtl`/`fcvtn` (`aarch64`) and runtime-dispatched AVX2+FMA+F16C (`x86_64`) in a single module with zero external dependencies. Every stored bit is converted **once** on write and verified under forced hash collisions (`--features degenerate-hash`).
 
 ## Why KVCacheX v2 Stands Out
 
@@ -25,6 +25,33 @@ Zero runtime dependencies on CPU. Default builds enforce `#![forbid(unsafe_code)
 | Fine-grained concurrent cache + sharded manager | Python | Python | C++ | Python | single | **yes (`ConcurrentPagedKvCache` + `ShardedCacheManager`)** |
 | FlashInfer CSR + vLLM dense batch plans | vLLM | custom | TRT | no | no | **yes (`PagedBatchPlan`)** |
 | Rust zero-dep, `forbid(unsafe_code)` default | no | no | no | no | no | **yes** |
+
+## Architecture Overview
+
+```text
+┌─────────────────────────────────────── Serving & Model Layer ───────────────────────────────────────┐
+│  integrations/candle (`kvcachex-candle`)                     Batch Export (`PagedBatchPlan`)        │
+│   · PagedQuantizedLlama (GGUF Q8_0 / Q4_K_M Llama 3.x)        · FlashInfer CSR (`kv_indptr`, ...)   │
+│   · PagedLlama (llama2.c / TinyStories checkpoints)           · vLLM dense (`block_tables`, ...)    │
+└───────────────────────────┬─────────────────────────────────────────────────┬───────────────────────┘
+                            ▼                                                 ▼
+┌────────────────────────────────────────── Compute Kernels ──────────────────────────────────────────┐
+│  CPU Paged Attention (`kvcachex::attention` + `simd`)   CUDA Paged Attention (`kvx-paged-attention`)│
+│   · BlockOrder::Hnd zero-copy block-run traversal        · Split-K decode (f32/f16/int8, 637 GB/s)  │
+│   · Persistent zero-unsafe AttendPool workers            · Tensor-Core mma.sync Flash Prefill (39x) │
+│   · ARM64 NEON + fcvtl/fcvtn | x86_64 AVX2 + FMA + F16C  · BatchDecoder (1 plan upload / step)      │
+│   · Zero-inverse Hadamard TurboInt4, sinks, softcap      · Fused device write_kv (f16 RNE, int8)    │
+└───────────────────────────┬─────────────────────────────────────────────────┬───────────────────────┘
+                            ▼                                                 ▼
+┌────────────────────────────── Control Plane & 3-Tier Bit-Exact Storage ─────────────────────────────┐
+│  Metadata & Concurrency                                 Convert-Once Multi-Tier Storage             │
+│   · SoA BlockPool + batch clean stack + CowVec slab      · Primary: CpuKvStorage (7 formats)        │
+│   · Exact hash-chain + PrefixRun radix + O(1) sub-block             CudaKvStorage (F32/F16/Int8)    │
+│   · Eviction: Lru | LeafLru | PriorityLeafLru | ScanRes  · Tier 2:  HostTier (format-preserving)    │
+│   · H2O/SnapKV compaction + speculative branch trees     · Tier 3:  Async Segmented SHA-256 Disk    │
+│   · ShardedCacheManager (64B-padded) & ConcurrentCache   · Live:    SwapTier (swap_out / swap_in)   │
+└─────────────────────────────────────────────────────────────────────────────────────────────────────┘
+```
 
 ## Real Measured Speedups (Apple M1, `--release`)
 
@@ -277,25 +304,39 @@ fn main() -> Result<(), kvcachex::CacheError> {
 ## Verify It
 
 ```bash
+# Core workspace: formatting, lints, unit/property/torture tests, doctests, collision proof
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+cargo test --workspace --features kvcachex/simd,kvx/simd
 cargo test --doc -p kvcachex
 cargo test --workspace --features kvcachex/degenerate-hash
-cargo check --workspace --features cuda
 cargo run --release -p kvcachex --example v2_showcase
-cargo run --release -p kvx -- bench-v2
+cargo run --release --features simd -p kvx -- bench-v2
 cargo run --release -p kvx -- estimate --hybrid --model deepseek-v3 --seq-len 32768
 cargo run --release -p kvx -- simulate --workload shared-prefix --requests 200
+
+# End-to-end real GGUF LLM benchmark (CPU zero-copy SIMD HND)
+cargo run --manifest-path integrations/candle/Cargo.toml --release --features simd \
+  --bin kvx-candle -- gguf-bench --model /path/to/Llama-3.2-1B-Instruct-Q8_0.gguf \
+  --device cpu --kv-format f32 --threads 4
+
+# End-to-end real GGUF LLM benchmark (NVIDIA CUDA: Split-K decode + Tensor-Core Flash Prefill)
+cargo run --manifest-path integrations/candle/Cargo.toml --release --features cuda,simd \
+  --bin kvx-candle -- gguf-bench --model /path/to/Llama-3.2-1B-Instruct-Q8_0.gguf \
+  --device cuda --kv-format f16 --flash-prefill true
 ```
 
 ## Documentation
 
-* [docs/adr/0009-v2-architecture.md](docs/adr/0009-v2-architecture.md): KVCacheX v2 architectural decisions
-* [docs/WALKTHROUGH.md](docs/WALKTHROUGH.md): code tour
-* [docs/design.md](docs/design.md): core invariants and design
-* [docs/security.md](docs/security.md): tenant isolation and cache-sharing security
-* [docs/benchmarking.md](docs/benchmarking.md): simulator and benchmark methodology
+* [integrations/candle/README.md](integrations/candle/README.md): Candle CPU & CUDA runtime integration (`PagedQuantizedLlama` GGUF + `PagedLlama`)
+* [docs/adr/0009-v2-architecture.md](docs/adr/0009-v2-architecture.md): KVCacheX v2 architectural decision record
+* [docs/design.md](docs/design.md): system architecture, storage formats, concurrency, and invariants
+* [docs/WALKTHROUGH.md](docs/WALKTHROUGH.md): code tour of block-pool invariants and Split-K online-softmax merge
+* [docs/security.md](docs/security.md): multi-tenant namespace isolation and prefix-sharing threat model
+* [docs/benchmarking.md](docs/benchmarking.md): simulator, SIMD/GPU microbenchmark, and end-to-end LLM methodology
+* [GPU_VALIDATION.md](GPU_VALIDATION.md): reproducible CUDA kernel and storage validation runbook
+* [CHANGELOG.md](CHANGELOG.md) · [RELEASE_NOTES.md](RELEASE_NOTES.md): version history and validation records
 
 ## License
 

@@ -57,8 +57,33 @@ Each report run deletes the previous `raw/*.json` first, so `raw/` always matche
 ### Known measurement noise
 Apple M1 has 4 performance and 4 efficiency cores, and macOS does not support pinning threads. Absolute
 latencies varied **up to about 1.7× between runs on different occasions** (for example `create_512` p50
-of 458 ns vs. 792 ns). Compare numbers within one report only. For A/B tests of code changes, we
-interleave builds and compare medians (see `archive/agent-notes/progress.md`, "prefix-hit hash optimization").
+of 458 ns vs. 792 ns). Compare numbers within one report only. For A/B tests of code changes, interleave
+builds in the same session and compare medians across matched repetitions.
+
+## v2 CPU SIMD, Concurrency, Persistence & End-to-End LLM Benchmarks
+
+In addition to `kvx report` and `kvx gpu-bench`, KVCacheX v2 provides dedicated harnesses for each layer of
+the stack so allocator speedups, kernel speedups, and full-model inference speedups are never conflated:
+
+* **`kvx bench-v2` (`--features simd`)**: measures `ShardedCacheManager` and `ConcurrentPagedKvCache`
+  multi-threaded scaling, exact global-allocator bytes per cached token (`CountingAlloc`), CPU paged
+  attention across all 7 KV formats (`attend` vs `attend_fast(Hnd)` vs `attend_parallel` vs `AttendPool`),
+  async segmented `DiskTier` write/cold-restore throughput, `Int4` vs `TurboInt4` 20× outlier accuracy, and
+  H2O/SnapKV heavy-hitter compaction.
+* **CUDA Kernel Harnesses (`integrations/candle/paged-attention`)**:
+  * `kvx-attn-bench`: CUDA-event kernel latency and effective bandwidth of `Algorithm::Reference` vs
+    `Algorithm::SplitK` across shuffled, in-order, and contiguous block tables.
+  * `kvx-format-bench`: `f32`/`f16`/`int8` Split-K decode (4K–64K contexts) and Split-K vs Tensor-Core
+    Flash Prefill on 512-query chunks across Llama-3.x head geometries.
+  * `kvx-batch-bench`: multi-sequence `BatchDecoder` vs per-sequence `PagedAttention` loop (step latency
+    and H2D page-table upload counts).
+* **End-to-End Model Harnesses (`integrations/candle`, `kvx-candle`)**:
+  * `kvx-candle bench`: closed-loop concurrent throughput, TTFT, and KV memory on `stories15M.bin` (CPU or CUDA).
+  * `kvx-candle quality`: teacher-forced perplexity (`Δppl`), top-1 logit agreement, and 256-step greedy
+    continuation across all 7 KV formats against unmodified Native Candle.
+  * `kvx-candle gguf-bench`: real quantized GGUF inference (`Llama-3.2-1B-Instruct-Q8_0.gguf`,
+    `Llama-3.2-3B-Instruct-Q4_K_M.gguf`) comparing `candle-native` vs `kvcachex` and `kvcachex-prefix`
+    on `Cold 512`, `Cold 1024`, and `Warm 1024` prompts (CPU SIMD HND and CUDA Split-K / Flash Prefill).
 
 ## GPU storage microbenchmark (`kvx gpu-bench`, feature `cuda`)
 Times **storage operations only** on `CudaKvStorage`, with the same layout on `CpuKvStorage` as a reference:

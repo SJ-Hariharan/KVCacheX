@@ -8,10 +8,12 @@
 [package]
 name = "kvx-paged-attention"
 version = "0.2.0"
+authors = ["Hariharan S J"]
+repository = "https://github.com/SJ-Hariharan/KVCacheX"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 publish = false
-description = "Paged attention (f32) reading K/V through a block table from a KVCacheX-layout device pool"
+description = "CUDA Split-K, Tensor-Core Flash Prefill, and Batched Decode paged-attention kernels over f32/f16/int8 KVCacheX pools"
 
 [lints.rust]
 unsafe_code = "deny"

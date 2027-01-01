@@ -297,11 +297,11 @@ If you had to change something to make the build or a test work, **put that chan
 on the same branch with a message explaining why, keep the unmodified failing run directory too, and say so
 in the PR description. Do not change thresholds or delete tests.
 
-### Notes for an AI coding agent running this on the GPU machine
+### Automated / headless validation runs
 
-* Run `./scripts/run_gpu_validation.sh --quick`, then `--full`. Report the final `STATUS` lines verbatim.
+* Run `./scripts/run_gpu_validation.sh --quick`, then `--full`. Record the final `STATUS` lines verbatim.
 * Do not modify source files, tests, tolerances or scripts to make anything pass. A failing result is a valid
-  result; submit it.
+  result; submit it as-is.
 * Stage only the new `results/gpu-validation/<run>/` directory, on a new `gpu-results/...` branch; never push
   to `main`, never force-push, never commit credentials, model files or `target/`.
 * Open a pull request against `main` and paste the status lines and the

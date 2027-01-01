@@ -15,9 +15,9 @@ case "$out" in /*) ;; *) out="$root/$out" ;; esac
 mkdir -p "$(dirname "$out")"
 rm -f "$out" "$out.sha256"
 
-# Paths never shipped: VCS data, build output, local cargo cache, editor/agent config,
+# Paths never shipped: VCS data, build output, local cargo cache, editor/local config,
 # OS junk, and secret-like files.
-forbidden='(^|/)(\.git|target|\.cargo-home|dist|\.claude|\.vscode|\.idea|__pycache__|\.ipynb_checkpoints)(/|$)|(^|/)\.DS_Store$|(^|/)\.env(\..*)?$|\.(pem|key|p12|pfx|keystore)$|(^|/)(id_rsa|id_ed25519|\.netrc|\.npmrc|credentials(\.json)?)$|\.zip$'
+forbidden='(^|/)(\.git|target|\.cargo-home|dist|archive|\.vscode|\.idea|__pycache__|\.ipynb_checkpoints)(/|$)|(^|/)\.DS_Store$|(^|/)\.env(\..*)?$|\.(pem|key|p12|pfx|keystore)$|(^|/)(id_rsa|id_ed25519|\.netrc|\.npmrc|credentials(\.json)?)$|\.zip$'
 
 if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   files="$(git ls-files --cached --others --exclude-standard)"

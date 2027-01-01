@@ -1,7 +1,10 @@
 [package]
 name = "kvcachex"
-description = "Paged KV-cache block manager with exact prefix caching for LLM inference"
+description = "Bit-exact multi-tier paged KV-cache storage and SIMD/CUDA attention primitives for Rust LLM engines"
 version.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

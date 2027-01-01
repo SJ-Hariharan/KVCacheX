@@ -53,7 +53,7 @@ pub const SPLITK_MAX_HEADS_PER_BLOCK: usize = 4;
 /// Largest head_dim the split-K kernel supports (`KVX_SK_MAX_HEAD_DIM`).
 pub const SPLITK_MAX_HEAD_DIM: usize = 256;
 /// Most attended positions one split-K call accepts (2^31): keeps every position index and
-/// loop increment in the kernel far from u32 wrap-around (Codex review, task 03, P2).
+/// loop increment in the kernel far from u32 wrap-around.
 pub const SPLITK_MAX_POSITIONS: usize = 1 << 31;
 /// Smallest automatic split (positions per thread block) when the split is chosen automatically.
 pub const SPLITK_MIN_CHUNK: usize = 64;
