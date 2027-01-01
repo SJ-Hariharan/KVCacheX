@@ -115,35 +115,51 @@ Upgraded from `kvx/v0.6-persist` (ADR-0009) with zero-allocation bucket lookups,
 | `int4` | 68 | **7.53x** | 0.010640 | 0.003036 | 0.99657594 | yes | no |
 | `turbo-int4` | 68 | **7.53x** | 0.014922 | 0.004342 | 0.99299064 | yes | no |
 
-### 6. Real NVIDIA Tesla T4 GPU Verification & End-to-End LLM Benchmarks (Google Colab)
+### 6. Real End-to-End LLM Inference: Llama 3.2 1B & 3B GGUF (`kvx-candle gguf-bench`)
 
-Verified on Google Colab **Tesla T4** (Driver `580.82.07`, CUDA `13.0`, CC `7.5`, 15 GiB VRAM; Intel Xeon @ 2.00 GHz with `avx2` + `fma` + `f16c`):
+First-class `PagedQuantizedLlama` GGUF engine (`integrations/candle/src/gguf.rs`) benchmarked head-to-head against unmodified Native Candle (`candle_transformers::models::quantized_llama::ModelWeights`) on identical prompts (`Cold 512`, `Cold 1024`, `Warm 1024` with 960-token shared prefix, 16 greedy tokens):
 
-- **Test Suites**: **173/173** CUDA workspace tests passing (**17/17** real GPU tests in `tests/gpu.rs`), **22/22** `integrations/candle` CUDA tests passing (**8/8** CUDA paged-attention kernel tests), **158/158** x86_64 AVX2+FMA SIMD tests passing, **156/156** default safe tests passing, **140/140** `degenerate-hash` tests passing.
-- **End-to-End CUDA LLM Inference (`kvx-candle` on `stories15M.bin`, 16 requests, concurrency 4, gen 32, median of 3 interleaved reps, `same-as-native = true` on every arm)**:
+#### 6a. NVIDIA L4 (24 GiB, Ada Lovelace `sm_89`) — `Llama-3.2-1B-Instruct-Q8_0.gguf`
 
-| workload | arm | throughput | prefill p50 | ITL p50 | prompt computed / cached | KV peak | vs Candle native |
-|---|---|---:|---:|---:|---:|---:|---:|
-| `shared-prefix` | `candle-native` | 263.0 tok/s | 7.02 ms | 16.303 ms | 1388 / 0 | 6.21 MiB | 1.00x |
-| `shared-prefix` | **`kvcachex-prefix`** | **440.1 tok/s** | **2.57 ms** | **8.834 ms** | **168 / 1220 (87.9%)** | **4.22 MiB** | **1.67x tok/s, 2.73x prefill, -32% VRAM** |
-| `revisit` | `candle-native` | 310.7 tok/s | 6.54 ms | 12.048 ms | 1580 / 0 | 6.86 MiB | 1.00x |
-| `revisit` | **`kvcachex-prefix`** | **427.0 tok/s** | **5.32 ms** | **8.948 ms** | **781 / 804 (50.7%)** | 7.59 MiB | **1.37x tok/s** |
-| `unique` | `candle-native` | 315.3 tok/s | 6.66 ms | 11.892 ms | 1586 / 0 | 6.87 MiB | 1.00x |
-| `unique` | **`kvcachex-prefix`** | **425.5 tok/s** | **6.00 ms** | **8.724 ms** | 1571 / 15 | 7.59 MiB | **1.35x tok/s** |
+| workload | engine / KV | TTFT | decode | KV pool | vs Native Candle |
+|---|---|---:|---:|---:|---|
+| Cold 512 | `candle-native` (`f32`) | 77 ms | 114.34 tok/s | 33 MiB | 1.00x |
+| Cold 1,024 | `candle-native` (`f32`) | 168 ms | 104.14 tok/s | 65 MiB | 1.00x |
+| Warm 1,024 | `candle-native` (`f32`) | 166 ms | 104.45 tok/s | 65 MiB | 1.00x |
+| Cold 1,024 | **`kvcachex-prefix` (`f16` + Flash)** | **62 ms** | **138.31 tok/s** | **64 MiB** | **2.71x cold TTFT, +32.8% decode** |
+| Warm 1,024 | **`kvcachex-prefix` (`f32` Split-K)** | **25 ms** | **141.81 tok/s** | 128 MiB | **6.64x warm TTFT, +35.8% decode, 100.0% agree** |
+| Warm 1,024 | **`kvcachex-prefix` (`f16` + Flash)** | **12 ms** | **142.42 tok/s** | **64 MiB (2x)** | **13.83x warm TTFT (-92.8%), +36.4% decode** |
+| Warm 1,024 | **`kvcachex-prefix` (`int8` + Flash)** | **12 ms** | **140.39 tok/s** | **34 MiB (3.8x)** | **13.83x warm TTFT (-92.8%), +34.4% decode** |
 
-- **Real TinyStories Weight Quality (`kvx-candle quality`, 8 prompts x 32 greedy tokens, native ppl = `2.9942`)**:
-  - `f32/gather`: `0.000e0` max logit err, **264/264** top-1, **256/256** greedy match (`Δppl -0.0000`)
-  - `f32/paged`: `4.387e-5` max err, **264/264** top-1, **256/256** greedy match (`Δppl +0.0000`)
-  - `f16/paged` & `bf16/paged` (2x smaller): **264/264** top-1, **256/256** greedy match (`Δppl +0.0004`)
-  - `int8/paged` (3.7x smaller): **263/264** top-1 (`Δppl -0.0032`)
-- **`kvx gpu-bench`** (Tesla T4, `block_size=16`, 5 rounds x 200 reps, stream-synchronized):
-  - `llama-3-8b` (64 blocks = 256 MiB): D2D `copy_block_cow` **44.2 us (94.87 GB/s, 15.9x vs CPU)** · `device_write_block_plane` **11.3 us (11.56 GB/s)** · `device_gather_block_plane` **12.0 us (10.93 GB/s)** · H2D `write_block_plane` **44.8 us (2.92 GB/s)** · D2H `read_block_plane` **53.8 us (2.44 GB/s)**
-  - `llama-2-7b` (32 blocks = 512 MiB): D2D `copy_block_cow` **149.5 us (112.23 GB/s, 21.2x vs CPU)** · `device_write_block_plane` **12.2 us (42.98 GB/s)** · `device_gather_block_plane` **13.1 us (40.14 GB/s)**
-- **x86_64 AVX2+FMA Host (`kvx bench` + `kvx bench-v2 --features simd`)**: `create_1088_hit1024` **670 ns p50**, `fork_1024` **102 ns p50**, `decode_append_1` **59 ns p50**, `ShardedCacheManager` (8 shards, 4t) **12.21M ops/s**, `f32` attention **5.12x** faster (`660.2 us` vs `3382.1 us`), segmented disk **670.7 MiB/s** write / **715.2 MiB/s** parallel restore, and `TurboInt4` **4.37x lower max err / 4.05x lower RMSE** on 20x outlier channels.
+#### 6b. Apple M1 CPU (4 threads, zero-copy SIMD HND `attend_with_pool`) — `Llama-3.2-1B` (`Q8_0`) & `Llama-3.2-3B` (`Q4_K_M`)
+
+| model | workload | `candle-native` | **`kvcachex-prefix` (`f32` / `f16` / `turbo-int4`)** | gain vs Native Candle |
+|---|---|---:|---:|---|
+| Llama 3.2 1B (`Q8_0`) | Warm 1,024 | 6.522 s TTFT · 18.32 tok/s | **0.731 s TTFT · 29.69 tok/s** (`f32`, 100% agree) · **31.93 tok/s** (`f16`) · **28.31 tok/s** (`turbo-int4`, 36 MiB KV) | **8.9x TTFT (-88.8%), +62% to +74% decode, 7.1x smaller KV** |
+| Llama 3.2 3B (`Q4_K_M`) | Warm 1,024 | 45.378 s TTFT · 7.03 tok/s | **3.523 s TTFT · 14.33 tok/s** (`f32`, 100% agree) · **13.30 tok/s** (`f16`) · **11.25 tok/s** (`turbo-int4`, 59.5 MiB KV) | **12.9x TTFT (-92.2%), 2.04x decode, 7.5x smaller KV** |
+
+### 7. NVIDIA L4 & Tesla T4 CUDA Kernels, x86_64 AVX2+F16C SIMD & Real Weight Quality (Google Colab)
+
+Verified on Google Colab **NVIDIA L4** (24 GiB, `sm_89`, CUDA `13.0`) and **Tesla T4** (15 GiB, `sm_75`, CUDA `13.0`):
+
+- **CUDA Kernel Benchmarks on NVIDIA L4 (`kvx-paged-attention`)**:
+  - **Split-K vs Reference (`kvx-attn-bench`)**: Llama-3-8B `32/8 d128` at 4,096 ctx decode drops from `578.4 us` (`58.0 GB/s`) to **`52.65 us` (`637.3 GB/s`, 11.0x faster)**; 12,160 ctx drops from `2,550 us` to **`402.3 us` (6.3x faster)**.
+  - **Tensor-Core Flash Prefill vs Split-K (`kvx-format-bench`, 32K ctx, 512q)**: Llama-3.2-1B `f16` `224.6 ms ->` **`5.76 ms` (39.0x)** · Llama-3.2-3B `f16` `244.0 ms ->` **`9.93 ms` (24.6x)** · Llama-3.1-8B `f16` `278.8 ms ->` **`14.10 ms` (19.8x)**; 32K decode `f16` is **1.49x–1.67x faster** than `f32` at half the VRAM.
+  - **Batched Multi-Sequence GPU Decode (`kvx-batch-bench`, 8K shared ctx, B=8)**: `F32` `73.18 ->` **`31.47 ms/step` (2.33x)**, `F16` **`28.19 ms/step` (1.47x)**, `Int8` **`29.27 ms/step` (1.50x)** with **128x fewer** page-table uploads (`12,288 -> 96`).
+- **End-to-End CUDA `stories15M.bin` (`kvx-candle bench`, 16 reqs, conc 4, gen 32, `shared-prefix`)**:
+  - L4 `f16` (`kvcachex-prefix`): **423.9 tok/s** (**1.40x** vs native `302.3`), prefill **2.48 ms** (2.48x), KV peak **2.11 MiB (-66% VRAM)**, `same-as-native = true`.
+  - L4 `int8` (`kvcachex-prefix`): **410.3 tok/s** (**1.38x**), KV peak **1.14 MiB (-81.6% VRAM)**.
+  - T4 `f32` (`kvcachex-prefix`): **440.1 tok/s** (**1.67x** vs native `263.0`), prefill **2.57 ms** (2.73x), KV peak **4.22 MiB (-32% VRAM)**, `same-as-native = true`.
+- **All-7-Format Real Weight Quality (`kvx-candle quality` on `stories15M.bin`, native ppl = `2.9942`)**:
+  - `f32/gather` (`Δppl 0.0000`, `264/264` top-1) · `f32/paged` (`Δppl +0.0000`, `264/264`) · `f16/paged` & `bf16/paged` (`Δppl +0.0004`, **`264/264` top-1, `256/256` greedy**) · `int8/paged` (`Δppl -0.0032`, `263/264`) · `fp8-e4m3/paged` (`Δppl +0.0094`, `249/264`) · `int4/paged` (`Δppl +0.0853`) vs **`turbo-int4/paged` (`Δppl +0.0411`, 2.08x lower perplexity degradation than `int4`)**.
+- **x86_64 AVX2+FMA+F16C SIMD (`kvx bench-v2 --features simd`, 158/158 tests passing)**:
+  - ctx=2048 `pool(4t)` speedups vs scalar: **`turbo-int4` 31.91x (`756.4 us`)**, **`f16` 20.92x (`669.4 us`)**, **`bf16` 19.30x (`681.3 us`)**, **`int8` 19.25x (`678.2 us`)**, **`int4` 18.91x (`720.4 us`)**.
+  - Multithreaded scaling: `ConcurrentPagedKvCache` **5.82x** at 8t (`156.7k ops/s`), `ShardedCacheManager` **6.82x** at 8t (`49.8M ops/s`, **91.7M ops/s / 10.0x** on M1 4t).
+  - Exact allocator memory audit (`CountingAlloc`): **28.69 actual B/cached token** metadata, **+0.01%–+0.08%** full-cache overhead across all 7 formats, **8.50x** actual heap reduction under 16-way prefix sharing.
 
 Reproduce on any free Kaggle or Google Colab GPU with [`notebooks/kvcachex_v2_kaggle_colab.ipynb`](notebooks/kvcachex_v2_kaggle_colab.ipynb).
 
-### 7. Scheduler Simulation Suite (`kvx report`, 400 reqs x 3 seeds, Llama-3-8B, 2.0 GiB KV)
+### 8. Scheduler Simulation Suite (`kvx report`, 400 reqs x 3 seeds, Llama-3-8B, 2.0 GiB KV)
 
 | workload | contiguous waste | **v2 `paged+prefix+swap` waste** | **drain speedup (steps)** | **prefill computed reduction** |
 |---|---:|---:|---:|---:|
@@ -154,7 +170,7 @@ Reproduce on any free Kaggle or Google Colab GPU with [`notebooks/kvcachex_v2_ka
 | `mixed` | 37.4% | **0.8%** | **1.84x** (0.543x steps) | 0% recompute overhead with swap |
 | `long` | 23.3% | **0.3%** | **1.54x** (0.651x steps) | 0% recompute overhead with swap |
 
-### 8. Hybrid & MLA Model Geometry (`kvx estimate --hybrid`)
+### 9. Hybrid & MLA Model Geometry (`kvx estimate --hybrid`)
 
 - `deepseek-v3` (61 MLA layers, 32k ctx, `f16`): **2.145 GiB** vs 122.000 GiB full MHA (**98.2% saved**)
 - `gemma-3-27b` (62 layers, 5:1 SWA-1024:global, 32k ctx, `f16`): **95.2 KiB/tok** avg (**81.2% saved**)
