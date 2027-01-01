@@ -753,7 +753,7 @@ mod imp {
         unsafe {
             while i + 8 <= n {
                 let f = _mm256_loadu_ps(src.as_ptr().add(i));
-                let h = _mm256_cvtps_ph::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(f);
+                let h = _mm256_cvtps_ph::<_MM_FROUND_TO_NEAREST_INT>(f);
                 _mm_storeu_si128(dst.as_mut_ptr().add(i) as *mut __m128i, h);
                 i += 8;
             }
