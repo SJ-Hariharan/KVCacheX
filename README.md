@@ -166,8 +166,9 @@ An engine with its own attention kernel borrows the stored rows with `PagedKvCac
   0.05% on two small models and about 4000 tokens each. Check your own model: a scale per head vector suits outlier channels badly.
 - One thread at a time. `SharedCacheManager` is a mutex around the metadata only, and hands you the copy-on-write copies while it is
   locked; a cache with its K/V needs your own lock.
-- Only full prefix blocks that no sequence uses move to host or disk tiers. A live sequence cannot be swapped
-  out, and there is no eviction policy other than LRU.
+- Only full blocks leave primary memory. The host tier takes prefix blocks that no sequence uses, when they are evicted. The disk tier gets copies
+  when the engine calls `persist`, also of a live sequence's full blocks; blocks are not written to disk on eviction
+  ([ADR-0009](docs/adr/0009-disk-tier.md)). A live sequence cannot be swapped out, and there is no eviction policy other than LRU.
 - GPU code has only run on Tesla T4s, always by the author. All GPU tests pass at
   [commit `16aed11`](results/gpu-validation/tesla-t4-20261222T232835Z-16aed112f050/benchmark-summary.md); the last run with benchmarks is for
   [`6064bdb`](results/gpu-validation/tesla-t4-20261220T174401Z-6064bdb305e7/benchmark-summary.md).
