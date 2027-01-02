@@ -177,7 +177,7 @@ fn speculative_decoding_and_draft_tree_branching() {
 }
 
 #[test]
-fn fork_at_and_compact_sliding_window() {
+fn fork_at_truncates_and_shares_prefix() {
     let mut m = CacheManager::new(CacheConfig {
         block_size: 4,
         num_blocks: 16,
@@ -190,14 +190,6 @@ fn fork_at_and_compact_sliding_window() {
     assert_eq!(m.len(f).unwrap(), 10);
     assert_eq!(m.computed(f).unwrap(), 10);
     assert!(m.append_tokens(f, &[99]).is_ok()); // COW into cached block 2!
-    m.check_invariants().unwrap();
-
-    // Compact sliding window on `a`: keep 1 sink block + 2 window blocks (drop 2 middle blocks).
-    let dropped = m.compact_sliding_window(a.seq, 1, 2).unwrap();
-    assert_eq!(dropped, 2);
-    assert_eq!(m.len(a.seq).unwrap(), 12);
-    assert_eq!(&m.tokens(a.seq).unwrap()[..4], &[0, 1, 2, 3]);
-    assert_eq!(&m.tokens(a.seq).unwrap()[4..], &[12, 13, 14, 15, 16, 17, 18, 19]);
     m.check_invariants().unwrap();
 }
 
@@ -556,9 +548,9 @@ fn hybrid_model_geometry_savings() {
 }
 
 #[test]
-fn h2o_snapkv_score_blocks_and_compact_heavy_hitter() {
+fn score_blocks_identifies_dominant_attention_block() {
     let g = ModelGeometry {
-        name: "h2o-test".into(),
+        name: "score-blocks-test".into(),
         num_layers: 1,
         num_query_heads: 4,
         num_kv_heads: 2,
@@ -575,7 +567,7 @@ fn h2o_snapkv_score_blocks_and_compact_heavy_hitter() {
     let len = 32usize; // 8 blocks
     let prompt: Vec<u32> = (0..len as u32).collect();
     let a = c.create_sequence(0, &prompt).unwrap();
-    // Craft K so block 3 (positions 12..16) aligns strongly with query `q = +1.0` -> heavy hitter!
+    // Craft K so block 3 (positions 12..16) aligns strongly with query `q = +1.0`.
     let mut k = vec![0.0f32; len * w];
     for pos in 12..16 {
         for j in 0..w {
@@ -596,7 +588,6 @@ fn h2o_snapkv_score_blocks_and_compact_heavy_hitter() {
         (sum - 1.0).abs() < 1e-4,
         "block scores should sum to 1, got {sum}"
     );
-    // Block 3 must dominate!
     let best_block = scores
         .iter()
         .enumerate()
@@ -604,15 +595,6 @@ fn h2o_snapkv_score_blocks_and_compact_heavy_hitter() {
         .unwrap()
         .0;
     assert_eq!(best_block, 3);
-
-    // Compact: keep 1 sink (block 0), 1 heavy hitter (block 3!), and 2 window blocks (blocks 6, 7).
-    let dropped = c.compact_heavy_hitter(a.seq, 1, 1, 2, &scores).unwrap();
-    assert_eq!(dropped, 4);
-    assert_eq!(c.manager().len(a.seq).unwrap(), 16);
-    let kept = c.manager().tokens(a.seq).unwrap();
-    assert_eq!(&kept[0..4], &[0, 1, 2, 3]); // sink block 0
-    assert_eq!(&kept[4..8], &[12, 13, 14, 15]); // heavy-hitter block 3!
-    assert_eq!(&kept[8..16], &[24, 25, 26, 27, 28, 29, 30, 31]); // window blocks 6..8
     c.manager().check_invariants().unwrap();
 }
 

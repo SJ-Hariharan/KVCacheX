@@ -1985,8 +1985,8 @@ impl PagedKvCache<CpuKvStorage> {
         Ok(total_stats)
     }
 
-    /// Computes per-block cumulative attention probability mass for H2O (NeurIPS 2023) /
-    /// SnapKV (NeurIPS 2024) heavy-hitter compaction ([`PagedKvCache::compact_heavy_hitter`]).
+    /// Computes per-block cumulative attention probability mass for attention diagnostics and
+    /// block-importance scoring.
     ///
     /// Evaluates the observation queries `q` at positions `start..start + n` against `seq` in
     /// `layer` and returns a `Vec<f32>` of length `block_table(seq).len()` where entry `b` is

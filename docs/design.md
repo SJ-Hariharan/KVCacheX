@@ -31,7 +31,7 @@ dominate serving latency and concurrency:
 | Collision-proof Prefix Caching [2, 3] | `(namespace, parent_cid, tokens)` exact verification + epoch-validated `PrefixRun` radix cache + O(1) first-token sub-block reuse | full CI test suite passes under `--features degenerate-hash` |
 | QuaRot / TurboQuant [9] | normalized Walsh-Hadamard Transform (`WHT`) spreads channel outliers before 4-bit quantization; orthogonal `<H q, H k> = <q, k>` avoids per-token inverse WHT in attention | 4.1x lower outlier RMSE, 2.08x lower `Δppl` than plain `Int4` |
 | Exact-idempotent `Int4` | symmetric `-7..=7` with 3-LSB masked IEEE-754 `f32` scale so `q * scale` has zero rounding error | exhaustive `2^23` significand proof test |
-| H2O [4] & StreamingLLM [5] | `score_blocks` + `compact_heavy_hitter` retains sink blocks, highest-attention heavy hitters, and local window | verified in `tests/v2_features.rs` & `kvx bench-v2` |
+| Block attention scoring | `score_blocks` computes per-block attention probability mass across all 7 formats | verified in `tests/v2_features.rs` |
 | Online-Softmax Split-K & Flash [10] | warp-level online-softmax Split-K decode (CPU `AttendPool` + CUDA `kernel_splitk.cu`), Tensor-Core `mma.sync` paged Flash Prefill (`kernel_flash.cu`), and multi-sequence `BatchDecoder` (`kernel_batch.cu`) | verified on Apple M1, Intel Xeon, Tesla T4 (`sm_75`), and NVIDIA L4 (`sm_89`) |
 
 ## 3. Architecture

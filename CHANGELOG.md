@@ -17,7 +17,7 @@ Short form. Details, evidence and migration notes for 0.2.0 and earlier are in [
   checksums, `0600` permissions, multi-process lockfile, **3.23 GiB/s** write / **3.96 GiB/s** 4-thread
   cold restore) and `SwapTier` (`swap_out` / `swap_in` of active sequences including partial tails).
 - **Serving & context-management primitives**: `EvictionPolicy::{Lru, LeafLru, PriorityLeafLru, ScanResistant}`,
-  `reclaim_orphans`, `pin_prefix`/`unpin_prefix`, H2O/SnapKV `score_blocks` + `compact_heavy_hitter`,
+  `reclaim_orphans`, `pin_prefix`/`unpin_prefix`, `score_blocks`,
   StreamingLLM `sink_tokens`, Gemma `logit_softcap`, speculative draft rollback & multi-branch trees,
   `PagedBatchPlan` (FlashInfer CSR + vLLM dense), and hybrid SWA / DeepSeek MLA `kvx estimate --hybrid`.
 - **Cross-platform hardware SIMD & `AttendPool`**: zero-`unsafe` persistent `AttendPool` workers plus

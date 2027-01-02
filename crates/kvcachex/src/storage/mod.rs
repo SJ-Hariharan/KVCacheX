@@ -946,33 +946,6 @@ impl<S: KvStorage> PagedKvCache<S> {
         self.manager.reclaim_orphans()
     }
 
-    /// StreamingLLM compaction retaining `sink_blocks` and trailing `window_blocks`.
-    pub fn compact_sliding_window(
-        &mut self,
-        seq: SeqId,
-        sink_blocks: usize,
-        window_blocks: usize,
-    ) -> Result<usize, CacheError> {
-        self.check_poison()?;
-        self.manager
-            .compact_sliding_window(seq, sink_blocks, window_blocks)
-    }
-
-    /// H2O / SnapKV attention-score-guided compaction retaining `sink_blocks`, top `heavy_blocks`
-    /// middle blocks ranked by `block_scores`, and trailing `window_blocks`.
-    pub fn compact_heavy_hitter(
-        &mut self,
-        seq: SeqId,
-        sink_blocks: usize,
-        heavy_blocks: usize,
-        window_blocks: usize,
-        block_scores: &[f32],
-    ) -> Result<usize, CacheError> {
-        self.check_poison()?;
-        self.manager
-            .compact_heavy_hitter(seq, sink_blocks, heavy_blocks, window_blocks, block_scores)
-    }
-
     /// Releases the sequence and decrements its references to physical blocks.
     pub fn release(&mut self, seq: SeqId) -> Result<(), CacheError> {
         self.check_poison()?;

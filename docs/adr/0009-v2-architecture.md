@@ -41,9 +41,9 @@ collision-proof exact prefix matching. Four architectural ceilings remained:
    append-only `DiskTier` (pure-Rust FIPS 180-4 SHA-256 manifest, 128-bit per-record integrity tags,
    `0600` permissions, multi-process lockfile, **3.23 GiB/s** write / **3.96 GiB/s** 4-thread cold
    restore), plus `SwapTier` (`swap_out` / `swap_in`) for live sequences including partial tails.
-4. **Tree-aware eviction, H2O/SnapKV compaction, and speculative trees**:
+4. **Tree-aware eviction, block scoring, and speculative trees**:
    `EvictionPolicy::{Lru, LeafLru, PriorityLeafLru, ScanResistant}`, `reclaim_orphans`,
-   `pin_prefix`/`unpin_prefix`, `score_blocks` + `compact_heavy_hitter`, `compact_sliding_window`,
+   `pin_prefix`/`unpin_prefix`, `score_blocks`,
    `truncate`/`rollback`/`fork_at`, linear speculative commit, and multi-branch draft trees.
 5. **Zero-copy `BlockOrder::Hnd` CPU paged attention + `AttendPool` + opt-in cross-platform SIMD**:
    `attend_fast` and persistent zero-`unsafe` `AttendPool` workers, plus optional `--features simd`
