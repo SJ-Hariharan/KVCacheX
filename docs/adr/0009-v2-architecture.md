@@ -2,6 +2,14 @@
 
 Status: accepted (2026-12-27; updated 2027-01-01 with x86_64 AVX2+F16C, CUDA Split-K/Flash/F16/Int8 engine, and `PagedQuantizedLlama` GGUF validation).
 
+> **Correction (2 January 2027).** Several numbers in this record are overstated or have no committed log. See "Measured Results" in the [README](../../README.md):
+> - **16.35×, 11.97× and 5.13×** compare with an old baseline run. On the same day and machine, prefix hits and forks are about 4× to 5× faster and appends about 2.5×.
+>   "42 ns" and "41 ns" are one tick of the M1's clock.
+> - **Attention speedups (up to 31.9×)** are against KVCacheX's own slow reference loop `attend`, not against another engine.
+> - **3.96 GiB/s "cold restore"** reads back 32 MiB that the same process has just written, so it probably measures memory and not the disk.
+> - **All NVIDIA L4 and Intel Xeon numbers** are unverified: no raw logs are committed.
+> - **Compaction** (`compact_heavy_hitter`, `compact_sliding_window`) was part of this version and has been removed, because it gave wrong output and could panic.
+
 ## Context
 
 KVCacheX v0.5 established strict convert-once bit-exactness, zero-`unsafe` CPU storage, and
@@ -16,7 +24,7 @@ collision-proof exact prefix matching. Four architectural ceilings remained:
    Candle CPU engine gathered blocks into dense tensors on every decode step.
 3. **Single-lock concurrency**: `SharedCacheManager` serialized all threads behind one `Mutex`.
 4. **Serving & GPU completeness**: no `Fp8E4M3`, exact `Int4`, or outlier-resistant Hadamard 4-bit KV
-   (`TurboInt4`); no `Hnd` layout; no H2O/SnapKV compaction, speculative draft trees, live sequence
+   (`TurboInt4`); no `Hnd` layout; no speculative draft trees, live sequence
    swap, or async segmented disk tier; CUDA `Split-K`, Tensor-Core Flash Prefill, and `F16`/`Int8`
    device pools were not wired into the end-to-end runtime; and no first-class quantized GGUF Llama
    engine existed.

@@ -4,6 +4,17 @@ Short form. Details, evidence and migration notes for 0.2.0 and earlier are in [
 
 ## 2.0.0 (branch `kvx/v2`, 2027-01-01)
 
+> **Correction (2 January 2027).** Several numbers in this section are overstated or have no committed log. See "Measured Results" in the [README](README.md):
+> - **16.35×, 11.97× and 5.13×** compare with an old baseline run. On the same day and machine, prefix hits and forks are about 4× to 5× faster and appends about 2.5×.
+>   "42 ns" and "41 ns" are one tick of the M1's clock.
+> - **Attention speedups (up to 31.9×)** are against KVCacheX's own slow reference loop `attend`, not against another engine.
+> - **3.96 GiB/s "cold restore"** reads back 32 MiB that the same process has just written, so it probably measures memory and not the disk.
+> - **All NVIDIA L4 and Intel Xeon numbers** are unverified: no raw logs are committed.
+> - **Compaction** (`compact_heavy_hitter`, `compact_sliding_window`) was part of this version and has been removed, because it gave wrong output and could panic.
+
+### Removed
+- H2O/SnapKV and sliding-window compaction (`compact_heavy_hitter`, `compact_sliding_window`): it gave wrong output in MiniInfer and could panic with prefix caching.
+
 ### Added
 - **SoA metadata engine & zero-alloc hot paths**: Structure-of-Arrays `BlockPool` with batch clean free
   stack, generational `SeqSlot` slab, recycled copy-on-write `CowVec<T>` tables, epoch-validated
@@ -29,7 +40,7 @@ Short form. Details, evidence and migration notes for 0.2.0 and earlier are in [
 - **First-class `PagedQuantizedLlama` GGUF engine & production CUDA runtime (`integrations/candle`)**:
   zero-copy SIMD `Hnd` CPU attention, CUDA `Algorithm::SplitK` + opt-in Tensor-Core Flash Prefill +
   on-GPU `F32`/`F16`/`Int8` KV pools, `BatchDecoder` (`kernel_batch.cu`), and `kvx-candle gguf-bench`.
-  Verified on real `Llama-3.2-1B-Instruct-Q8_0.gguf` and `Llama-3.2-3B-Instruct-Q4_K_M.gguf` across
+  Run on real `Llama-3.2-1B-Instruct-Q8_0.gguf` and `Llama-3.2-3B-Instruct-Q4_K_M.gguf` across
   Apple M1 (**8.9×–12.9×** warm TTFT, **+62% to 2.04×** faster decode) and NVIDIA L4 (**13.83×** warm TTFT,
   `12 ms` vs `166 ms`, **+36.4%** faster decode, **637.3 GB/s** Split-K, **39.0×** Flash Prefill).
 

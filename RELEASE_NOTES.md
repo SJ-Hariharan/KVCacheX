@@ -1,5 +1,13 @@
 # KVCacheX 2.0.0 (branch `kvx/v2`, 2027-01-01)
 
+> **Correction (2 January 2027).** Several numbers in this section are overstated or have no committed log. See "Measured Results" in the [README](README.md):
+> - **16.35×, 11.97× and 5.13×** compare with an old baseline run. On the same day and machine, prefix hits and forks are about 4× to 5× faster and appends about 2.5×.
+>   "42 ns" and "41 ns" are one tick of the M1's clock.
+> - **Attention speedups (up to 31.9×)** are against KVCacheX's own slow reference loop `attend`, not against another engine.
+> - **3.96 GiB/s "cold restore"** reads back 32 MiB that the same process has just written, so it probably measures memory and not the disk.
+> - **All NVIDIA L4 and Intel Xeon numbers** are unverified: no raw logs are committed.
+> - **Compaction** (`compact_heavy_hitter`, `compact_sliding_window`) was part of this version and has been removed, because it gave wrong output and could panic.
+
 Short form: [CHANGELOG.md](CHANGELOG.md). Architecture record: [ADR-0009](docs/adr/0009-v2-architecture.md).
 
 KVCacheX v2 upgrades every layer of the engine while preserving zero external CPU dependencies,

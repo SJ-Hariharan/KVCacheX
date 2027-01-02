@@ -68,8 +68,8 @@ the stack so allocator speedups, kernel speedups, and full-model inference speed
 * **`kvx bench-v2` (`--features simd`)**: measures `ShardedCacheManager` and `ConcurrentPagedKvCache`
   multi-threaded scaling, exact global-allocator bytes per cached token (`CountingAlloc`), CPU paged
   attention across all 7 KV formats (`attend` vs `attend_fast(Hnd)` vs `attend_parallel` vs `AttendPool`),
-  async segmented `DiskTier` write/cold-restore throughput, `Int4` vs `TurboInt4` 20× outlier accuracy, and
-  H2O/SnapKV heavy-hitter compaction.
+  segmented `DiskTier` write and read-back throughput (in the same process, so mostly from the page cache), and `Int4` vs
+  `TurboInt4` 20× outlier accuracy.
 * **CUDA Kernel Harnesses (`integrations/candle/paged-attention`)**:
   * `kvx-attn-bench`: CUDA-event kernel latency and effective bandwidth of `Algorithm::Reference` vs
     `Algorithm::SplitK` across shuffled, in-order, and contiguous block tables.

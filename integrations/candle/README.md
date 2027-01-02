@@ -84,7 +84,10 @@ cargo run --release -p kvx-paged-attention --features standalone --bin kvx-forma
 cargo run --release -p kvx-paged-attention --features standalone --bin kvx-batch-bench -- --quick
 ```
 
-## Verified Results Summary
+## Results Summary (Unverified)
+
+> No raw logs of these runs are committed, neither for the NVIDIA L4 nor for the M1. The comparison is with Candle's own native engine, not with `llama.cpp`.
+> "Warm" means that the prompt's prefix was already in KVCacheX's cache, while `candle-native` reads the prompt again.
 
 ### Real `Llama-3.2-1B-Instruct-Q8_0.gguf` on NVIDIA L4 (24 GiB, `sm_89`, CUDA `13.0`)
 

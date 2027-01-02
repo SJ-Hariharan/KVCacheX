@@ -71,7 +71,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let sw = cache.swap_out(a.seq)?;
     let restored = cache.swap_in(sw)?;
 
-    // 5. Fast attention with StreamingLLM sinks + Gemma softcap + H2O/SnapKV block scoring.
+    // 5. Fast attention with StreamingLLM sinks + Gemma softcap + block scoring.
     let p = AttentionParams {
         window: Some(8),
         ..AttentionParams::for_geometry(&geom)
@@ -87,7 +87,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     cache.attend_fast(restored, 0, 17, &q, &mut out, &opts, &mut scratch)?;
     let scores = cache.score_blocks(restored, 0, 17, &q, &opts)?;
     println!(
-        "attend_fast out[0]={:.4} (sink+window+softcap), H2O block scores={:?}",
+        "attend_fast out[0]={:.4} (sink+window+softcap), block scores={:?}",
         out[0], scores
     );
 

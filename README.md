@@ -2,7 +2,7 @@
 
 > **Experimental branch (`kvx/v2`).** For the stable release, use [`main` (`v0.6.0`)](https://github.com/SJ-Hariharan/KVCacheX/tree/main).
 
-**Experimental multi-tier paged KV-cache library for Rust LLM runtimes**, extending KVCacheX `v0.6.0` with a Structure-of-Arrays block pool, `BlockOrder::Hnd`, three additional convert-once CPU formats (`Fp8E4M3`, `Int4`, `TurboInt4`), live sequence swap, opt-in SIMD CPU attention (`--features simd`), concurrent/sharded cache wrappers, and FlashInfer/vLLM batch plan builders.
+**Experimental multi-tier paged KV-cache library for Rust LLM runtimes**, branched from KVCacheX `main` before `v0.6.0` (at `fcf84a7`) and extended with a Structure-of-Arrays block pool, `BlockOrder::Hnd`, three additional convert-once CPU formats (`Fp8E4M3`, `Int4`, `TurboInt4`), live sequence swap, opt-in SIMD CPU attention (`--features simd`), concurrent/sharded cache wrappers, and FlashInfer/vLLM batch plan builders.
 
 Made by [Hariharan S J](https://hariharansj.com).
 
@@ -10,7 +10,7 @@ Zero runtime dependencies on CPU. Default builds enforce `#![forbid(unsafe_code)
 
 ---
 
-## What `kvx/v2` Adds Over `main` (`v0.6.0`)
+## How `kvx/v2` Differs From `main` (`v0.6.0`)
 
 | Area | `main` (`v0.6.0`) | Experimental `kvx/v2` | Used by MiniInfer `v2`? |
 |---|---|---|---|
@@ -19,13 +19,13 @@ Zero runtime dependencies on CPU. Default builds enforce `#![forbid(unsafe_code)
 | Block layout | `Nhd` | `Nhd` + `Hnd` | Yes |
 | Eviction policies | `Lru` | `Lru`, `LeafLru`, `PriorityLeafLru`, `ScanResistant`, `pin_prefix`, `reclaim_orphans` | `PriorityLeafLru` only |
 | Speculative rollback | `truncate` / `fork` | `begin_speculative` / `commit_speculative`, `fork_at`, draft trees | Linear `begin/commit` |
-| Disk tier | Segment files (`v0.6`) | Async segmented disk tier (all 7 formats, `Nhd`/`Hnd` isolation) | Yes |
+| Disk tier | Segment files (`v0.6`) | Its own segmented disk tier, written separately (all 7 formats, `Nhd`/`Hnd` isolation) | Yes |
 | Live sequence swap | No | `SwapTier` (`swap_out` / `swap_in`) | **No** |
 | CPU paged attention | Scalar reference `attend` | `attend_fast`, `AttendPool`, `--features simd` (NEON / AVX2) | **No** (MiniInfer uses its own kernels) |
 | Concurrency wrappers | `SharedCacheManager` (mutex) | `ShardedCacheManager`, `ConcurrentPagedKvCache` | **No** |
 | External batch plans | No | `PagedBatchPlan` (FlashInfer CSR + vLLM dense) | **No** |
 
-*(Note: mid-sequence KV compaction (`compact_heavy_hitter` / `compact_sliding_window`) was removed from `kvx/v2` because rewinding `published_blocks` on already-registered physical blocks panicked on the next `mark_computed` when prefix caching was enabled, and shrinking logical length broke RoPE position offsets in callers.)*
+*(Note: mid-sequence KV compaction (`compact_heavy_hitter` / `compact_sliding_window`) was removed from `kvx/v2`. In MiniInfer it produced repeated nonsense, and with prefix caching on it panicked with "re-registering block". Probable causes, from reading the code and not proved with a fix: `published_blocks` was rewound on blocks that were already registered, and new tokens took their positions from the shortened sequence.)*
 
 ---
 
@@ -33,7 +33,7 @@ Zero runtime dependencies on CPU. Default builds enforce `#![forbid(unsafe_code)
 
 ### 1. Metadata Latency vs `v0.6` (`kvx bench`)
 
-Same-day measurements on an Apple M1 (averages across runs of both branches):
+Same-day measurements on an Apple M1 (range of the averages of two runs per branch, 2 January 2027; the output of these runs was not kept, the earlier `v2` run is in [results/REPORT.md](results/REPORT.md)):
 
 | Operation | `main` / `v0.6` | `kvx/v2` | Ratio |
 |---|---:|---:|---:|
@@ -42,8 +42,10 @@ Same-day measurements on an Apple M1 (averages across runs of both branches):
 | `decode_append_1` (append + `mark_computed`) | 0.07–0.08 µs | **~0.03 µs** | **~2.5× faster** |
 
 > **Measurement notes:**
-> - An earlier version of this README reported `16.35×` for `create_1088_hit1024` by comparing `v2` against an older `7,439 ns` baseline saved in `results/raw/bench.json`. Measured on the same machine on the same day, the speedup is **~4–5×**.
+> - An earlier version of this README reported `16.35×` for `create_1088_hit1024` by comparing `v2` against an older `7,439 ns` baseline (the average saved in [`main`'s `results/raw/bench.json`](https://github.com/SJ-Hariharan/KVCacheX/blob/main/results/raw/bench.json)). Measured on the same machine on the same day, the speedup is **~4–5×**.
 > - On Apple M1, `Instant::now()` ticks at 24 MHz (**41.67 ns per tick**). Single-operation p50 readings like `41 ns` or `42 ns` are at the clock's 1-tick quantization floor (`kvx bench` reports timer overhead `p50 0 ns, p99 42 ns`).
+
+> **Sections 2 and 3 have no committed log.** The numbers were read from `kvx bench-v2` on the author's M1; run it to get your own.
 
 ### 2. CPU Paged Attention (`kvx bench-v2`, GQA 32q/8kv, `head_dim=128`, 1-token decode)
 
@@ -59,7 +61,7 @@ Same-day measurements on an Apple M1 (averages across runs of both branches):
 
 ### 4. GPU & x86_64 Validation Status
 
-- CUDA kernels and Candle GGUF integration code exist in `integrations/candle` and `notebooks/kvcachex_v2_kaggle_colab.ipynb`, but **no raw NVIDIA L4 or v2 Colab benchmark logs are committed in this branch** and the notebooks contain no saved outputs. Treat GPU numbers outside `results/gpu-validation/` (Tesla T4 records from `v0.3`–`v0.5`) as unverified until raw logs are added.
+- CUDA kernels and Candle GGUF integration code exist in `integrations/candle` and `notebooks/kvcachex_v2_kaggle_colab.ipynb`, but **no raw NVIDIA L4 or v2 Colab benchmark logs are committed in this branch** and the notebook contains no saved outputs. The same holds for the x86_64 (Intel Xeon) speeds in the older documents of this branch. Treat GPU numbers outside `results/gpu-validation/` (Tesla T4 records from `v0.3`–`v0.5`) as unverified until raw logs are added.
 
 ---
 
@@ -165,7 +167,7 @@ fn main() -> Result<(), kvcachex::CacheError> {
 
 ## Costs and Limits
 
-- **Experimental branch:** `kvx/v2` diverged before `kvx/v0.6-persist` and roughly doubled the core library size (~17.7k lines vs ~8.7k on `main`). Prefer `main` (`v0.6.0`) unless you specifically want to experiment with the new formats or layouts.
+- **Experimental branch:** `kvx/v2` diverged before the work on `v0.6.0` and is about twice as large (~17.5k lines in the core library vs ~8.7k on `main`). Prefer `main` (`v0.6.0`) unless you specifically want to experiment with the new formats or layouts.
 - **Several v2 features have no downstream consumer yet:** MiniInfer does not use `ShardedCacheManager`, `ConcurrentPagedKvCache`, `PagedBatchPlan`, `attend_fast`/`AttendPool`, or `SwapTier`.
 - **Single-sequence CPU overhead:** As measured on `main`, reading paged blocks on CPU is slower than a flat contiguous buffer for a single sequence without shared prefixes (`0.941×` at 512 tokens, `0.872×` at 2048 tokens on Apple M1).
 - **Quantized formats are approximate:** `f16`, `fp8`, `int8`, `int4`, and `turbo-int4` all introduce rounding error compared with `f32`; bit-exactness means stored values do not change *after* they are written, not that quantized formats equal `f32`.

@@ -1,5 +1,12 @@
 # KVCacheX Architecture & Design
 
+> **Correction (2 January 2027).** Several numbers in this document are overstated or have no committed log. See "Measured Results" in the [README](../README.md):
+> - **16.35×, 11.97× and 5.13×** compare with an old baseline run. On the same day and machine, prefix hits and forks are about 4× to 5× faster and appends about 2.5×.
+>   "42 ns" and "41 ns" are one tick of the M1's clock.
+> - **Attention speedups (up to 31.9×)** are against KVCacheX's own slow reference loop `attend`, not against another engine.
+> - **3.96 GiB/s "cold restore"** reads back 32 MiB that the same process has just written, so it probably measures memory and not the disk.
+> - **All NVIDIA L4 and Intel Xeon numbers** are unverified: no raw logs are committed.
+
 ## 1. Problem Statement
 
 During autoregressive LLM inference, every transformer layer attends over the Key/Value vectors of all
@@ -21,7 +28,7 @@ dominate serving latency and concurrency:
 | KV bandwidth & capacity | `f32`/`f16` dense buffers | 7 convert-once formats incl. `Fp8E4M3`, exact `Int4`, Hadamard `TurboInt4` |
 | outliers in 4-bit KV | severe channel quantization error | Walsh-Hadamard rotated `TurboInt4` (4.1x lower RMSE, zero-inv attention) |
 | VRAM exhaustion | request abort or full recompute | 3-tier offload (Primary -> Host RAM -> Async Segmented Disk) + live `SwapTier` |
-| long-context memory growth | unbounded KV or blind truncation | H2O/SnapKV heavy-hitter block compaction + StreamingLLM attention sinks |
+| long-context memory growth | unbounded KV or blind truncation | sliding-window attention with StreamingLLM attention sinks (limits what is read; no blocks are freed) |
 
 ## 2. Research Foundations Implemented in v2
 
@@ -32,7 +39,7 @@ dominate serving latency and concurrency:
 | QuaRot / TurboQuant [9] | normalized Walsh-Hadamard Transform (`WHT`) spreads channel outliers before 4-bit quantization; orthogonal `<H q, H k> = <q, k>` avoids per-token inverse WHT in attention | 4.1x lower outlier RMSE, 2.08x lower `Δppl` than plain `Int4` |
 | Exact-idempotent `Int4` | symmetric `-7..=7` with 3-LSB masked IEEE-754 `f32` scale so `q * scale` has zero rounding error | exhaustive `2^23` significand proof test |
 | Block attention scoring | `score_blocks` computes per-block attention probability mass across all 7 formats | verified in `tests/v2_features.rs` |
-| Online-Softmax Split-K & Flash [10] | warp-level online-softmax Split-K decode (CPU `AttendPool` + CUDA `kernel_splitk.cu`), Tensor-Core `mma.sync` paged Flash Prefill (`kernel_flash.cu`), and multi-sequence `BatchDecoder` (`kernel_batch.cu`) | verified on Apple M1, Intel Xeon, Tesla T4 (`sm_75`), and NVIDIA L4 (`sm_89`) |
+| Online-Softmax Split-K & Flash [10] | warp-level online-softmax Split-K decode (CPU `AttendPool` + CUDA `kernel_splitk.cu`), Tensor-Core `mma.sync` paged Flash Prefill (`kernel_flash.cu`), and multi-sequence `BatchDecoder` (`kernel_batch.cu`) | raw records for Tesla T4 (`sm_75`, earlier releases) only; Intel Xeon and NVIDIA L4 (`sm_89`) runs have no committed logs |
 
 ## 3. Architecture
 
@@ -129,7 +136,7 @@ over the **exact** bits produced by the original write (`tests/stored_bits.rs`).
 1. W. Kwon et al., "Efficient Memory Management for Large Language Model Serving with PagedAttention," SOSP 2023 (`arXiv:2309.06180`).
 2. vLLM Project, "Automatic Prefix Caching Design," 2024.
 3. L. Zheng et al., "SGLang: Efficient Execution of Structured Language Model Programs," NeurIPS 2024 (`arXiv:2312.07104`).
-4. Z. Zhang et al., "H2O: Heavy-Hitter Oracle for Efficient Generative Inference of Large Language Models," NeurIPS 2023 (`arXiv:2306.14048`).
+4. (Related work; not implemented) Z. Zhang et al., "H2O: Heavy-Hitter Oracle for Efficient Generative Inference of Large Language Models," NeurIPS 2023 (`arXiv:2306.14048`).
 5. G. Xiao et al., "Efficient Streaming Language Models with Attention Sinks," ICLR 2024 (`arXiv:2309.17453`).
 6. Z. Liu et al., "KIVI: A Tuning-Free Asymmetric 2bit Quantization for KV Cache," ICML 2024 (`arXiv:2402.02750`).
 7. J. Ainslie et al., "GQA: Training Generalized Multi-Query Transformer Models from Multi-Head Checkpoints," EMNLP 2023 (`arXiv:2305.13245`).
