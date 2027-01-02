@@ -2,7 +2,7 @@
 
 Short form. Details, evidence and migration notes for 0.2.0 and earlier are in [RELEASE_NOTES.md](RELEASE_NOTES.md).
 
-## Unreleased
+## 0.6.0 (2027-01-02)
 
 ### Added
 - **Disk tier** (`disk`): prefix blocks survive a restart and the death of the process. `PagedKvCache::enable_disk_tier`, `persist`,
