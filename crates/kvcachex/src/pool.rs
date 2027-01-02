@@ -78,7 +78,14 @@ struct Meta {
     next: u32,
     /// Next block in the same prefix-index bucket.
     bucket_next: u32,
+    /// Neighbours in the list of blocks that follow the same prefix, the newest first.
+    sibling_prev: u32,
+    sibling_next: u32,
 }
+
+/// Siblings that [`BlockPool::longest_start`] compares at most, so that a prefix that thousands of prompts share does not
+/// make admission slow.
+const MAX_SIBLINGS: usize = 64;
 
 /// Outcome of handing out a fresh block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,6 +110,8 @@ pub struct BlockPool {
     free_len: u32,
     cached_free: u32,
     index: HashMap<u64, u32, PassThroughBuild>,
+    /// Hash of `(namespace, parent_cid)` to the newest registered block with that parent (or with another one of the same hash).
+    children: HashMap<u64, u32, PassThroughBuild>,
     registered: u32,
     next_cid: u64,
 }
@@ -121,6 +130,7 @@ impl BlockPool {
             free_len: 0,
             cached_free: 0,
             index: HashMap::default(),
+            children: HashMap::default(),
             registered: 0,
             next_cid: ROOT_CID + 1,
         };
@@ -134,6 +144,8 @@ impl BlockPool {
                 prev: NIL,
                 next: NIL,
                 bucket_next: NIL,
+                sibling_prev: NIL,
+                sibling_next: NIL,
             });
         }
         for i in 0..num_blocks {
@@ -371,6 +383,12 @@ impl BlockPool {
         got
     }
 
+    /// A content id that no block has had, for [`Self::register_with_cid`].
+    pub(crate) fn issue_cid(&mut self) -> u64 {
+        self.next_cid += 1;
+        self.next_cid - 1
+    }
+
     /// Token ids of a registered block, or `None` if it is not in the prefix cache.
     pub fn cached_tokens(&self, index: u32) -> Option<&[u32]> {
         self.meta[index as usize].cached.map(|_| self.block_tokens(index))
@@ -395,6 +413,39 @@ impl BlockPool {
             cur = m.bucket_next;
         }
         None
+    }
+
+    /// The registered block after prefix `parent_cid` that begins with the most tokens of `tokens`, and how many (at least
+    /// one). Looks at the newest [`MAX_SIBLINGS`]. If nobody owns the block, it counts as used now.
+    pub(crate) fn longest_start(
+        &mut self,
+        namespace: u64,
+        parent_cid: u64,
+        tokens: &[u32],
+    ) -> Option<(BlockId, usize)> {
+        let mut cur = *self.children.get(&block_hash(namespace, parent_cid, &[]))?;
+        let (mut best, mut seen) = (None, 0);
+        while cur != NIL && seen < MAX_SIBLINGS {
+            let m = &self.meta[cur as usize];
+            let tag = m.cached.expect("a child is registered");
+            if tag.namespace == namespace && tag.parent_cid == parent_cid {
+                seen += 1;
+                let same = |(a, b): &(&u32, &u32)| a == b;
+                let n = (self.block_tokens(cur).iter().zip(tokens))
+                    .take_while(same)
+                    .count();
+                if n > best.map_or(0, |(_, n)| n) {
+                    best = Some((cur, n));
+                }
+            }
+            cur = m.sibling_next;
+        }
+        let (i, n) = best?;
+        if self.meta[i as usize].in_free {
+            self.unlink(i);
+            self.push_back(i);
+        }
+        Some((self.id_of(i), n))
     }
 
     /// Registers owned block `index` as holding `tokens` after prefix `parent_cid`.
@@ -439,6 +490,12 @@ impl BlockPool {
             parent_cid,
             cid,
         });
+        let family = block_hash(namespace, parent_cid, &[]);
+        let older = self.children.insert(family, index).unwrap_or(NIL);
+        self.meta[index as usize].sibling_next = older;
+        if older != NIL {
+            self.meta[older as usize].sibling_prev = index;
+        }
         self.registered += 1;
         cid
     }
@@ -470,6 +527,18 @@ impl BlockPool {
                 }
                 cur = n;
             }
+        }
+        let m = &mut self.meta[index as usize];
+        let before = std::mem::replace(&mut m.sibling_prev, NIL);
+        let after = std::mem::replace(&mut m.sibling_next, NIL);
+        if after != NIL {
+            self.meta[after as usize].sibling_prev = before;
+        }
+        let family = block_hash(tag.namespace, tag.parent_cid, &[]);
+        match (before, after) {
+            (NIL, NIL) => drop(self.children.remove(&family)),
+            (NIL, _) => drop(self.children.insert(family, after)),
+            _ => self.meta[before as usize].sibling_next = after,
         }
         self.registered -= 1;
     }
@@ -529,6 +598,25 @@ impl BlockPool {
             return Err(format!(
                 "free counters wrong: walked {count}/{cached_free}, recorded {}/{}",
                 self.free_len, self.cached_free
+            ));
+        }
+        let mut listed = 0u32;
+        for (&family, &head) in &self.children {
+            let (mut before, mut cur) = (NIL, head);
+            while cur != NIL {
+                let m = &self.meta[cur as usize];
+                let hash = m.cached.map(|t| block_hash(t.namespace, t.parent_cid, &[]));
+                if hash != Some(family) || m.sibling_prev != before || listed >= n as u32 {
+                    return Err(format!("block {cur} is wrong in the list of its siblings"));
+                }
+                listed += 1;
+                (before, cur) = (cur, m.sibling_next);
+            }
+        }
+        if listed != self.registered {
+            return Err(format!(
+                "{listed} blocks have a parent, {} are registered",
+                self.registered
             ));
         }
         let mut registered = 0u32;

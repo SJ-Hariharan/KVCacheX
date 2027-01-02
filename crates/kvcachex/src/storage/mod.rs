@@ -222,6 +222,57 @@ pub trait KvStorage {
         Ok(())
     }
 
+    /// Bytes of one block as [`Self::block_to_bytes`] gives them.
+    fn block_bytes(&self) -> usize {
+        self.layout().block_elems() * 4
+    }
+
+    /// Name of the encoding of those bytes and of their order. Blocks written under another name are never read back, so give
+    /// it another name with every change.
+    fn bytes_format(&self) -> &'static str {
+        "f32 [layer][k, v][slot][head][dim]"
+    }
+
+    /// Replaces `out` by the values of a whole block, little endian, in layout order, for [`crate::disk`].
+    ///
+    /// The default goes through `f32`, like [`Self::export_block`].
+    fn block_to_bytes(&self, block: BlockId, out: &mut Vec<u8>) -> Result<(), StorageError> {
+        let l = *self.layout();
+        let (mut k, mut v) = (vec![0f32; l.plane_elems()], vec![0f32; l.plane_elems()]);
+        out.clear();
+        for layer in 0..l.layers as u32 {
+            self.read_slots_into(block, 0, layer, &mut k, &mut v)?;
+            out.extend(k.iter().chain(&v).flat_map(|x| x.to_le_bytes()));
+        }
+        Ok(())
+    }
+
+    /// Fills whole blocks with bytes from `source`, which [`Self::block_to_bytes`] gave, with up to `threads` threads.
+    /// Returns how many of the first blocks are good. What the others hold afterwards is unspecified.
+    fn blocks_from_bytes(
+        &mut self,
+        blocks: &[BlockId],
+        source: &dyn BlockSource,
+        _threads: usize,
+    ) -> Result<usize, StorageError> {
+        let l = *self.layout();
+        let plane = l.plane_elems();
+        for (i, &block) in blocks.iter().enumerate() {
+            let mut bytes = Vec::with_capacity(self.block_bytes());
+            if !source.read_block(i, &mut |b| bytes.extend_from_slice(b)) || bytes.len() != self.block_bytes()
+            {
+                return Ok(i);
+            }
+            let x: Vec<f32> = (bytes.as_chunks::<4>().0.iter())
+                .map(|b| f32::from_le_bytes(*b))
+                .collect();
+            for (layer, kv) in x.chunks_exact(2 * plane).enumerate() {
+                self.write_slots(block, 0, layer as u32, &kv[..plane], &kv[plane..])?;
+            }
+        }
+        Ok(blocks.len())
+    }
+
     /// Copies block `slot` of `tier` back into `block`; the inverse of [`Self::export_block`].
     fn import_block(
         &mut self,
@@ -237,6 +288,13 @@ pub trait KvStorage {
         }
         Ok(())
     }
+}
+
+/// Where [`KvStorage::blocks_from_bytes`] gets its bytes. Several threads read different blocks at the same time.
+pub trait BlockSource: Sync {
+    /// Gives the bytes of block `i` to `store`, piece by piece and in order. `false` if they are not all there or are
+    /// not what was written.
+    fn read_block(&self, i: usize, store: &mut dyn FnMut(&[u8])) -> bool;
 }
 
 /// Shape of a block-structured KV store and checked offset arithmetic shared by backends.
@@ -396,6 +454,8 @@ pub struct PagedKvCache<S: KvStorage = CpuKvStorage> {
     poisoned: OnceLock<StorageError>,
     /// Optional host offload tier ([`crate::offload`]).
     pub(crate) host: Option<crate::offload::HostTier>,
+    /// Optional disk tier ([`crate::disk`]).
+    pub(crate) disk: Option<crate::disk::DiskTier>,
     /// Optional identity registry ([`crate::identity`]).
     registry: Option<NamespaceRegistry>,
 }
@@ -526,6 +586,7 @@ impl<S: KvStorage> PagedKvCache<S> {
             storage,
             poisoned: OnceLock::new(),
             host: None,
+            disk: None,
             registry: None,
         })
     }
@@ -637,7 +698,23 @@ impl<S: KvStorage> PagedKvCache<S> {
         let mut adm = self.manager.create_sequence(namespace, prompt)?;
         self.offload_evicted(Some((adm.seq, namespace)))?;
         adm.cached_tokens += self.restore_from_host(&adm, namespace)?;
+        adm.cached_tokens += self.restore_from_disk(adm.seq, namespace)?;
+        adm.cached_tokens += self.copy_start_of_block(adm.seq)?;
         Ok(adm)
+    }
+
+    /// Whole blocks are shared. Of a cached block that begins like the next one of `seq` and then differs, the common slots are
+    /// copied. Returns their number.
+    fn copy_start_of_block(&mut self, seq: SeqId) -> Result<usize, CacheError> {
+        let Some(c) = self.manager.start_of_next_block(seq)? else {
+            return Ok(0);
+        };
+        if let Err(e) = self.storage.copy_block(c) {
+            self.set_poison(&e);
+            return Err(CacheError::Storage(e));
+        }
+        self.manager.adopt_start(seq, c.slots)?;
+        Ok(c.slots as usize)
     }
 
     /// Reserves slots for `tokens` and performs any copy-on-write block copies in storage.
@@ -789,13 +866,19 @@ impl<S: KvStorage> PagedKvCache<S> {
     /// Releases the sequence and decrements its references to physical blocks.
     pub fn release(&mut self, seq: SeqId) -> Result<(), CacheError> {
         self.check_poison()?;
+        if let Some(d) = self.disk.as_mut() {
+            d.released(seq);
+        }
         self.manager.release(seq)
     }
 
-    /// Drops cached content from free primary blocks and the whole host tier.
+    /// Drops cached content from free primary blocks, the whole host tier, and what the disk tier has for this identity.
     pub fn clear_prefix_cache(&mut self) -> u32 {
         if let Some(h) = self.host.as_mut() {
             h.clear();
+        }
+        if let Some(d) = self.disk.as_mut() {
+            d.clear();
         }
         self.manager.clear_prefix_cache()
     }
@@ -1223,6 +1306,56 @@ mod tests {
             PagedKvCache::with_storage(cfg(), CpuKvStorage::new(&g, 8, 8)),
             Err(CacheError::StorageMismatch { .. })
         ));
+    }
+
+    /// Prompts that part ways inside a block: the common start is copied, from the block with the longest one, within the
+    /// namespace, and the copy is the new sequence's own.
+    #[test]
+    fn the_start_of_a_block_is_copied() {
+        let g = ModelGeometry::preset("tiny").unwrap();
+        let on = CacheConfig {
+            num_blocks: 16,
+            enable_prefix_caching: true,
+            ..cfg()
+        };
+        let mut c = PagedKvCache::new_cpu(&g, on);
+        let w = c.storage().token_width();
+        let fill = |c: &mut PagedKvCache, seq, x: f32| {
+            let (from, n) = (c.manager().computed(seq).unwrap(), c.manager().len(seq).unwrap());
+            for (p, l) in (from..n).flat_map(|p| (0..g.num_layers).map(move |l| (p, l))) {
+                c.write(seq, p, l, &vec![x; w], &vec![-x; w]).unwrap();
+            }
+            c.mark_computed(seq, n).unwrap();
+        };
+        let read = |c: &PagedKvCache, seq, p| {
+            let (mut k, mut v) = (vec![0.0; w], vec![0.0; w]);
+            c.read_into(seq, p, g.num_layers - 1, &mut k, &mut v).unwrap();
+            assert_eq!(k[0], -v[w - 1]);
+            k[0]
+        };
+        let a = c.create_sequence(0, &[1, 2, 3, 4, 5, 6, 7, 8]).unwrap().seq;
+        fill(&mut c, a, 1.0);
+        let b = c.create_sequence(0, &[1, 2, 3, 4, 5, 9, 9, 9]).unwrap();
+        assert_eq!(b.cached_tokens, 5);
+        fill(&mut c, b.seq, 2.0);
+        c.release(a).unwrap(); // its blocks are cached, and nobody's
+        let d = c.create_sequence(0, &[1, 2, 3, 4, 5, 6, 7]).unwrap();
+        assert_eq!(d.cached_tokens, 7);
+        fill(&mut c, d.seq, 3.0);
+        let of = |c: &PagedKvCache, s, n| (0..n).map(|p| read(c, s, p)).collect::<Vec<_>>();
+        assert_eq!(of(&c, b.seq, 8), [1.0, 1.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0]);
+        assert_eq!(of(&c, d.seq, 7), [1.0; 7]);
+        assert_eq!(c.manager().counters().partial_hit_tokens, 1 + 3);
+        c.manager().check_invariants().unwrap();
+        // Another namespace, another first token: nothing.
+        assert_eq!(c.create_sequence(1, &[1, 2, 3]).unwrap().cached_tokens, 0);
+        assert_eq!(c.create_sequence(0, &[2, 2, 3]).unwrap().cached_tokens, 0);
+        // A copy can be written on: the block it came from stays.
+        c.append_tokens(d.seq, &[70]).unwrap();
+        fill(&mut c, d.seq, 4.0);
+        let again = c.create_sequence(0, &[1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+        assert_eq!(of(&c, again.seq, 8), [1.0; 8]);
+        assert_eq!(read(&c, d.seq, 7), 4.0);
     }
 
     #[test]

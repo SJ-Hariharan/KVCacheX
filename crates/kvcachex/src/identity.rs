@@ -163,6 +163,8 @@ impl std::error::Error for IdentityError {}
 pub struct NamespaceRegistry {
     model: ModelIdentity,
     map: HashMap<RequestIdentity, u64>,
+    /// The identities in the order of their namespaces.
+    known: Vec<RequestIdentity>,
     next: u64,
 }
 
@@ -172,6 +174,7 @@ impl NamespaceRegistry {
         NamespaceRegistry {
             model,
             map: HashMap::new(),
+            known: Vec::new(),
             next: REGISTRY_NAMESPACE_BASE,
         }
     }
@@ -202,6 +205,7 @@ impl NamespaceRegistry {
         let n = self.next;
         self.next += 1;
         self.map.insert(req.clone(), n);
+        self.known.push(req.clone());
         Ok(n)
     }
 
@@ -215,6 +219,12 @@ impl NamespaceRegistry {
             return Err(IdentityError::ModelMismatch);
         }
         self.namespace(req)
+    }
+
+    /// The identity that got `namespace`.
+    pub fn request(&self, namespace: u64) -> Option<&RequestIdentity> {
+        let i = namespace.checked_sub(REGISTRY_NAMESPACE_BASE)?;
+        self.known.get(usize::try_from(i).ok()?)
     }
 
     /// Looks up without allocating.

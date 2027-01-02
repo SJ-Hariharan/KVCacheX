@@ -260,6 +260,34 @@ impl CacheManager {
         Ok(())
     }
 
+    /// After admission: a cached block whose first tokens are the next ones of `seq`, as a copy into the block of `seq` for the
+    /// storage to carry out before anything else. [`Self::adopt_start`] must follow.
+    pub(crate) fn start_of_next_block(&mut self, seq: SeqId) -> Result<Option<BlockCopy>, CacheError> {
+        let bs = self.bs();
+        let s = self.seqs.get(&seq.0).ok_or(CacheError::UnknownSequence(seq))?;
+        let at = s.published_blocks * bs;
+        if !self.cfg.enable_prefix_caching || s.computed != at || at == s.tokens.len() {
+            return Ok(None);
+        }
+        let next = &s.tokens[at..s.tokens.len().min(at + bs)];
+        let found = self.pool.longest_start(s.namespace, s.last_cid, next);
+        let dst = s.blocks[s.published_blocks];
+        debug_assert_eq!(self.pool.ref_count(dst.index()), 1, "a new block has one owner");
+        Ok(found.map(|(src, n)| BlockCopy {
+            src,
+            dst,
+            slots: n as u32,
+        }))
+    }
+
+    /// Counts the copied slots of [`Self::start_of_next_block`] as computed.
+    pub(crate) fn adopt_start(&mut self, seq: SeqId, slots: u32) -> Result<(), CacheError> {
+        let computed = self.seq(seq)?.computed + slots as usize;
+        self.mark_computed(seq, computed)?;
+        self.counters.partial_hit_tokens += slots as u64;
+        Ok(())
+    }
+
     /// Number of blocks a prompt of `prompt` tokens would take from the free queue right now,
     /// accounting for prefix hits. Read-only; useful for admission control.
     pub fn blocks_needed(&self, namespace: u64, prompt: &[u32]) -> u32 {
@@ -486,6 +514,16 @@ impl CacheManager {
     /// Returns the sequence's token ids in position order.
     pub fn tokens(&self, seq: SeqId) -> Result<&[u32], CacheError> {
         Ok(&self.seq(seq)?.tokens)
+    }
+
+    /// The namespace in which the sequence was admitted.
+    pub fn namespace(&self, seq: SeqId) -> Result<u64, CacheError> {
+        Ok(self.seq(seq)?.namespace)
+    }
+
+    /// A new content id for a block restored from outside this process ([`Self::publish_restored`]).
+    pub(crate) fn issue_cid(&mut self) -> u64 {
+        self.pool.issue_cid()
     }
 
     /// Physical location `(block, slot)` of position `pos`.

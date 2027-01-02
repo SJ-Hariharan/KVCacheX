@@ -13,6 +13,8 @@
 //! * [`CacheManager`]: sequence lifecycle (create, append, mark computed, fork, release).
 //! * [`storage`]: tensor storage behind a trait: host memory (`f32`, `f16`, `bf16`, int8) and,
 //!   with feature `cuda`, a CUDA device backend (`CudaKvStorage`: `f32`, `f16`, int8).
+//! * [`offload`] and [`disk`]: tiers for blocks that left primary storage, in host memory and in files that
+//!   survive a restart.
 //! * [`attention`]: CPU reference paged attention (causal prefill/decode, GQA/MQA, sliding
 //!   window) that reads K/V through the block table.
 //! * [`baseline`]: a contiguous reservation allocator used as the comparison baseline.
@@ -42,6 +44,7 @@ struct ReadmeDoctests;
 
 pub mod attention;
 pub mod baseline;
+pub mod disk;
 mod error;
 pub mod geometry;
 mod hash;
@@ -69,6 +72,6 @@ pub use storage::cuda::{
     CudaBuffers, CudaDeviceInfo, CudaKvFormat, CudaKvStorage, DevicePool, DevicePoolMut,
 };
 pub use storage::{
-    BlockLayout, CpuKvStorage, KvRun, KvStorage, PagedKvCache, Residency, SlotsRef, StorageError,
-    StorageFormat,
+    BlockLayout, BlockSource, CpuKvStorage, KvRun, KvStorage, PagedKvCache, Residency, SlotsRef,
+    StorageError, StorageFormat,
 };

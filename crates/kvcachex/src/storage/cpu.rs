@@ -1,7 +1,10 @@
 //! Host-memory storage: `f32`, `f16`, `bf16` or int8.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+
 use super::format::{self, StorageFormat};
-use super::{BlockLayout, KvStorage, Residency, StorageError};
+use super::{BlockLayout, BlockSource, KvStorage, Residency, StorageError};
 use crate::geometry::ModelGeometry;
 use crate::manager::BlockCopy;
 use crate::pool::BlockId;
@@ -178,6 +181,46 @@ impl CpuKvStorage {
     }
 }
 
+fn put_bytes<T: Copy, const N: usize>(out: &mut [u8], x: &[T], bytes: impl Fn(T) -> [u8; N]) {
+    for (o, x) in out.as_chunks_mut::<N>().0.iter_mut().zip(x) {
+        *o = bytes(*x);
+    }
+}
+
+fn from_bytes<T, const N: usize>(out: &mut [T], b: &[u8], value: impl Fn([u8; N]) -> T) {
+    for (o, b) in out.iter_mut().zip(b.as_chunks::<N>().0) {
+        *o = value(*b);
+    }
+}
+
+/// The values of one block, to be filled from bytes.
+enum Part<'a> {
+    F32(&'a mut [f32]),
+    Half(&'a mut [u16]),
+    Int8(&'a mut [i8], &'a mut [f32]),
+}
+
+impl Part<'_> {
+    /// Stores bytes `at..at + b.len()` of the block. More bytes than the block has are ignored; pieces are cut between values.
+    fn put(&mut self, at: usize, b: &[u8]) {
+        match self {
+            Part::F32(d) => from_bytes(d.get_mut(at / 4..).unwrap_or_default(), b, f32::from_le_bytes),
+            Part::Half(d) => from_bytes(d.get_mut(at / 2..).unwrap_or_default(), b, u16::from_le_bytes),
+            Part::Int8(q, scales) => {
+                let codes = scales.len() * 4;
+                let (s, c) = b.split_at(b.len().min(codes.saturating_sub(at)));
+                from_bytes(
+                    scales.get_mut(at / 4..).unwrap_or_default(),
+                    s,
+                    f32::from_le_bytes,
+                );
+                let at = (at + s.len()).saturating_sub(codes);
+                from_bytes(q.get_mut(at..).unwrap_or_default(), c, i8::from_le_bytes);
+            }
+        }
+    }
+}
+
 /// Borrowed stored values of a run of consecutive slots of one (layer, K or V) plane, in the
 /// storage's own format: `n * token_width` elements, slot-major (`[slot][kv_head][dim]`).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -340,6 +383,87 @@ impl KvStorage for CpuKvStorage {
         slot: BlockId,
     ) -> Result<(), StorageError> {
         tier.copy_block_from(slot, self, block)
+    }
+
+    fn block_bytes(&self) -> usize {
+        self.bytes() / self.layout.num_blocks.max(1)
+    }
+
+    fn bytes_format(&self) -> &'static str {
+        match self.format() {
+            StorageFormat::F32 => "f32 [layer][k, v][slot][head][dim]",
+            StorageFormat::F16 => "f16 [layer][k, v][slot][head][dim]",
+            StorageFormat::BF16 => "bf16 [layer][k, v][slot][head][dim]",
+            StorageFormat::Int8 => "f32 scales [layer][k, v][slot][head], i8 [layer][k, v][slot][head][dim]",
+        }
+    }
+
+    fn block_to_bytes(&self, block: BlockId, out: &mut Vec<u8>) -> Result<(), StorageError> {
+        let be = self.layout.block_elems();
+        let at = self.layout.check_block(block)? * be;
+        out.resize(self.block_bytes(), 0);
+        match self.view(at, be) {
+            SlotsRef::F32(x) => put_bytes(out, x, |x| x.to_le_bytes()),
+            SlotsRef::F16(x) | SlotsRef::BF16(x) => put_bytes(out, x, |x| x.to_le_bytes()),
+            SlotsRef::Int8 { q, scales } => {
+                // Scales first, so that both begin at a multiple of their size.
+                let (a, b) = out.split_at_mut(scales.len() * 4);
+                put_bytes(a, scales, |x| x.to_le_bytes());
+                put_bytes(b, q, |x| x.to_le_bytes());
+            }
+        }
+        Ok(())
+    }
+
+    fn blocks_from_bytes(
+        &mut self,
+        blocks: &[BlockId],
+        source: &dyn BlockSource,
+        threads: usize,
+    ) -> Result<usize, StorageError> {
+        let (be, bytes, hd) = (self.layout.block_elems(), self.block_bytes(), self.head_dim);
+        // Every thread gets the parts of the storage that it fills.
+        let mut place = vec![usize::MAX; self.layout.num_blocks];
+        for (i, &b) in blocks.iter().enumerate() {
+            let at = &mut place[self.layout.check_block(b)?];
+            if *at != usize::MAX {
+                return Err(StorageError::Unsupported("the same block twice".into()));
+            }
+            *at = i;
+        }
+        let place = |(b, part)| (place[b], part);
+        let mut parts: Vec<(usize, Part)> = match &mut self.data {
+            Buf::F32(d) => (d.chunks_exact_mut(be).map(Part::F32).enumerate().map(place)).collect(),
+            Buf::F16(d) | Buf::BF16(d) => {
+                (d.chunks_exact_mut(be).map(Part::Half).enumerate().map(place)).collect()
+            }
+            Buf::Int8 { q, scales } => (q.chunks_exact_mut(be).zip(scales.chunks_exact_mut(be / hd)))
+                .map(|(q, s)| Part::Int8(q, s))
+                .enumerate()
+                .map(place)
+                .collect(),
+        };
+        parts.retain(|(i, _)| *i != usize::MAX);
+        parts.sort_unstable_by_key(|(i, _)| *i);
+        let good: Vec<_> = blocks.iter().map(|_| AtomicBool::new(false)).collect();
+        let todo = Mutex::new(parts.into_iter());
+        let work = || loop {
+            let next = todo.lock().unwrap_or_else(|e| e.into_inner()).next();
+            let Some((i, mut part)) = next else { return };
+            let mut at = 0;
+            let ok = source.read_block(i, &mut |b| {
+                part.put(at, b);
+                at += b.len();
+            });
+            good[i].store(ok && at == bytes, Ordering::Relaxed);
+        };
+        std::thread::scope(|s| {
+            for _ in 1..threads.min(blocks.len()) {
+                s.spawn(work);
+            }
+            work();
+        });
+        Ok((good.iter()).take_while(|g| g.load(Ordering::Relaxed)).count())
     }
 
     fn import_block(
